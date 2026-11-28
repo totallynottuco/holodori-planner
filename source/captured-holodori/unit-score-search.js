@@ -1,7 +1,7 @@
 import {createReferenceScoreContext,evaluateReferenceTeam,referenceTeamScoreBonus,referenceMobileEffectWarnings,referenceUnitScore,
   referenceUnitSkillInputs} from './reference-rating-math';
 import {finalistOrders} from './finalist-orders.js';
-import {createFinalistContext} from './finalist-context.js';
+import {createFinalistContext,finalistRoster} from './finalist-context.js';
 import {boardPlanningBaseline} from './board-protection';
 import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
 
@@ -30,8 +30,42 @@ export function unitScoreContext(data,payload,boards=payload.account.boards,rank
   return createReferenceScoreContext(data,account.owned,boards,ranks,options,account.dreamRank,prepared);
 }
 
+// Results and editable previews must value the same complete formation,
+// including a projected Bloom on a Connect card outside the five slots.
+export function resultFormationReader(data,payload,pc=payload.options.pc){
+  const {account}=payload;
+  const cards=new Map(data.cards.map(card=>[card.id,card]));
+  const starting=boardPlanningBaseline(account.boards,payload.boardOpt);
+  const options={...payload.options,pc,cardPool:'owned'};
+  let baseline;
+  return (team,order)=>{
+    let owned=finalistRoster(payload,team,cards);
+    function setEntry(id,entry){
+      const current=owned[id];
+      if(current?.owned&&current.level===entry.level&&current.bloom===entry.bloom)return;
+      if(owned===account.owned)owned={...owned};
+      owned[id]={...entry,owned:true};
+    }
+    for(const [id,bloom] of Object.entries(team.boardCards??{})){
+      const entry=owned[id]??options.boardConnectEntries?.[id];
+      if(entry&&entry.bloom!==bloom)setEntry(id,{...entry,bloom});
+    }
+    order.forEach((card,index)=>{
+      if(team.lineup?.[index])setEntry(card.id,team.lineup[index]);
+    });
+    const boards=team.plan?.saves??team.boards??starting;
+    const ranks=team.plan?.ranks??account.ranks;
+    const atBaseline=owned===account.owned&&boards===starting&&ranks===account.ranks;
+    if(atBaseline&&baseline)return baseline;
+    const context=unitScoreContext(data,{options,account:{...account,owned}},boards,ranks);
+    if(atBaseline)baseline=context;
+    return context;
+  };
+}
+
 export function compareUnitScore(a,b) {
-  return b.displayUnitScore-a.displayUnitScore || a.order.join('|').localeCompare(b.order.join('|')) ||
+  return b.displayUnitScore-a.displayUnitScore || (a.plan?.resetCount??0)-(b.plan?.resetCount??0) ||
+    a.order.join('|').localeCompare(b.order.join('|')) ||
     a.outfitId.localeCompare(b.outfitId);
 }
 

@@ -1,7 +1,9 @@
 import {boardFrontierPaths,boardResetCuts} from './unit-score-board-search';
 
+import {compareObjectives} from './optimizer-score-order';
+
 const sumCost=(a,b)=>a.map((value,index)=>value+b[index]);
-const compare=(a,b)=>a.value-b.value||(a.tieScore??a.score)-(b.tieScore??b.score);
+const compare=(a,b)=>compareObjectives(b,a);
 const amount=(materials,values)=>materials.map(id=>values[id]??0);
 
 export async function refineBoardExchanges({boards,owners,topology,allowed,dreamRank,budgets,order,leader,

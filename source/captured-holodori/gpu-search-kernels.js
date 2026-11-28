@@ -1,3 +1,4 @@
+import {compareObjectives} from './optimizer-score-order';
 import {evaluateReferenceTeam,withReferenceChart} from './reference-rating-math';
 import {boardFrontierPaths,boardPointsAtRank} from './unit-score-board-search';
 import {boardPlanningBaseline,boardProtection} from './board-protection';
@@ -639,7 +640,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
   const scored=new Map(),currentScored=new Map(),orders=new Map();
   const evaluated=new Map(),bestByOutfit=new Map(),activeOrders=new Map();
   const supportByCard=activeContext?new Map(cards.map(card=>[card.id,activeSkillLevel(card.special,account.owned[card.id].bloom)])):null;
-  const compare=(a,b)=>b.potential-a.potential||b.value-a.value;
+  const compare=(a,b)=>b.potential-a.potential||compareObjectives(a,b);
   const compareActive=(a,b)=>b.activePotential-a.activePotential||b.activeTieScore-a.activeTieScore;
   const compareGrowth=(a,b)=>(b.activePotential-0.65*b.value)-(a.activePotential-0.65*a.value)||compareActive(a,b);
   const compareSynergy=(a,b)=>b.activeSynergy-a.activeSynergy||compareActive(a,b);

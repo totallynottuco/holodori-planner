@@ -1,5 +1,6 @@
 import {boardReachability} from './unit-score-board-search';
 import {boardProtection, pinsBoardConnects} from './board-protection';
+import {retainFundedBoardNodes} from './board-reset-retention';
 
 const personalKinds=new Set(['param','sense','technique','performance','paramPermil','sensePermil',
   'techniquePermil','performancePermil','activeEffect','activeChance','activeFreq']);
@@ -68,5 +69,7 @@ export function finalLineupBoardPlan(data,payload,plan,members,leader){
     if(buys.length||connects.length||change.resets.length)changes.push({...change,buys,connects,
       ptsSpent:purchases.reduce((total,id)=>total+nodes.get(id).pts,0)});
   }
-  return modified?{...plan,saves,bought,changes}:plan;
+  // A reused layout may have different donors once the final lineup's
+  // unnecessary purchases have been removed and their materials are free.
+  return retainFundedBoardNodes(data,payload,modified?{...plan,saves,bought,changes}:plan,members,leader);
 }

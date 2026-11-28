@@ -3,13 +3,14 @@ import {collectBoardFinalists,hasBoardBonusTargets,loadReferenceData,measuredMem
 import {optimizeReferenceBoards} from './reference-board-search';
 import {forecastRating,referenceRatingCandidates,searchReferenceRating,shortlistRatingLeaders} from './reference-holomem-rating';
 import {createReferenceScoreContext,evaluateReferenceTeam,referenceMobileEffectWarnings,referencePowerUpBonus,referenceRangeCharts,referenceTeamScoreBonus,referenceUnitScore,updateReferenceCardEntry,withReferenceChart} from './reference-rating-math';
-import {compareUnitScore,evaluateUnitScore,finalizeUnitScoreOrders,searchUnitScore,unitScoreContext} from './unit-score-search';
+import {compareUnitScore,evaluateUnitScore,finalizeUnitScoreOrders,resultFormationReader,searchUnitScore,unitScoreContext} from './unit-score-search';
 import {boardPointsAtRank,boardReachability,improveUnitScoreBoards} from './unit-score-board-search';
 import {optimizerPack,verifyOptimizerPack} from './optimizer-catalog-data';
 import {applyEventSongBonus,automaticChapter,normalizeOptimizerEvents,overlayGameOptimizerEvents,referenceEventCardBonuses,referenceEventSongBonus} from './optimizer-events';
 import {MobileCoverageError,searchReviewedMobile} from './reviewed-mobile-search';
+import {compareBoardPlans,compareSongResults,compareObjectives} from './optimizer-score-order';
 import {finalistOrders,finalistSetups} from './finalist-orders';
-import {createFinalistContext,mobileTeam,nextCardEntry,nextPulls} from './finalist-context';
+import {createFinalistContext,finalistRoster,mobileTeam,nextCardEntry,nextPulls} from './finalist-context';
 import {mobileChartEvaluator,mobileRangeChartPreview} from './mobile-chart-average';
 import {loadChallengeStages} from './challenge-stages';
 import {challengeBonusPermil,challengeUnitBonus} from './challenge-score';
@@ -37,6 +38,8 @@ function cpuPlanner(data,objective){
 }
 async function runCpuJob(data,operation,payload,onProgress){
   const {account,boardOpt,options}=payload;
+  if(operation==='_hd_plan'&&boardOpt?.objective==='unitScore')
+    return (await cpuPlanner(data,'unitScore')).plan(payload);
   const filtered=operation==='_hd_solve'&&options.goal==='next'&&
     (payload.extras.nextAcquisition||teamRarityFilter(options)||options.boardConnectEntries);
   const locked=new Set(options.goal==='next'?payload.extras?.nextDeck:options.focusCardIds);
@@ -89,7 +92,7 @@ async function runCpuJob(data,operation,payload,onProgress){
     if(filtered||mobileRangePlan||hasBoardProtection(boardOpt))return result;
     // Preserve the native upgrade and roster assumptions for ordinary lineups.
     // Its proposal score is incomplete for cards with an extended skill.
-    const native=await runReferenceJob(data,operation,payload,onProgress);
+    const native=retainReferenceConnects(data,payload,await runReferenceJob(data,operation,payload,onProgress));
     const affected=new Set(expanded.map(card=>card.id));
     const usesExtended=row=>row.order.some(id=>affected.has(id));
     const ordinary=native.results.filter(row=>!usesExtended(row));
@@ -306,12 +309,12 @@ async function searchUnitScoreRows(data,payload,selection,progress,ports) {
   const proposals=mergeReferenceResults(responses,query.options).results;
   return searchUnitScore(data,payload,proposals,{progress});
 }
-const compareGpuPlans=(a,b)=>(a?.after.value??-Infinity)-(b?.after.value??-Infinity)||
-  (a?.after.tieScore??a?.after.score??0)-(b?.after.tieScore??b?.after.score??0);
 const gpuTeamKey=row=>row.outfitId+'|'+row.order.slice().sort().join('|');
 
 async function planGpuFrontier(payload,rows,selection,progress,ports,fullCount,liteOnly){
   const gpu=gpuSearches.get(selection),{options,boardOpt}=payload;
+  const compareGpuPlans=(a,b)=>options.ratingSearch?compareBoardPlans(b,a,options):
+    a&&b?compareObjectives(b.after,a.after,b.resetCount,a.resetCount):Number(!!a)-Number(!!b);
   const jobs=(entries,lite)=>entries.map(({row,seed,donors,quality})=>({
     operation:'_hd_plan',payload:{...payload,options:{...options,leaderMode:'fixed'},
       team:row.order,leaderChar:row.leaderChar,outfitId:row.outfitId,
@@ -417,7 +420,6 @@ async function planReferenceRows(payload,rows,selection,onProgress,ports,fullCou
   if(gpuSearches.has(selection))
     return planGpuFrontier(payload,rows,selection,progress,ports,fullCount,liteOnly);
   const {options,account,boardOpt}=payload;
-  const scoreKey=options.sortBy==='max'?'maxScore':'score';
   const jobs=(indices,lite)=>indices.map(index=>fixedBoardJob(payload,rows[index],lite));
   const regularJobs=(indices,lite)=>hasBoardProtection(boardOpt)?jobs(indices,lite):indices.map(index=>({
     operation:'_hd_plan',payload:{account,options,team:rows[index].order,leaderChar:rows[index].leaderChar,
@@ -429,12 +431,11 @@ async function planReferenceRows(payload,rows,selection,onProgress,ports,fullCou
   const lite=await runJobs(regularJobs(indices,true),selection,progress,ports);
   const plans=lite.map(response=>response.plan??null);
   if(liteOnly)return plans;
-  const score=plan=>plan?.after?.[scoreKey]??-1;
-  const refine=indices.filter(index=>score(plans[index])>=0).sort((a,b)=>score(plans[b])-score(plans[a]))
+  const refine=indices.filter(index=>plans[index]).sort((a,b)=>compareBoardPlans(plans[a],plans[b],options))
     .slice(0,fullCount??Math.max(12,options.topN));
   const full=await runJobs(regularJobs(refine,false),selection,progress,ports);
   refine.forEach((index,position)=>{
-    if(full[position]?.plan&&score(full[position].plan)>=score(plans[index]))plans[index]=full[position].plan;
+    if(full[position]?.plan&&compareBoardPlans(full[position].plan,plans[index],options)<=0)plans[index]=full[position].plan;
   });
   return plans;
 }
@@ -537,6 +538,22 @@ function fixedBoardJob({account,options,boardOpt},team,litePlan) {
   };
 }
 
+// Keep a real reset-free competitor for a paid Rating finalist. Only the five
+// finalist cards and their outfit are replanned, with the same stock and pins.
+async function resetFreeRatingPlans(data,payload,rows,selection,ports){
+  const paid=rows.filter(row=>row.plan?.resetCount>0);
+  if(!paid.length||payload.boardOpt?.ignoreExisting||hasBoardBonusTargets(payload.boardOpt))return [];
+  const cards=new Map(data.cards.map(card=>[card.id,card]));
+  const jobs=paid.map(row=>fixedBoardJob({...payload,account:{...payload.account,owned:finalistRoster(payload,row,cards)},
+    boardOpt:{...payload.boardOpt,maxResets:0}},row,false));
+  const responses=await runJobs(jobs,selection,()=>{},ports);
+  return paid.flatMap((row,index)=>{
+    const current={...row,plan:undefined,boards:undefined};
+    const plan=responses[index].plan;
+    return plan?.resetCount===0?[current,{...row,...plan.after,plan}]:[current];
+  });
+}
+
 function mobileBoardPlans(payload,selection,progress,ports) {
   return (teams,litePlan)=>runJobs(teams.map(team=>fixedBoardJob(payload,team,litePlan)),selection,
     (done,total,fraction)=>progress(done,total,fraction,'Planning Boards for Mobile'),ports);
@@ -611,8 +628,7 @@ async function runChallengeSearch(data,payload,input,selection,ports,progress){
   }
   notify('search-backend',{backend:useGpu?'gpu':'cpu'});
   await Promise.all([...ports.slice(0,groups.length-1).map(lane),lane(null)]);
-  const field=query.options.sortBy==='max'?'maxScore':'score';
-  const ranked=responses.flat().sort((a,b)=>b.rows[0][field]-a.rows[0][field]);
+  const ranked=responses.flat().sort((a,b)=>compareSongResults(a.rows[0],b.rows[0],query.options));
   const songs=new Map();
   const challengeCharts=ranked.map(({songId,difficulty,rows})=>{
     // Keep every requested lineup for each song's winning difficulty.
@@ -630,14 +646,13 @@ async function runChallengeSearch(data,payload,input,selection,ports,progress){
 function finalizeMobileSetup(data,payload,seed,resources){
   const {options,account}=payload;
   const cards=new Map(data.cards.map(card=>[card.id,card]));
-  const metric=options.sortBy==='max'?'maxScore':'score';
   const charts=options.scoringMode==='generic'?referenceRangeCharts(data,options):null;
   const context=createFinalistContext(data,payload,seed,cards);
   const evaluate=mobileChartEvaluator(context,charts,resources);
   let best;
   for(const order of finalistOrders(seed.order.map(id=>cards.get(id)))){
     const trial=evaluate(order,seed.outfitId,seed.leaderChar);
-    if(!best||trial[metric]>best[metric])best=trial;
+    if(!best||compareSongResults(trial,best,options)<0)best=trial;
   }
   const row={...seed,...best};
   const ordered=best.order.map(id=>cards.get(id));
@@ -651,8 +666,8 @@ function finalizeMobileSetup(data,payload,seed,resources){
 }
 
 async function finalizeReferenceOrders(data,payload,ranked,progress,ports,selection,perNote){
-  const {options}=payload,metric=options.sortBy==='max'?'maxScore':'score';
-  const finalists=finalistSetups(ranked.slice().sort((a,b)=>b[metric]-a[metric]),Math.max(6,options.topN),
+  const {options}=payload;
+  const finalists=finalistSetups(ranked.slice().sort((a,b)=>compareSongResults(a,b,options)),Math.max(6,options.topN),
     options.goal==='next'?nextScenarioKey:undefined);
   const results=new Array(finalists.length),resources=perNote?await rangeResources():null;
   let next=0,done=0;
@@ -736,6 +751,7 @@ async function prepareMobileRating(data,payload,input,charts,selection,ports,onU
         planRows:optimize&&!next?mobileBoardPlans(query,selection,progress,ports):null,
         deepen:mobileFinalists({...query,boardOpt:optimize||next?query.boardOpt:null},selection,ports,cards,evaluate),
         keepBoardBonuses:hasBoardBonusTargets(query.boardOpt),compareScores,
+        resetFreePlans:optimize?rows=>resetFreeRatingPlans(data,query,rows,selection,ports):undefined,
         score:row=>{
           const scores=score(row,keys);
           return summarize?summarize(scores):{...scores[0],chartKey:keys[0]};
@@ -970,13 +986,8 @@ async function resultPreview({data,payload,input,previewData},team,chartKey,pc=p
   const {account,options}=payload;
   const order=team.cardIds.map(id=>data.cards.find(card=>card.id===id));
   if(order.some(card=>!card))return null;
-  const boards=team.plan?.saves??team.boards??boardPlanningBaseline(account.boards,payload.boardOpt);
-  const ranks=team.plan?.ranks??account.ranks;
-  const owned={...account.owned};
-  for(const [id,bloom] of Object.entries(team.boardCards??{}))if(owned[id])owned[id]={...owned[id],bloom};
-  order.forEach((card,index)=>{owned[card.id]={owned:true,...team.lineup[index]};});
-  const context=createReferenceScoreContext(data,owned,boards,ranks,{...options,pc,cardPool:'owned',
-    scoringMode:'unit',eventBonus:false,eventPoints:false},account.dreamRank);
+  const context=resultFormationReader(data,payload,pc)(team,order);
+  const {boards,ranks,owned}=context;
   const outfit=team.outfitId,leader=team.leaderChar;
   const rankFor=(ranks,value)=>ranks?.findLast(rank=>rank.value<=value)??null;
   const summarize=context=>{
@@ -1175,32 +1186,12 @@ function runPreviewSimulation(session,action,durationMs){
 // The public preview's Unit Score uses the overall power breakdown and its
 // team skill bonus. The solver's unitScore is a separate chart base value.
 function withDisplayUnitScores(data,payload,teams) {
-  const {account}=payload;
+  const formation=resultFormationReader(data,payload);
   const cards=new Map(data.cards.map(card=>[card.id,card]));
-  let baseContext;
   return teams.map(team=>{
     const order=team.order.map(id=>cards.get(id));
     if(order.some(card=>!card))return team;
-    const saves=team.plan?.saves??team.boards;
-    const ranks=team.plan?.ranks??account.ranks;
-    const changed=team.candidateId||team.pulls?.length;
-    const owned=changed?{...account.owned}:account.owned;
-    if(changed){
-      if(team.reviewedScore){
-        for(const pull of nextPulls(team))owned[pull.id]={...nextCardEntry(cards.get(pull.id),payload.extras,pull,account.owned[pull.id]),owned:true};
-      }
-      for(const [index,card] of order.entries()){
-        const entry=team.lineup[index];
-        if(entry)owned[card.id]={...entry,owned:true};
-      }
-    }
-    const makeContext=()=>unitScoreContext(data,{...payload,account:{...account,owned}},saves??account.boards,ranks);
-    const context=saves||changed||ranks!==account.ranks?makeContext():(baseContext??=makeContext());
-    // Fixed lineup previews use the actual entries even with a custom pool.
-    for(const [index,card] of order.entries()){
-      const entry=team.lineup[index];
-      if(entry)updateReferenceCardEntry(context,card,entry);
-    }
+    const context=formation(team,order);
     const {displayUnitScore}=evaluateUnitScore(context,order,team.outfitId,team.leaderChar);
     return Number.isFinite(displayUnitScore)?{...team,displayUnitScore,...(team.challengeStageId?
       {challengeUnitBonus:challengeUnitBonus(displayUnitScore,team.challengeBonusPermil)}:{})}:team;
@@ -1208,6 +1199,8 @@ function withDisplayUnitScores(data,payload,teams) {
 }
 
 async function prepareFixedLineup(saved,input) {
+  // Older Unit Score saves could retain a platform from a previous chart search.
+  if(saved.objective==='unitScore'&&saved.pc)saved={...saved,pc:false};
   const data=await activeData();
   const cards=new Map(data.cards.map(card=>[card.id,card]));
   const order=saved.cardIds.map(id=>cards.get(id));
@@ -1295,7 +1288,8 @@ async function prepareFixedLineup(saved,input) {
       const {song,chart}=selected[index];
       const score=saved.sortBy==='max'?maximum:average;
       return {songId:song.id,title:song.title,difficulty:chart.type,score,rating:Math.ceil(score/5000),average,maximum};
-    }).sort((a,b)=>b.score-a.score);
+    }).sort((a,b)=>b.rating-a.rating||Math.round(b.score)-Math.round(a.score)||
+      (saved.sortBy==='max'?Math.round(b.average)-Math.round(a.average):Math.round(b.maximum)-Math.round(a.maximum)));
     return {rating:best.slice(0,3).reduce((sum,song)=>sum+song.rating,0),ratingSongs:best,
       score:best[0].average,maxScore:best[0].maximum};
   }
@@ -1660,9 +1654,8 @@ self.addEventListener('message',async({data:message,ports})=>{
         if(hasBoardProtection(query.boardOpt)){
           const candidates=collectBoardFinalists(responses,query.options).slice(0,Math.max(24,query.options.topN));
           const plans=await planReferenceRows(query,candidates,selection,progress,ports);
-          const score=query.options.sortBy==='max'?'maxScore':'score';
           return candidates.map((row,index)=>plans[index]?{...row,...plans[index].after,plan:plans[index]}:row)
-            .sort((a,b)=>b[score]-a[score]).slice(0,query.options.topN);
+            .sort((a,b)=>compareSongResults(a,b,query.options)).slice(0,query.options.topN);
         }
         return optimizeReferenceBoards(responses,query,{
         workerCount:ports.length,
@@ -1673,6 +1666,7 @@ self.addEventListener('message',async({data:message,ports})=>{
       if(input.objective==='holomemLb'){
         const driver={
           reusePlans:!!gpuSearch,
+          resetFreePlans:(query,rows)=>resetFreeRatingPlans(jobData,query,rows,selection,ports),
           rankFundedTeams:gpuSearch?.rankFundedTeams,
           ...(gpuSearch&&{refine:async jobs=>(await runJobs(jobs.map(({query,row,donorLayouts,quality})=>({
             operation:'_hd_plan',payload:{...query,options:{...query.options,leaderMode:'fixed'},

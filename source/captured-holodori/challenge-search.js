@@ -3,6 +3,7 @@ import {createFinalistContext} from './finalist-context';
 import {finalistOrders,finalistSetups} from './finalist-orders';
 import {mobileChartEvaluator} from './mobile-chart-average';
 import {mergeReferenceResults} from './reference-team-solver';
+import {compareSongResults} from './optimizer-score-order';
 import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
 import {challengeBonusPermil} from './challenge-score';
 import {referenceMobileEffectWarnings} from './reference-rating-math';
@@ -60,7 +61,6 @@ function smallStageSetups(data,payload){
  * competing setup when the proposed Board plan changes the modeled winner. */
 function scoreStageSetup(data,query,seed,entry,resources,byId){
   const {options,account}=query,stage=options.challengeStage;
-  const field=options.sortBy==='max'?'maxScore':'score';
   const context=createFinalistContext(data,query,seed,byId);
   const cards=seed.order.map(id=>byId.get(id));
   const bonus=challengeBonusPermil(stage,cards);
@@ -69,7 +69,7 @@ function scoreStageSetup(data,query,seed,entry,resources,byId){
   for(const order of finalistOrders(cards)){
     const trial=evaluate(order,seed.outfitId,seed.leaderChar);
     if(!trial.rangeCoverage?.perNote)throw Error('Mobile note scoring is unavailable for '+entry.song.title+' ('+entry.chart.type+').');
-    if(!best||trial[field]>best[field])best=trial;
+    if(!best||compareSongResults(trial,best,options)<0)best=trial;
   }
   const order=best.order.map(id=>byId.get(id));
   const ordinary=bonus?mobileChartEvaluator(context,[entry],resources)(order,seed.outfitId,seed.leaderChar):best;
@@ -95,11 +95,11 @@ export async function searchChallengeSong(data,payload,songId,difficulties,resou
     const query={...payload,options,reviewedFinals:true};
     const seeds=small??(await solver.solve(query)).results;
     const limit=Math.max(6,options.topN);
-    const initial=small??finalistSetups(seeds.slice().sort((a,b)=>b[field]-a[field]),limit);
+    const initial=small??finalistSetups(seeds.slice().sort((a,b)=>compareSongResults(a,b,options)),limit);
     // A lineup projected to gain from affordable nodes can be weaker on the
     // equipped Boards. Carry both rankings through real Board planning.
     if(!small&&query.boardOpt){
-      const projected=finalistSetups(seeds.slice().sort((a,b)=>(b.potential??b[field])-(a.potential??a[field])),limit);
+      const projected=finalistSetups(seeds.slice().sort((a,b)=>(b.potential??b[field])-(a.potential??a[field])||compareSongResults(a,b,options)),limit);
       for(const seed of projected)if(!initial.includes(seed))initial.push(seed);
     }
     const entry={song,chart};

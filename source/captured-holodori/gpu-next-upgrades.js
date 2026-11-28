@@ -2,8 +2,7 @@ import {boardPlanningBaseline} from './board-protection';
 import {nextAcquisitionFilter} from './acquisition-exchanges.js';
 import {isTeamCardEligible} from './team-card-pool';
 
-const byScore=(left,right)=>right.value-left.value||
-  (right.tieScore??right.score)-(left.tieScore??left.score);
+import {compareObjectives as byScore} from './optimizer-score-order';
 const pullKey=pulls=>pulls.map(({id,bloom})=>id+':'+bloom).sort().join('|');
 const lineupKey=order=>order.map(card=>card.id).sort().join('|');
 const teamKey=row=>row.outfitId+'|'+row.order.slice().sort().join('|');
@@ -140,7 +139,7 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
     const {plan:optimized}=await plan({...query,options:{...optionsOwned,leaderMode:'fixed'},
       team:row.order,leaderChar:row.leaderChar,outfitId:row.outfitId,
       ...(seed&&{seedBoards:seed.saves,generalist:true,qualityRefine:true})});
-    return optimized&&(keepBoardBonuses||byScore(optimized.after,row)<0)?
+    return optimized&&(keepBoardBonuses||byScore(optimized.after,row,optimized.resetCount,row.plan?.resetCount)<0)?
       {...row,...optimized.after,boards:optimized.saves,plan:optimized}:row;
   }
   if(!currentUnitTeams)base=await optimizedBoard(base,[]);
@@ -227,12 +226,12 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
             trial:rank?scoring.gpuTrial(order,outfitId,characterId):scoring.score(order,outfitId,characterId)});
       }
       const scores=rank?await rank(payload,proposals.map(({trial})=>trial)):
-        proposals.map(({trial})=>({value:trial.value,tie:trial.tieScore??trial.score}));
+        proposals.map(({trial})=>({value:trial.value,tie:trial.tieScore??trial.score,otherScore:trial.otherScore}));
       evaluated+=proposals.length;
       if(scores===null)throw Error('The GPU could not score these upgrade candidates.');
       const ranked=new Map();
       for(const [index,{candidate,order,outfitId,characterId}] of proposals.entries()){
-        const proposal={candidate,order,outfitId,characterId,value:scores[index].value,tieScore:scores[index].tie};
+        const proposal={candidate,order,outfitId,characterId,value:scores[index].value,tieScore:scores[index].tie,otherScore:scores[index].otherScore};
         const previous=ranked.get(candidate.key);
         if(!previous||byScore(proposal,previous)<0)ranked.set(candidate.key,proposal);
       }

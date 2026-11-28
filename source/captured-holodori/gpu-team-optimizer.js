@@ -7,7 +7,9 @@ import {refineBoardExchanges} from './gpu-board-exchanges';
 import {hasGpuBoardBonusTargets,improveGpuBoardBonuses} from './gpu-board-bonus-targets';
 import {searchGpuNextUpgrades} from './gpu-next-upgrades';
 import * as cpuBoardKernels from './cpu-board-kernels';
+import {compareSongResults,compareObjectives,ratingFor,ratingTotals} from './optimizer-score-order';
 import {restoreUnusedConnects} from './board-connect-retention';
+import {retainFundedBoardNodes} from './board-reset-retention';
 import {boardPlanningBaseline,boardProtection,pinsBoardConnects,preservesBoard,preservesBoardProtection} from './board-protection';
 import {isTeamCardEligible} from './team-card-pool';
 import {averageChartRows,boardRangeCharts} from './mobile-chart-average';
@@ -171,6 +173,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       chartContexts=match(context);
     }
     const metric=options.sortBy==='max'?'maxScore':'score';
+    const secondary=metric==='score'?'maxScore':'score';
     const targetCharts=payload.targetCharts;
     const indices=targetCharts??chartContexts?.map((_,index)=>index);
     const batch=chartContexts?.length?referenceChartBatch(chartContexts):null;
@@ -185,16 +188,16 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         const byChart=batch(indices,order,outfit,leader,undefined,timelineMemo);
         if(payload.rangeCharts){
           const row=averageChartRows(byChart,payload.rangeWeights);
-          return {...row,value:row[metric],songBonuses:byChart.map(chart=>chart.breakdown.songBonus)};
+          return {...row,value:row[metric],otherScore:row[secondary],songBonuses:byChart.map(chart=>chart.breakdown.songBonus)};
         }
-        const rows=byChart.filter(Boolean).sort((a,b)=>b[metric]-a[metric]);
-        const value=rows.slice(0,3).reduce((total,row)=>total+Math.ceil(row[metric]/5000),0);
-        return {...rows[0],value,tieScore:rows.slice(0,3).reduce((total,row)=>total+row[metric],0),
+        const rows=byChart.filter(Boolean).sort((a,b)=>compareSongResults(a,b,options));
+        const totals=ratingTotals(rows.slice(0,3).map(row=>({rating:ratingFor(row[metric]),score:row[metric],otherScore:row[secondary]})));
+        return {...rows[0],value:totals.rating,tieScore:totals.tieScore,otherScore:totals.otherScore,
           songBonuses:byChart.map(row=>row.breakdown.songBonus),chartScores:byChart.map(row=>row[metric])};
       }
       const base=evaluate(context,order,outfit,leader);
       const row=options.challengeStage?screenChallengeScore(base,options.challengeStage,order):base;
-      return {...row,value:row[metric]};
+      return {...row,value:row[metric],otherScore:row[secondary]};
     };
     const timeline=(order,outfit,leader)=>{
       const result=[];
@@ -245,19 +248,16 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       return [{row,order,scoring:dataFor(row)}];
     });
     if(eligible.length!==rows.length)return rows;
-    if(cpu){
-      const ranked=eligible.map(({row,order,scoring})=>({...row,...scoring.score(order,row.outfitId,row.leaderChar)}));
-      return ranked.sort((a,b)=>b.value-a.value||(b.tieScore??b.score)-(a.tieScore??a.score));
-    }
+    const exact=entries=>entries.map(({row,order,scoring})=>({...row,...scoring.score(order,row.outfitId,row.leaderChar)}))
+      .sort(compareObjectives);
+    if(cpu)return exact(eligible);
     const gpu=await rankObjective(payload,eligible.map(({row,order,scoring})=>scoring.gpuTrial(order,row.outfitId,row.leaderChar)));
-    if(!gpu?.length)return rows;
+    if(!gpu?.length)return exact(eligible);
     // Use the accelerated ranking to retain the best candidates, then use
     // exact arithmetic to distinguish results near an integer boundary.
-    return eligible.map(({row},index)=>({row,gpu:gpu[index]}))
-      .sort((a,b)=>b.gpu.value-a.gpu.value||b.gpu.tie-a.gpu.tie)
-      .slice(0,Math.min(rows.length,Math.max(payload.options.topN*2,12)))
-      .map(({row})=>row).sort((a,b)=>(b.value??b.score)-(a.value??a.score)||
-        (b.tieScore??b.score)-(a.tieScore??a.score));
+    return exact(eligible.map((entry,index)=>({...entry,gpu:gpu[index]}))
+      .sort((a,b)=>compareObjectives(a.gpu,b.gpu,a.row.plan?.resetCount,b.row.plan?.resetCount))
+      .slice(0,Math.min(rows.length,Math.max(payload.options.topN*2,12))));
   }
 
   async function rankFundedTeams(payload,rows,contenders,explorePairs=false,pinnedCards=[]){
@@ -282,7 +282,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       const scored=await rankObjective(payload,candidates.map(({row,order,context})=>
         context.gpuTrial(order,row.outfitId,row.leaderChar)));
       const ranked=scored?.map((rating,index)=>({rating,candidate:candidates[index]}))
-        .sort((a,b)=>b.rating.value-a.rating.value||b.rating.tie-a.rating.tie);
+        .sort((a,b)=>compareObjectives(a.rating,b.rating,a.candidate.row.plan?.resetCount,b.candidate.row.plan?.resetCount));
       const shortlist=ranked?new Set(ranked.slice(0,16).map(({candidate})=>candidate)):candidates;
       if(explorePairs&&ranked){
         const compositions=new Set();
@@ -306,23 +306,23 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         const {row,order,context}=candidate;
         const after=context.score(order,row.outfitId,row.leaderChar);
         const scored={...candidate,after};
-        if(!best||byValue(after,best.after)>0)best=scored;
+        if(!best||byPick(scored,best)<0)best=scored;
         if(explorePairs){
           const key=composition(candidate),previous=finalists.get(key);
-          if(!previous||byValue(after,previous.after)>0)finalists.set(key,scored);
+          if(!previous||byPick(scored,previous)<0)finalists.set(key,scored);
         }
         const {index}=candidate;
-        if(retainLayouts&&(!anchors.has(index)||byValue(after,anchors.get(index).after)>0))
+        if(retainLayouts&&(!anchors.has(index)||byPick(scored,anchors.get(index))<0))
           anchors.set(index,scored);
         if(after.outfitId!==rows[index].outfitId||after.order.some(id=>!rows[index].order.includes(id))){
           const key=after.outfitId+'|'+after.order.slice().sort().join('|');
           const previous=neighbors.get(key);
-          if(!previous||byValue(after,previous.after)>0)neighbors.set(key,{index:candidate.index,after});
+          if(!previous||byPick(scored,previous)<0)neighbors.set(key,{index:candidate.index,after});
         }
       }
       return ranked;
     }
-    const byValue=(a,b)=>a.value-b.value||(a.tieScore??a.score)-(b.tieScore??b.score);
+    const byPick=(a,b)=>compareObjectives(a.after,b.after,rows[a.index].plan?.resetCount,rows[b.index].plan?.resetCount);
     const neighbors=new Map();
     await check(arranged,true);
     const {options,account}=payload;
@@ -330,7 +330,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     const locked=new Set([...(options.focusCardIds??[]),...pinnedCards]);
     // Find cards that improve a funded layout even if they screened poorly
     // against the imported Boards. The Board assignments and cost stay fixed.
-    const topLayouts=()=>[...anchors.values()].sort((a,b)=>byValue(b.after,a.after)).slice(0,3);
+    const topLayouts=()=>[...anchors.values()].sort(byPick).slice(0,3);
     // Recheck outfits and other complete lineups against retained layouts.
     const outfits=eligibleGpuOutfits(data,payload);
     const lineups=contenders.map(row=>({row,order:row.order.map(id=>cards.get(id))}));
@@ -386,9 +386,9 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     const lineup=best.after.order.slice().sort().join('|');
     const alternate=[...finalists.values()].filter(row=>row.context!==best.context&&row.after.outfitId===best.after.outfitId&&
       row.after.value>=best.after.value*.99&&row.after.order.slice().sort().join('|')===lineup)
-      .sort((a,b)=>byValue(b.after,a.after))[0];
+      .sort(byPick)[0];
     return {best:winner,alternate:alternate&&{index:alternate.index,after:alternate.after},neighbors:[...neighbors.values()]
-      .sort((a,b)=>byValue(b.after,a.after)).slice(0,12)};
+      .sort(byPick).slice(0,12)};
   }
 
   const solveNext=(payload,findOwnedTeams)=>searchGpuNextUpgrades({
@@ -467,11 +467,9 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       for(const proposal of [best,...neighbors]){
         if(!proposal)continue;
         const row=proposal.after,id=key(row),previous=teams.get(id);
-        if(!previous||row.value>previous.value||row.value===previous.value&&
-          (row.tieScore??row.score)>(previous.tieScore??previous.score))teams.set(id,row);
+        if(!previous||compareObjectives(row,previous)<0)teams.set(id,row);
       }
-      return {results:[...teams.values()].sort((a,b)=>b.value-a.value||
-        (b.tieScore??b.score)-(a.tieScore??a.score)).slice(0,result.teams.length)};
+      return {results:[...teams.values()].sort(compareObjectives).slice(0,result.teams.length)};
     }
     return {results:result.teams};
   }
@@ -492,7 +490,6 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
   async function planBoards(payload){
     const {account,boardOpt,team,leaderChar}=payload;
     if(!boardOpt)return {plan:null};
-    const maximumOnly=!unit&&payload.options.sortBy==='max';
     const deepen=!!payload.generalist&&!boardOpt.litePlan&&!!payload.seedBoards;
     const refineBranches=payload.seedBoards&&payload.refineBranches?.length?payload.refineBranches:null;
     let order=team.map(id=>cards.get(id));
@@ -515,7 +512,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       let best;
       for(const id of eligibleOutfits)for(const lineup of orders){
         const row=score(lineup,id,leaderChar);
-        if(!best||row.value>best.value||row.value===best.value&&(row.tieScore??row.score)>(best.tieScore??best.score))
+        if(!best||compareObjectives(row,best)<0)
           best=row;
       }
       return best;
@@ -658,7 +655,6 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     }
     function priorityFor(node,owner){
       if(!node.kind)return 0;
-      if(maximumOnly&&node.kind==='activeChance')return 0;
       if(node.charTrigger==='SET_LIVE_LEADER'&&owner!==leaderChar)return 0;
       if(node.songTrigger&&!matchingCharts(node,owner).length)return 0;
       if(node.charTrigger==='WORK')return protectedNode(node,keep)?node.value:0;
@@ -707,7 +703,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     const budgets=new Map(owners.map(owner=>[owner,boardPointsAtRank(data.boardPointLadder,ranks[owner])]));
     const emptyBoard={nodes:[],cards:{}};
     const originalNodes=new Map(owners.map(owner=>[owner,new Set(originalBoards[owner]?.nodes??[])]));
-    const compare=(a,b)=>a.value-b.value||(a.tieScore??a.score)-(b.tieScore??b.score);
+    const compare=(a,b)=>compareObjectives(b,a);
     const donorTopology=new WeakMap();
     const recipientBoards=new WeakMap();
     function tradeBoards(move,donors,next){
@@ -1500,9 +1496,9 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       const winners=[];
       for(let i=0;i<scores.length;i++){
         const index=Math.floor(i/stride),row=scores[i],best=winners[index];
-        if(!best||row.value>best.value||row.value===best.value&&row.tie>best.tie)winners[index]={index,...row};
+        if(!best||compareObjectives(row,best)<0)winners[index]={index,...row};
       }
-      return winners.sort((a,b)=>b.value-a.value||b.tie-a.tie);
+      return winners.sort(compareObjectives);
     }
     async function rankLayouts(layouts,orders=[order],limit=8){
       if(layouts.length<=limit)return layouts;
@@ -1945,11 +1941,9 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       function evaluateMove({move,nodes,boards},scoring=scorer(payload,boards,ranks)){
         const row=bestOutfit(scoring.score);
         const reference=best?.row??after;
-        const tie=row.tieScore??row.score,referenceTie=reference.tieScore??reference.score;
-        const improvement=row.value-after.value,current=best?.improvement??0;
-        if(improvement>current||improvement===current&&tie>referenceTie)
-          best={move,nodes,boards,row,improvement};
-        else if(!neutral&&nodes.length&&row.value===after.value&&tie===(after.tieScore??after.score))
+        if(compare(row,reference)>0)
+          best={move,nodes,boards,row};
+        else if(!neutral&&nodes.length&&compare(row,after)===0)
           neutral={move,nodes,boards,row};
       }
       async function evaluateMoves(moves){
@@ -2048,7 +2042,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         if(!reachable||restored.some(id=>!reachable.active.has(id)))continue;
         const boards={...saves,[owner]:next};
         const row=bestOutfit(scorer(payload,boards,ranks).score);
-        if(row.value<after.value||row.value===after.value&&(row.tieScore??row.score)<(after.tieScore??after.score))continue;
+        if(compare(row,after)<0)continue;
         saves=boards;
         after=row;
         for(const id of undo){
@@ -2180,8 +2174,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       after=bestOutfit(scorer(finalPayload,saves,ranks).score,arrangements([],order));
     }
     timings.order+=performance.now()-orderStart;
-    if(after.value<before.value||after.value===before.value&&
-      (after.tieScore??after.score)<(before.tieScore??before.score))return {plan:null};
+    if(compare(after,before)<0)return {plan:null};
     let rewardGains;
     if(!boardOpt.litePlan&&hasGpuBoardBonusTargets(keep)){
       const rewardOrder=after.order.map(id=>cards.get(id));
@@ -2223,9 +2216,21 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     if(!fitsInventory()||!preservesBoardProtection(boardOpt,originalBoards,saves))
       throw Error('The Board plan violates a protection or shared inventory limit.');
     if(after.outfitId!==outfitId)before=baseScorer(screenedOrder,after.outfitId,leaderChar);
-    return {plan:{changes:[...changes.values()],bought,refunded,resetCount,saves,ranks,orderExhaustive:!boardOpt.litePlan,
+    let plan={changes:[...changes.values()],bought,refunded,resetCount,saves,ranks,orderExhaustive:!boardOpt.litePlan,
       ...(rewardGains?{rewardGains}:{}),
-      ignoredExisting:boardOpt.ignoreExisting,before,after,leaderChar,outfitId:after.outfitId}};
+      ignoredExisting:boardOpt.ignoreExisting,before,after,leaderChar,outfitId:after.outfitId};
+    if(resetCount&&!boardOpt.litePlan){
+      const finalCards=after.order.map(id=>cards.get(id));
+      plan=retainFundedBoardNodes(data,payload,plan,finalCards.map(card=>card.characterId),leaderChar,candidate=>{
+        const row=scorer(finalPayload,candidate,ranks).score(finalCards,after.outfitId,leaderChar);
+        if(compare(row,after)<0||row.score<after.score||row.maxScore<after.maxScore||
+          after.chartScores?.some((value,i)=>!(row.chartScores?.[i]>=value)))return false;
+        after=row;
+        return true;
+      });
+      plan={...plan,after};
+    }
+    return {plan};
   }
 
     return {solve,solveNext,plan,rankResults,rankFundedTeams,

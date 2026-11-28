@@ -1,4 +1,5 @@
 import {finalistOrders,finalistSetups} from './finalist-orders.js';
+import {compareSongResults} from './optimizer-score-order.js';
 
 const orderKey=row=>JSON.stringify([row.order,row.leaderChar,row.outfitId]);
 const lineupKey=row=>row.order.slice().sort().join('|');
@@ -77,12 +78,20 @@ function boundedMobileSetups(roster,memberOf,options,outfits,chartCount){
   return setups;
 }
 
-export async function searchReviewedMobile(responses,{options,roster,memberOf,score,buildRow,planRows,deepen,keepBoardBonuses=false,progress,rankScore,compareScores,scenarioKey,onUnverified,outfits,chartCount=1}) {
+export async function searchReviewedMobile(responses,{options,roster,memberOf,score,buildRow,planRows,resetFreePlans,deepen,keepBoardBonuses=false,progress,rankScore,compareScores,scenarioKey,onUnverified,outfits,chartCount=1}) {
   const metric=options.sortBy==='max'?'maximum':'average';
   const value=row=>rankScore?rankScore(row.reviewedScore):row.reviewedScore[metric];
-  const compare=compareScores?(a,b)=>compareScores(a.reviewedScore,b.reviewedScore):(a,b)=>value(b)-value(a);
+  const compare=(a,b)=>compareScores?compareScores(a.reviewedScore,b.reviewedScore)||
+    (a.plan?.resetCount??0)-(b.plan?.resetCount??0):
+    (rankScore?value(b)-value(a):0)||compareSongResults(a,b,options);
   const distinct=rows=>distinctLineups(rows,scenarioKey);
-  const evaluated=new Map();
+  const evaluated=new Map(),layoutIds=new WeakMap();
+  let nextLayoutId=1;
+  function layoutId(layout){
+    if(!layout)return 0;
+    if(!layoutIds.has(layout))layoutIds.set(layout,nextLayoutId++);
+    return layoutIds.get(layout);
+  }
   const unverified=new Set();
   let firstUnverified;
   let scored=0;
@@ -101,8 +110,13 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     return {...row,reviewedScore};
   }
   function consider(row,generated=false) {
-    const key=scenarioKey?JSON.stringify([scenarioKey(row),orderKey(row),row.boards]):orderKey(row);
-    if(evaluated.has(key)||unverified.has(key))return false;
+    const key=JSON.stringify([scenarioKey?.(row),orderKey(row),layoutId(row.plan?.saves??row.boards),layoutId(row.plan?.ranks)]);
+    const previous=evaluated.get(key);
+    if(previous){
+      if((row.plan?.resetCount??0)<(previous.plan?.resetCount??0))evaluated.set(key,{...previous,plan:row.plan});
+      return false;
+    }
+    if(unverified.has(key))return false;
     try{
       evaluated.set(key,inspect(generated?{...row,...buildRow(row)}:row));
     }catch(error){
@@ -218,6 +232,11 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
       }
     });
     rows=[...rows,...refined].sort(compare);
+  }
+  if(resetFreePlans){
+    const alternatives=await resetFreePlans(distinct(rows).slice(0,options.topN));
+    for(const row of alternatives)rows.push(inspect({...row,...buildRow(row,row.plan)}));
+    rows.sort(compare);
   }
   if(!options.pc){
     const finalists=finalistSetups(rows,Math.max(6,options.topN),scenarioKey);

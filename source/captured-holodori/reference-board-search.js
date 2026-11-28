@@ -1,4 +1,5 @@
 import {collectBoardFinalists,hasBoardBonusTargets} from './reference-team-solver.js';
+import {compareBoardPlans,compareSongResults} from './optimizer-score-order.js';
 
 const NEIGHBOR_SEEDS=[3,2];
 const NEIGHBOR_FINALISTS=[4,3];
@@ -6,9 +7,9 @@ const FRONTIER_MARGIN=.015;
 const PRIORITY={neighbor:1,lite:2,front:3,reserve:5};
 const lineupKey=row=>row.order.slice().sort().join('|');
 
-function topIndices(indices,limit,valueOf) {
+function topIndices(indices,limit,valueOf,tieBreak=()=>0) {
   return [...indices].map(index=>({index,value:valueOf(index)})).filter(row=>row.value>=0)
-    .sort((a,b)=>b.value-a.value).slice(0,limit).map(row=>row.index);
+    .sort((a,b)=>b.value-a.value||tieBreak(a.index,b.index)).slice(0,limit).map(row=>row.index);
 }
 
 export async function optimizeReferenceBoards(responses,payload,{workerCount,runJob,runFallback,onProgress=()=>{},outputLimit=payload.options.topN}) {
@@ -25,6 +26,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
   const fullLimit=Math.max(12,options.topN);
   const planScore=plan=>plan?.after?.[scoreKey]??-1;
   const scoreAt=index=>planScore(plans[index]);
+  const topPlans=(indices,limit)=>topIndices(indices,limit,scoreAt,(a,b)=>compareBoardPlans(plans[a],plans[b],options));
   const lens=(index,key)=>candidates[index].lens?.[key]??-1;
   const report=(done,total)=>onProgress(done,total,total?done/total:1,'Planning Boards');
 
@@ -32,7 +34,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     if(keepBoardBonuses&&plan&&!lite){
       validatedPlans.add(index);
       plans[index]=plan;
-    }else if(!validatedPlans.has(index)&&(!plans[index]||(plan&&planScore(plan)>=scoreAt(index)))){
+    }else if(!validatedPlans.has(index)&&compareBoardPlans(plan,plans[index],options)<=0){
       plans[index]=plan??null;
     }
   }
@@ -45,7 +47,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     const hasPlans=plans.some(Boolean);
     return candidates.map((row,index)=>({row,plan:plans[index]}))
       .filter((entry,index)=>keepBoardBonuses?validatedPlans.has(index):!hasPlans||entry.plan)
-      .sort((a,b)=>(b.plan?.after?.[scoreKey]??b.row[scoreKey])-(a.plan?.after?.[scoreKey]??a.row[scoreKey]))
+      .sort((a,b)=>compareSongResults(a.plan?.after??a.row,b.plan?.after??b.row,options,a.plan?.resetCount,b.plan?.resetCount))
       .slice(0,outputLimit).map(({row,plan})=>plan?{...row,...plan.after,plan}:row);
   }
   async function compatibility() {
@@ -58,7 +60,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
       report(++done,total);
     };
     for(const index of indices)await plan(index,true);
-    const finalists=topIndices(indices,fullLimit,scoreAt);
+    const finalists=topPlans(indices,fullLimit);
     total=done+finalists.length;
     for(const index of finalists)await plan(index,false);
     return results();
@@ -133,7 +135,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     }
     function nextRound() {
       round++;
-      const seeds=round<NEIGHBOR_SEEDS.length?topIndices(fullFinished,NEIGHBOR_SEEDS[round],scoreAt):[];
+      const seeds=round<NEIGHBOR_SEEDS.length?topPlans(fullFinished,NEIGHBOR_SEEDS[round]):[];
       if(!seeds.length){round=NEIGHBOR_SEEDS.length;walking=false;maybeFinish();return;}
       walking=true;
       ceilingByIndex=new Map();
@@ -147,7 +149,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     }
     function promoteNeighbors() {
       const eligible=roundCandidates.filter(index=>!planning.has(index)&&!fullScheduled.has(index));
-      const finalists=topIndices(eligible,NEIGHBOR_FINALISTS[round],scoreAt);
+      const finalists=topPlans(eligible,NEIGHBOR_FINALISTS[round]);
       pendingRoundFull=finalists.length;
       if(!finalists.length){nextRound();return;}
       for(const index of finalists){fullScheduled.add(index);removeQueuedPlans(index);}
@@ -185,7 +187,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     }
     function establishFrontier() {
       frontierReady=true;
-      const top=topIndices(primary,fullLimit,scoreAt);
+      const top=topPlans(primary,fullLimit);
       frontierScore=top.length?scoreAt(top[0]):0;
       const finalists=top.filter(index=>!fullScheduled.has(index));
       for(const index of finalists){fullScheduled.add(index);frontPending.add(index);removeQueuedPlans(index);}

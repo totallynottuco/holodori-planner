@@ -30,9 +30,7 @@ export function mobileTeam(row,payload,cards) {
   return {...row,entries,lineup};
 }
 
-export function createFinalistContext(data,payload,row,cards,options=payload.options,
-  boards=row.plan?.saves??row.boards??boardPlanningBaseline(payload.account.boards,payload.boardOpt),
-  ranks=row.plan?.ranks??payload.account.ranks){
+export function finalistRoster(payload,row,cards){
   const account=payload.account;
   let owned=account.owned;
   if(payload.options.goal==='next'&&nextPulls(row).length){
@@ -43,5 +41,11 @@ export function createFinalistContext(data,payload,row,cards,options=payload.opt
       owned[pull.id]={...nextCardEntry(card,payload.extras,pull,owned[pull.id]),owned:true};
     }
   }
-  return createReferenceScoreContext(data,owned,boards,ranks,options,account.dreamRank);
+  return owned;
+}
+
+export function createFinalistContext(data,payload,row,cards,options=payload.options,
+  boards=row.plan?.saves??row.boards??boardPlanningBaseline(payload.account.boards,payload.boardOpt),
+  ranks=row.plan?.ranks??payload.account.ranks){
+  return createReferenceScoreContext(data,finalistRoster(payload,row,cards),boards,ranks,options,payload.account.dreamRank);
 }

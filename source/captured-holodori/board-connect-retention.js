@@ -1,4 +1,5 @@
 import {boardReachability} from './unit-score-board-search';
+import {retainFundedBoardNodes} from './board-reset-retention';
 import {createReferenceScoreContext,evaluateReferenceTeam,referenceBoardNodeValues,referenceBoardTargetMatches} from './reference-rating-math';
 
 // Put an otherwise unused card back only in its own still-open slot. Place it
@@ -48,6 +49,17 @@ export function retainReferenceConnects(data,payload,response){
     const roster={...options.boardConnectEntries,...owned};
     const score=boards=>evaluateReferenceTeam(createReferenceScoreContext(data,owned,boards,plan.ranks??account.ranks,
       options,account.dreamRank),order,plan.after.outfitId,leader);
+    const acceptScoredLayout=(candidate,previous)=>{
+      // Only use this replay when it reproduces the native scenario.
+      if(options.lbCharts?.length||parent?.candidateId||parent?.pulls?.length)return false;
+      const before=score(previous),after=score(candidate);
+      for(const key of ['score','maxScore']){
+        if(!(Math.abs(before[key]-plan.after[key])<=0.01)||!(after[key]>=Math.max(before[key],plan.after[key])))return false;
+      }
+      Object.assign(plan.after,after);
+      if(parent)Object.assign(parent,after);
+      return true;
+    };
     const restored=restoreUnusedConnects(data,account,plan.saves,(candidate,owner,previous)=>{
       const effects=boards=>referenceBoardNodeValues(owner,data,boards,roster,account.dreamRank);
       const old=effects(previous);
@@ -56,23 +68,19 @@ export function retainReferenceConnects(data,payload,response){
         (node.songTrigger||node.kind==='paramGroup'||node.kind.startsWith('leaderActive')||
           order.some(card=>referenceBoardTargetMatches(node,owner,card))));
       if(!relevant)return true;
-      // Use the original native score when its scenario cannot be replayed.
-      if(options.lbCharts?.length||parent?.candidateId||parent?.pulls?.length)return false;
-      const before=score(previous),after=score(candidate);
-      for(const key of ['score','maxScore']){
-        if(!(Math.abs(before[key]-plan.after[key])<=0.01)||!(after[key]>=before[key]))return false;
-      }
-      Object.assign(plan.after,after);
-      if(parent)Object.assign(parent,after);
-      return true;
+      return acceptScoredLayout(candidate,previous);
     });
-    if(restored===plan.saves)return;
-    plan.saves=restored;
-    plan.changes=plan.changes.filter(change=>{
-      change.connects=change.connects.filter(({socket})=>
-        account.boards[change.owner]?.cards[socket]!==restored[change.owner]?.cards[socket]);
-      return change.connects.length||change.buys.length||change.resets.length;
-    });
+    if(restored!==plan.saves){
+      plan.saves=restored;
+      plan.changes=plan.changes.filter(change=>{
+        change.connects=change.connects.filter(({socket})=>
+          account.boards[change.owner]?.cards[socket]!==restored[change.owner]?.cards[socket]);
+        return change.connects.length||change.buys.length||change.resets.length;
+      });
+    }
+    if(!payload.boardOpt.litePlan&&plan.resetCount)
+      Object.assign(plan,retainFundedBoardNodes(data,{...payload,account:{...account,owned}},plan,
+        order.map(card=>card.characterId),leader,acceptScoredLayout));
   };
   reconcile(response.plan);
   for(const row of response.results??[])reconcile(row.plan,row);

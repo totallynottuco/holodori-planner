@@ -723,8 +723,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           maxResets:budget.maxResets,infiniteMaterials:this.boardUnlimited,materials,maxBoardPoints:this.boardMaxPoints,
           allInvited:this.boardAllInvited,branches:[...this.boardBranches],keep:{targets:{...this.boardKeep}},
            ...(Object.keys(this.boardProtection).length?{protection:{...this.boardProtection}}:{}),
-           ...(!this.boardOptimizeConnectors?{preserveConnects:true,connectorPaths:budget.connectorPaths}:{}),
-           ...(!this.boardOptimizeConnectors||Object.keys(this.boardProtection).length?{objective:this.objective}:{})};
+           ...(!this.boardOptimizeConnectors?{preserveConnects:true,connectorPaths:budget.connectorPaths}:{})};
       },
       needsChart(){return this.eventMode;},
       searchBlocker(){
@@ -1465,7 +1464,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         const protectedSetup=this.protectedBoardSetup;
         const boards=boardMode==='saved'?boardTable(mergeSavedBoards(imported,this.profile.savedBoards)):
           boardTable(protectedSetup?.boards??imported);
-        const pc = !this.ratingMode && !this.challengeMode && this.pc;
+        const pc = !this.ratingMode && !this.challengeMode && !this.unitMode && this.pc;
         const options = {
           goal:this.mode,focusCardIds:this.mode==='holomem'?[...this.lockedCardIds]:[],
           leaderMode:this.activeLeaderMode,outfitId:this.activeOutfitId,leaderChar:this.activeLeaderId,

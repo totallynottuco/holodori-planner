@@ -1,4 +1,5 @@
 import {referencePowerUpBonus} from './reference-rating-math.js';
+import {compareSongResults} from './optimizer-score-order.js';
 import {pinsBoardConnects,retainedConnectorPaths} from './board-protection.js';
 import {isTeamCardEligible,teamRarityFilter} from './team-card-pool.js';
 
@@ -230,6 +231,7 @@ export function prepareReferenceSearch(data,input) {
           !input.savedBoardMode||owned[id]?.owned||currentOwned[id]?.owned))},
   ]));
   let boardOpt=input.useBoards!==false&&input.boardOpt?.branches?.length?input.boardOpt:null;
+  if(boardOpt&&input.objective)boardOpt={...boardOpt,objective:input.objective};
   const rank=boardOpt?.maxBoardPoints?1_000_000:input.dreamRank??0;
   if(boardOpt?.preserveConnects&&boardOpt.ignoreExisting&&!boardOpt.connectorPaths){
     boardOpt={...boardOpt,connectorPaths:retainedConnectorPaths(boards,owner=>data.boards[owner],rank)};
@@ -254,8 +256,7 @@ export function prepareReferenceSearch(data,input) {
 const teamKey=row=>row.order.slice().sort().join('|');
 const pulls=row=>row.pulls?.length?row.pulls:row.candidateId?[{id:row.candidateId,new:true,copies:1}]:[];
 export function mergeReferenceResults(responses,options) {
-  const key=options.sortBy==='max'?'maxScore':'score';
-  const rows=responses.flatMap(response=>response.results??[]).sort((a,b)=>b[key]-a[key]);
+  const rows=responses.flatMap(response=>response.results??[]).sort((a,b)=>compareSongResults(a,b,options));
   const distinct=new Map();
   for(const row of rows){
     const upgrade=options.goal==='next'?pulls(row).map(pull=>pull.id+':'+(pull.new?'n':'b')+pull.copies).sort().join('|')+'#':'';
@@ -273,17 +274,18 @@ export function collectBoardFinalists(responses,options) {
   for(const row of responses.flatMap(response=>response.results??[])){
     const id=teamKey(row),current=teams.get(id);
     if(!current){teams.set(id,{...row,sources:new Set(row.source?[row.source]:[])});continue;}
-    if(row.lens&&current.lens){
-      for(const key of ['ceiling','saved','potential','max']){
-        if(row.lens[key]>current.lens[key])current.lens={...current.lens,[key]:row.lens[key]};
-      }
+    const best=compareSongResults(row,current,options)<0?row:current;
+    const lens={...current.lens};
+    for(const [key,value] of Object.entries(row.lens??{})){
+      if(lens[key]===undefined||value>lens[key])lens[key]=value;
     }
     if(row.source)current.sources.add(row.source);
+    teams.set(id,{...best,lens:current.lens||row.lens?lens:undefined,sources:current.sources});
   }
   const all=[...teams.values()];
-  if(!all.some(row=>row.lens))return all.sort((a,b)=>b[scoreKey]-a[scoreKey]).slice(0,96);
-  const byLens=key=>all.filter(row=>(row.lens?.[key]??-1)>=0).sort((a,b)=>b.lens[key]-a.lens[key]);
-  const bySource=key=>all.filter(row=>row.sources.has(key)).sort((a,b)=>(b.lens?.ceiling??-1)-(a.lens?.ceiling??-1));
+  if(!all.some(row=>row.lens))return all.sort((a,b)=>compareSongResults(a,b,options)).slice(0,96);
+  const byLens=key=>all.filter(row=>(row.lens?.[key]??-1)>=0).sort((a,b)=>b.lens[key]-a.lens[key]||compareSongResults(a,b,options));
+  const bySource=key=>all.filter(row=>row.sources.has(key)).sort((a,b)=>(b.lens?.ceiling??-1)-(a.lens?.ceiling??-1)||compareSongResults(a,b,options));
   const seen=new Set(),finalists=[];
   const take=(rows,max)=>{
     let added=0;

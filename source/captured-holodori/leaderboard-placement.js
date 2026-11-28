@@ -1,3 +1,4 @@
+import {ratingTotals,compareRatingTotals} from './optimizer-score-order.js';
 import {formatNumber} from './regional-formats.js';
 
 export const leaderboardRegions={global:'Global',japan:'Japan',asia:'Asia'};
@@ -34,12 +35,13 @@ export function compareLeaderboardPlaces(left,right,direction=1) {
 }
 
 export function rankedRatingLeaders(rows,standings,field,reversed) {
-  const entries=rows.map(row=>({row,place:projectedLeaderboardPlace(standings[row.leaderId]?.rows,row.ratingTotal)}));
+  const entries=rows.map(row=>({row,totals:ratingTotals(row.ratingContributors??[]),place:projectedLeaderboardPlace(standings[row.leaderId]?.rows,row.ratingTotal)}));
   const byPlacement=field==='placement'&&entries.some(entry=>entry.place);
   const compare=(a,b,direction=1)=>(byPlacement?compareLeaderboardPlaces(a.place,b.place,direction):0)||
     direction*(b.row.ratingTotal-a.row.ratingTotal);
-  const byName=(a,b)=>a.row.name.localeCompare(b.row.name);
-  entries.sort((a,b)=>compare(a,b)||byName(a,b));
+  const withinRank=(a,b)=>compareRatingTotals(a.totals,b.totals)||(a.row.ratingResets??0)-(b.row.ratingResets??0)||
+    a.row.name.localeCompare(b.row.name);
+  entries.sort((a,b)=>compare(a,b)||withinRank(a,b));
   let rank=0;
   for(const [index,entry] of entries.entries()){
     const sameAsPrevious=index>0&&compare(entry,entries[index-1])===0;
@@ -47,6 +49,6 @@ export function rankedRatingLeaders(rows,standings,field,reversed) {
     entry.rank=rank;
     entry.tied=sameAsPrevious||index+1<entries.length&&compare(entry,entries[index+1])===0;
   }
-  if(reversed)entries.sort((a,b)=>compare(a,b,-1)||byName(a,b));
+  if(reversed)entries.sort((a,b)=>compare(a,b,-1)||withinRank(a,b));
   return entries;
 }

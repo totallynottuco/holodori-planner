@@ -126,14 +126,18 @@ fn scoreUnits(@builtin(global_invocation_id) id: vec3u) {
 function boardMetric(scores,{sortBy='avg',merged=false,rangeWeights},eventBonus=0,epPermil){
   const index=sortBy==='max'?1:0;
   if(merged){
-    const top=scores.map(score=>score[index]).sort((a,b)=>b-a).slice(0,3);
-    return {value:top.reduce((total,score)=>total+Math.ceil(score/5000),0),
-      tie:top.reduce((total,score)=>total+score,0)};
+    const top=[...scores].sort((a,b)=>Math.ceil(b[index]/5000)-Math.ceil(a[index]/5000)||
+      Math.round(b[index])-Math.round(a[index])||b[1-index]-a[1-index]).slice(0,3);
+    return {value:top.reduce((n,row)=>n+Math.ceil(row[index]/5000),0),
+      tie:top.reduce((n,row)=>n+Math.round(row[index]),0),otherScore:top.reduce((n,row)=>n+Math.round(row[1-index]),0)};
   }
-  let total=scores.reduce((sum,row,i)=>sum+row[index]*(rangeWeights?.[i]??1),0);
-  if(eventBonus>0)total=Math.ceil(total*(1+eventBonus/1000));
-  if(epPermil!==undefined)total=(120+total/15000)*(1+epPermil/1000);
-  return {value:total,tie:total};
+  function total(metric){
+    let value=scores.reduce((sum,row,i)=>sum+row[metric]*(rangeWeights?.[i]??1),0);
+    if(eventBonus>0)value=Math.ceil(value*(1+eventBonus/1000));
+    return epPermil===undefined?value:(120+value/15000)*(1+epPermil/1000);
+  }
+  const value=total(index);
+  return {value,tie:value,otherScore:total(1-index)};
 }
 
 /** Rank funded proposals on the GPU, with shared reference math for finalists. */
@@ -164,7 +168,7 @@ export function createGpuObjectiveScorer(kernels,scoreTimelines=createGpuTradeSc
       }
       return batches.map(value=>({value,tie:value}));
     }
-    const scores=await scoreTimelines(trials.map(trial=>trial.windows),options.sortBy==='max');
+    const scores=await scoreTimelines(trials.map(trial=>trial.windows));
     return scores?.map((row,index)=>boardMetric(row,options,trials[index].eventBonus,trials[index].epPermil))??null;
   };
 }
