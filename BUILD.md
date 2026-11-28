@@ -14,6 +14,6 @@ powershell -File scripts/package-holodori.ps1
 powershell -File scripts/verify-holodori-package.ps1 -PackageOnly
 ```
 
-Packaging requires Inno Setup 6.5 or newer and a Microsoft-signed x64 WebView2 offline installer. Use PowerShell 7 for hosted builds so unchanged media archives retain the same bytes and hashes as the published packs. Upload the verified `hosted-core` parts to the media feed and put the single Setup executable from `release/local-setup/download` on the app release. `release/local-setup` also contains an offline installer and its adjacent payload folder.
+Packaging requires Python 3.9+, Inno Setup 6.5 or newer and a Microsoft-signed x64 WebView2 offline installer. Use PowerShell 7 for hosted builds so unchanged media archives retain the same bytes and hashes as the published packs. Keep the previous release's verified core available when building. For a same-version reissue, also retain the original build's core. Setup can then update either installation with a verified patch. Upload the generated core parts and patches from `hosted-core` to the media feed and put the single Setup executable from `release/local-setup/download` on the app release. The separate offline Setup uses its adjacent payload folder.
 
 See [THIRD_PARTY.md](THIRD_PARTY.md) and the [license notices](licenses) for attribution and license terms.

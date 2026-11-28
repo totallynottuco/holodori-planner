@@ -59,7 +59,15 @@ if($mediaManifest.baseUrl){
  $setupEntries+=$downloadName
  $publishedSetup=Join-Path $setupRoot $downloadName
  if((Get-Item -LiteralPath $publishedSetup).Length -gt 32MB){throw 'Download Setup exceeds the updater limit'}
- $parts=@(Get-ChildItem -LiteralPath (Join-Path $setupRoot 'hosted-core') -File | Sort-Object Name)
+ $hosted=Join-Path $setupRoot 'hosted-core'
+ $parts=@(Get-ChildItem -LiteralPath $hosted -Filter 'core-*.bin' -File | Sort-Object Name)
+ $patches=@(Get-ChildItem -LiteralPath $hosted -Filter 'patch-*.bin' -File)
+ if($patches.Count -gt 2){throw 'Unexpected extra differential updates in Setup staging'}
+ foreach($patch in $patches){
+  if($patch.Name -cne ('patch-'+(Get-FileHash -LiteralPath $patch.FullName).Hash.ToLowerInvariant()+'.bin') -or
+     $patch.Length -ge ($parts | Measure-Object Length -Sum).Sum){throw 'Invalid or oversized differential update'}
+  $setupEntries+='hosted-core/'+$patch.Name
+ }
  if(!$parts.Count -or $parts[0].Name -cnotmatch '^core-([0-9a-f]{64})-000\.bin$'){throw 'Missing hosted core parts'}
  $coreHash=$Matches[1]
  $temporary=Join-Path $setupRoot ([IO.Path]::GetRandomFileName())
@@ -97,6 +105,9 @@ if($mediaManifest.baseUrl){
  }finally{Remove-Item -LiteralPath $temporary}
 }
 $sums=Get-Content -LiteralPath (Join-Path $setupRoot 'SHA256SUMS.txt')
+$actualEntries=@(Get-ChildItem -LiteralPath $setupRoot -File -Recurse | ForEach-Object {$_.FullName.Substring($setupRoot.Length+1).Replace('\','/')})
+if(Compare-Object ($setupEntries+@('SHA256SUMS.txt')) $actualEntries){throw 'Unexpected or missing file in the distribution'}
+if(@($sums).Count -ne $setupEntries.Count){throw 'Unexpected entries in Setup checksums'}
 foreach($name in $setupEntries){
  $hash=(Get-FileHash -LiteralPath (Join-Path $setupRoot $name)).Hash.ToLowerInvariant()
  if("$hash  $name" -cnotin $sums){throw "Setup payload hash mismatch: $name"}

@@ -26,10 +26,10 @@ $previous=Join-Path $release ".setup-previous-$PID"
 $payload=Join-Path $staging 'payload'
 $setupName="Hololive-Dreams-Planner-$($build.version)-Windows-x64-Setup.exe"
 $libraries=[ordered]@{
-    Outfits=@('hololive-dist/assets/outfits','outfits.zip','(?:^index\.json$|\.(?:webp|gz)$)')
-    Animations=@('hololive-assets/animations','animations.zip','\.webm$')
-    Charts=@('hololive-dist/assets/chart-artwork','charts.zip','(?:^index\.json$|\.png$)')
-    Music=@('hololive-dist/assets/team-optimizer/soundtracks','music.zip','(?:^index\.json$|\.ogg$)')
+    Outfits=@('hololive-dist/assets/outfits','outfits.zip','^(?:index\.json|room-\d{5}\.webp|thumb-\d{5}-[a-z]+-\d{4}-\d{2}\.webp|\d{5}-[a-z]+-\d{4}-\d{2}\.(?:atlas-\d+\.webp|mesh\.gz|reaction-\d+\.gz))$')
+    Animations=@('hololive-assets/animations','animations.zip','^\d{5}-\d-[a-z]+-\d{4}-\d{2}/(?:full-[01]|signature)\.webm$')
+    Charts=@('hololive-dist/assets/chart-artwork','charts.zip','^(?:index\.json|m\d{4}_(?:easy|normal|hard|expert)\.png)$')
+    Music=@('hololive-dist/assets/team-optimizer/soundtracks','music.zip','^(?:index\.json|m\d{4}\.ogg)$')
 }
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -62,7 +62,7 @@ function Write-MediaArchive($libraryRoot, $archivePath, $pattern) {
     } finally {$archive.Dispose()}
 }
 
-function Write-CoreArchive($archivePath) {
+function Write-CoreArchive($archivePath, $installedIndex) {
     $files=[ordered]@{
         'holodori-desktop.exe'=$exe.FullName
         'capture/holodori-account-reader.dll'=(Join-Path $root 'src-tauri/resources/capture/holodori-account-reader.dll')
@@ -70,9 +70,11 @@ function Write-CoreArchive($archivePath) {
         'THIRD_PARTY.md'=(Join-Path $root 'THIRD_PARTY.md')
     }
     $licenseDirectory=Join-Path $root 'licenses'
-    foreach($file in (Get-ChildItem -LiteralPath $licenseDirectory -Recurse -File | Sort-Object FullName)){
-        $files[$file.FullName.Substring($root.Length+1).Replace('\','/')]=$file.FullName
+    foreach($name in $licenseNames){
+        $files["licenses/$name"]=Join-Path $licenseDirectory $name
     }
+    $installedRows=foreach($name in $files.Keys){'{0}|{1}' -f $name,(Get-FileHash -LiteralPath $files[$name]).Hash}
+    $installedRows | Set-Content -LiteralPath $installedIndex -Encoding Ascii
     $archive=[IO.Compression.ZipFile]::Open($archivePath,[IO.Compression.ZipArchiveMode]::Create)
     try{
         foreach($name in $files.Keys){Write-ArchiveEntry $archive $files[$name] $name ([IO.Compression.CompressionLevel]::Fastest)}
@@ -88,6 +90,10 @@ function Remove-GeneratedDirectory($directory, $leaf) {
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
 
+$licenseNames=@('Holodori-Planner-MIT.txt','LINE-Seed-Sans-App.txt','npm-notices.txt','SIL-OFL-1.1.txt')
+if(Compare-Object $licenseNames @(Get-ChildItem -LiteralPath (Join-Path $root 'licenses') -File -Recurse -Name)){
+    throw 'Review the changed license file list before building Setup.'
+}
 if((Test-Path -LiteralPath $staging) -or (Test-Path -LiteralPath $previous)){throw 'Setup staging directory already exists.'}
 if(Test-Path -LiteralPath $output){
     $existing=Get-Item -LiteralPath $output
@@ -123,7 +129,8 @@ try {
     $manifest | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $manifestPath -Encoding Ascii
     if($PayloadUrl){
         $core=Join-Path $payload 'core.zip'
-        Write-CoreArchive $core
+        $installedIndex=Join-Path $staging 'installed-core-index.txt'
+        Write-CoreArchive $core $installedIndex
         $coreBytes=(Get-Item -LiteralPath $core).Length
         $coreHash=(Get-FileHash -LiteralPath $core).Hash.ToLowerInvariant()
         $coreArchive=Join-Path $payload "core-$coreHash.zip"
@@ -136,6 +143,12 @@ try {
         $chunkArguments+=@('-',$partitions,(Join-Path $staging 'hosted-core'))
         node (Join-Path $PSScriptRoot 'chunk-media-feed.mjs') @chunkArguments
         if($LASTEXITCODE -ne 0){throw 'Hosted media index generation failed.'}
+        $patchMetadata=python (Join-Path $PSScriptRoot 'prepare-core-patch.py') $coreArchive $release $build.version (Join-Path $staging 'hosted-core')
+        if($LASTEXITCODE -ne 0){throw 'Differential update generation or round-trip verification failed.'}
+        $patches=@($patchMetadata | ConvertFrom-Json | ForEach-Object {$_} | Where-Object {$_.patch} | Sort-Object base -Unique)
+        foreach($patch in $patches){
+            Add-Content -LiteralPath $hostedIndex -Encoding Ascii -Value ('core-{0}.patch|patch-{1}.bin|{1}' -f $patch.base,$patch.patch)
+        }
         $definitions += '#define HostedPayloadIndex "{0}"' -f $hostedIndex
     }
     $definitions += '#define MediaManifest "{0}"' -f $manifestPath
@@ -147,8 +160,14 @@ try {
         $download=Join-Path $staging 'download'
         [void](New-Item -ItemType Directory -Path $download)
         Add-Content -LiteralPath $metadata -Encoding Ascii -Value @(
-            ('#define CoreBytes {0}' -f $coreBytes), ('#define CoreHash "{0}"' -f $coreHash)
+            ('#define CoreBytes {0}' -f $coreBytes), ('#define CoreHash "{0}"' -f $coreHash),
+            ('#define InstalledCoreIndex "{0}"' -f $installedIndex)
         )
+        if($patches.Count){
+            $targets=@($patches.target | Sort-Object -Unique)
+            if($targets.Count -ne 1){throw 'Differential updates must reconstruct the same verified core.'}
+            Add-Content -LiteralPath $metadata -Encoding Ascii -Value ('#define PatchedCoreHash "{0}"' -f $targets[0])
+        }
         & $compilerPath '/Q' "/O$download" "/DProjectRoot=$root" "/DAppVersion=$($build.version)" "/DPayloadMetadata=$metadata" (Join-Path $PSScriptRoot 'holodori-setup.iss')
         if($LASTEXITCODE -ne 0){throw 'Download Setup compilation failed.'}
         if((Get-Item -LiteralPath (Join-Path $download $setupName)).Length -gt 32MB){
@@ -157,7 +176,7 @@ try {
         Remove-Item -LiteralPath $coreArchive
     }
     Remove-Item -LiteralPath $metadata
-    if($PayloadUrl){Remove-Item -LiteralPath $hostedIndex}
+    if($PayloadUrl){Remove-Item -LiteralPath $hostedIndex,$installedIndex}
     $checksums=Get-ChildItem -LiteralPath $staging -File -Recurse | Sort-Object FullName | ForEach-Object {
         '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant(),$_.FullName.Substring($staging.Length+1).Replace('\','/')
     }

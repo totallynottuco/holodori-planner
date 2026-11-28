@@ -44,7 +44,8 @@ Name: music; Description: "Soundtracks"; Types: full
 Source: "{#HostedPayloadIndex}"; DestName: "hosted-payload-index.txt"; Flags: dontcopy
 #endif
 #ifdef CoreHash
-Source: "{code:PayloadPath|core.zip}"; DestDir: "{app}"; ExternalSize: {#CoreBytes}; Flags: external extractarchive recursesubdirs ignoreversion
+Source: "{#InstalledCoreIndex}"; DestName: "installed-core-index.txt"; Flags: dontcopy
+Source: "{code:PayloadPath|core.zip}"; DestDir: "{app}"; ExternalSize: {#CoreBytes}; Flags: external extractarchive recursesubdirs ignoreversion; Check: CorePrepared
 #else
 Source: "{#ProjectRoot}\src-tauri\target\release\holodori-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectRoot}\src-tauri\resources\capture\holodori-account-reader.dll"; DestDir: "{app}\capture"; Flags: ignoreversion
@@ -163,6 +164,36 @@ begin
   PayloadFiles.Add(Path);
 end;
 
+#ifdef CoreHash
+function CorePrepared: Boolean;
+begin
+  Result := (PayloadFiles <> nil) and (PayloadFiles.IndexOf('core.zip') >= 0);
+end;
+
+function InstalledCoreMatches: Boolean;
+var
+  Rows: TArrayOfString;
+  I, Sep: Integer;
+  Path, Name, Hash: String;
+begin
+  Result := False;
+  if not FileExists(ExpandConstant('{app}\unins000.dat')) then Exit;
+  Path := ExpandConstant('{tmp}\installed-core-index.txt');
+  if not FileExists(Path) then ExtractTemporaryFile('installed-core-index.txt');
+  if not LoadStringsFromFile(Path, Rows) or (GetArrayLength(Rows) = 0) then Exit;
+  for I := 0 to GetArrayLength(Rows) - 1 do begin
+    Sep := Pos('|', Rows[I]);
+    Name := Copy(Rows[I], 1, Sep - 1);
+    Hash := Copy(Rows[I], Sep + 1, Length(Rows[I]));
+    StringChangeEx(Name, '/', '\', True);
+    Path := ExpandConstant('{app}\') + Name;
+    if not FileExists(Path) then Exit;
+    if CompareText(GetSHA256OfFile(Path), Hash) <> 0 then Exit;
+  end;
+  Result := True;
+end;
+#endif
+
 #ifdef PayloadUrl
 procedure DownloadPayload(Name, Hash: String);
 var
@@ -231,11 +262,96 @@ begin
     Exit;
   end;
 #ifdef PayloadUrl
+  Path := ExpandConstant('{tmp}\') + Name;
+  if FileExists(Path) and (CompareText(GetSHA256OfFile(Path), Hash) = 0) then begin
+    RememberPayload(Name, Path);
+    Exit;
+  end;
   DownloadPayload(Name, Hash);
 #else
   RaiseException(Name + ' is missing. Keep the payload folder beside Setup for an offline installation.');
 #endif
 end;
+
+#ifdef PatchedCoreHash
+function ApplyCoreDelta(Flags: Int64; Source, Delta, Target: String): BOOL;
+  external 'ApplyDeltaW@msdelta.dll stdcall delayload';
+
+function FindPatchHash(Name: String): String;
+var
+  Path, Row: String;
+  Rows: TArrayOfString;
+  I: Integer;
+begin
+  Result := '';
+  Path := ExpandConstant('{tmp}\hosted-payload-index.txt');
+  if not FileExists(Path) then ExtractTemporaryFile('hosted-payload-index.txt');
+  if not LoadStringsFromFile(Path, Rows) then Exit;
+  for I := 0 to GetArrayLength(Rows) - 1 do begin
+    Row := Rows[I];
+    if Pos(Name + '|', Row) = 1 then begin
+      Result := Copy(Row, Length(Row) - 63, 64);
+      Exit;
+    end;
+  end;
+end;
+#endif
+
+#ifdef CoreHash
+procedure QueueCore;
+#ifdef PatchedCoreHash
+var
+  Source, Target, PatchName, PatchHash: String;
+  Applied: Boolean;
+#endif
+begin
+  if InstalledCoreMatches then begin
+    Log('All installed core files match. Skipping the core transfer.');
+    Exit;
+  end;
+  if FileExists(LocalPayload('core.zip')) or FileExists(LocalPayload('core-{#CoreHash}.zip')) then begin
+    QueuePayload('core.zip', '{#CoreHash}');
+    Exit;
+  end;
+#ifdef PatchedCoreHash
+  Source := ExpandConstant('{app}\holodori-desktop.exe');
+  if FileExists(Source) then begin
+    PatchName := 'core-' + Lowercase(GetSHA256OfFile(Source)) + '.patch';
+    PatchHash := FindPatchHash(PatchName);
+  end;
+  if PatchHash <> '' then begin
+    Target := ExpandConstant('{tmp}\updated-core.zip');
+    if not FileExists(Target) or (CompareText(GetSHA256OfFile(Target), '{#PatchedCoreHash}') <> 0) then begin
+      try
+        QueuePayload(PatchName, PatchHash);
+      except
+        if DownloadPage.AbortedByUser then RaiseException(GetExceptionMessage);
+        Log('Differential update unavailable. Using the complete core.');
+        QueuePayload('core.zip', '{#CoreHash}');
+        Exit;
+      end;
+      if FileExists(Target) then DeleteFile(Target);
+      try
+        Applied := ApplyCoreDelta(0, Source, PayloadPath(PatchName), Target);
+      except
+        Applied := False;
+      end;
+      if Applied then Applied := CompareText(GetSHA256OfFile(Target), '{#PatchedCoreHash}') = 0;
+      if not Applied then begin
+        Log('Windows could not reconstruct the verified core. Using the complete core.');
+        DeleteFile(Target);
+        QueuePayload('core.zip', '{#CoreHash}');
+        Exit;
+      end;
+    end;
+    RememberPayload('core.zip', Target);
+    Log('Using the verified differential update.');
+    Exit;
+  end;
+#endif
+  QueuePayload('core.zip', '{#CoreHash}');
+end;
+#endif
 
 function HasCurrentMedia(Folder, Hash: String): Boolean;
 var
@@ -279,7 +395,7 @@ procedure InitializeWizard;
 begin
   PayloadFiles := TStringList.Create;
   DownloadPage := CreateDownloadPage('Downloading selected files',
-    'Setup downloads only the selected media and any missing Windows runtime.', nil);
+    'Preparing the planner and any selected downloads.', nil);
   DownloadPage.ShowBaseNameInsteadOfUrl := True;
 end;
 
@@ -295,7 +411,7 @@ begin
   try
     WaitForPlanner;
 #ifdef CoreHash
-    QueuePayload('core.zip', '{#CoreHash}');
+    QueueCore;
 #endif
     if NeedsWebView2 then QueuePayload('WebView2RuntimeInstaller.exe', '{#WebView2Hash}');
     if InstallMedia then begin

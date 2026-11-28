@@ -684,12 +684,11 @@ for(const file of ['hdsolver.js','hdsolver.wasm','event-titles.json'])
   await fs.copyFile(path.join(root,'evidence/team-optimizer/reference',file),path.join(optimizerAssets,file));
 for(const file of ['solver-data.json','optimizer-events.json','song-lengths.json','song-unlocks.json'])
   await fs.copyFile(path.join(root,'source/hololive/scoring-reviewed/compact',file),path.join(optimizerAssets,file));
-for (const file of ['game-scoring-release.json','optimizer-charts.json', 'optimizer-chart-events-v3.bin',
+// The offline scorer verifies and decodes its scoring data, denominators, chart
+// index and event bytes from game-scoring-release.json as a single release.
+for (const file of ['game-scoring-release.json',
   'optimizer-preview-lanes.json','optimizer-preview-lanes.bin','optimizer-preview-hits.json','optimizer-preview-geometry.json']) {
   await fs.copyFile(path.join(root, 'source/hololive/scoring-reviewed', file), path.join(optimizerAssets, file));
-}
-for (const file of ['scoring.json', 'chart-denominators.json']) {
-  await fs.copyFile(path.join(root, 'source/hololive/vendor/data', file), path.join(optimizerAssets, file));
 }
 for(const dir of ['jackets','portraits','event-banners'])
   await fs.cp(path.join(root,'evidence/team-optimizer/reference/ui-assets',dir),path.join(optimizerAssets,dir),{recursive:true});
