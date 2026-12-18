@@ -98,7 +98,7 @@ export function boardResetCuts(nodes,save,dreamRank){
   return cuts;
 }
 
-function affectsTeam(node,owner,order,leader) {
+export function affectsTeam(node,owner,order,leader) {
   if(node.songTrigger||!statKinds.has(node.kind)&&!skillKinds.has(node.kind))return false;
   if(node.charTrigger==='WORK'||node.charTrigger==='SET_LIVE_LEADER'&&owner!==leader)return false;
   if(node.kind==='paramGroup')return order.some(card=>card.groupingIds.includes(node.targetGrouping));

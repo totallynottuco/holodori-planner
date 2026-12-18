@@ -92,9 +92,9 @@ export function finalizeUnitScoreOrders(data,payload,rows) {
   }).sort(compareUnitScore);
 }
 
-export function searchUnitScore(data,payload,seeds,{progress=()=>{}}={}) {
+export function searchUnitScore(data,payload,seeds,{progress=()=>{},screeningContext}={}) {
   const {options,account,boardOpt}=payload;
-  const context=unitScoreContext(data,payload,boardPlanningBaseline(account.boards,boardOpt));
+  const context=screeningContext??unitScoreContext(data,payload,boardPlanningBaseline(account.boards,boardOpt));
   const available=data.cards.filter(card=>account.owned[card.id]?.owned&&isTeamCardEligible(card,options));
   const cards=new Map(available.map(card=>[card.id,card]));
   const locked=new Set(options.focusCardIds);

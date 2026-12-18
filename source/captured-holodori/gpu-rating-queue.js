@@ -86,7 +86,7 @@ export function serveRatingLane(port,engine){
   });
 }
 
-export function createGpuRatingPool(selection,source,leaderConcurrency,host){
+export function createGpuRatingPool(selection,catalog,leaderConcurrency,host){
   const count=Math.min(4,Math.max(1,(navigator.hardwareConcurrency||4)-1));
   const workers=[],clients=[],free=[],scores=[],lineups=[],boards=[];
   const accountIds=new WeakMap(),accountsByLane=[];
@@ -121,14 +121,19 @@ export function createGpuRatingPool(selection,source,leaderConcurrency,host){
   });
   async function start(){
     const devicePorts=[],lanes=[];
+    const encoded=new TextEncoder().encode(JSON.stringify(catalog));
     for(let index=0;index<count;index++){
       const device=new MessageChannel(),jobs=new MessageChannel();
       devicePorts.push(device.port1);
       clients.push(channel(jobs.port1));
+      // The first message on each lane is the already selected scoring
+      // catalog. No catalog fetch or large payload relayed by the UI.
+      const bytes=index===count-1?encoded:encoded.slice();
+      jobs.port1.postMessage(bytes,[bytes.buffer]);
       lanes.push([device.port2,jobs.port2]);
     }
     await Promise.all([spawn({type:'gpu-rating-device'},devicePorts),
-      ...lanes.map(ports=>spawn({type:'gpu-rating-lane',source,selection},ports))]);
+      ...lanes.map(ports=>spawn({type:'gpu-rating-lane',selection},ports))]);
     free.push(...clients.keys());
   }
   function pump(){

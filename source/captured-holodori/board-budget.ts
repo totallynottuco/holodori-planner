@@ -2,16 +2,17 @@ import {accountManifest,resolveBoardNodes} from '../hololive/vendor/shared/accou
 import {boardChanges,type SavedBoards} from './saved-boards';
 
 type Amounts=Record<string,number>;
-export type BoardBill={bought:Amounts;refunded:Amounts;resets:number};
+export type BoardBill={bought:Amounts;refunded:Amounts;resets:number;resetMembers:number};
 type Limits={stock:Amounts;maxResets:number|null;infiniteMaterials:boolean};
 
 export function boardBill(before:SavedBoards,targets:SavedBoards,allowRefunds=true):BoardBill{
   const bought:Amounts={},refunded:Amounts={};
-  let resets=0;
+  let resets=0,resetMembers=0;
   for(const [owner,target] of Object.entries(targets)){
     const changes=boardChanges(before[owner],target).filter(change=>change.kind!=='connect');
     if(!changes.length)continue;
     const nodes=new Map(resolveBoardNodes(owner).map(node=>[node.groupId,node]));
+    const previousResets=resets;
     for(const {id,kind} of changes){
       const node=nodes.get(id);
       if(!node)throw Error(`Board node ${id} for ${owner} is unavailable in the local catalog.`);
@@ -21,8 +22,9 @@ export function boardBill(before:SavedBoards,targets:SavedBoards,allowRefunds=tr
       const ledger=kind==='reset'?refunded:bought;
       for(const {resource,quantity} of node.costs)ledger[resource]=(ledger[resource]??0)+quantity;
     }
+    if(resets>previousResets)resetMembers++;
   }
-  return {bought,refunded,resets};
+  return {bought,refunded,resets,resetMembers};
 }
 
 export const resetGold=(resets:number)=>resets*accountManifest.boardReset.hologoldCostPerRemovedNode;

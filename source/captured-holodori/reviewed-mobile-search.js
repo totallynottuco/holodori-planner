@@ -78,7 +78,7 @@ function boundedMobileSetups(roster,memberOf,options,outfits,chartCount){
   return setups;
 }
 
-export async function searchReviewedMobile(responses,{options,roster,memberOf,score,buildRow,planRows,resetFreePlans,deepen,keepBoardBonuses=false,progress,rankScore,compareScores,scenarioKey,onUnverified,outfits,chartCount=1}) {
+export async function searchReviewedMobile(responses,{options,roster,memberOf,score,buildRow,planRows,resetFreePlans,deepen,replanNeighbors,keepBoardBonuses=false,progress,rankScore,compareScores,scenarioKey,onUnverified,outfits,chartCount=1}) {
   const metric=options.sortBy==='max'?'maximum':'average';
   const value=row=>rankScore?rankScore(row.reviewedScore):row.reviewedScore[metric];
   const compare=(a,b)=>compareScores?compareScores(a.reviewedScore,b.reviewedScore)||
@@ -146,7 +146,8 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     if(firstUnverified)throw firstUnverified;
     return null;
   }
-  progress(evaluated.size,seedLimit,1,'Scoring Mobile teams');
+  const lineupEnd=planRows ? .14 : .53;
+  progress(evaluated.size,seedLimit,lineupEnd*.2,'Scoring teams');
   const locked=new Set(options.focusCardIds);
   const roundBudget=32;
   for(let round=0;round<2;round++){
@@ -160,7 +161,7 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
         else if(consider(next.value,true))remaining--;
       }
     }
-    progress(round+1,2,(round+1)/2,'Refining Mobile teams');
+    progress(round+1,2,lineupEnd*(round+1)/2,options.pc?'Refining PC teams':'Refining Mobile teams');
     if(remaining===roundBudget)break;
   }
   let rows=ranked();
@@ -180,7 +181,7 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
         }
       }
       if(best)exact.push(best);
-      progress(index+1,complete.length,(index+1)/complete.length,'Checking small Mobile rosters');
+      progress(index+1,complete.length,lineupEnd+.05*(index+1)/complete.length,'Checking small rosters');
     }
     rows=[...exact,...rows].sort(compare);
     if(!rows.length&&firstUnverified)throw firstUnverified;
@@ -213,7 +214,7 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     }
   }
   if(deepen&&!keepBoardBonuses){
-    progress(0,1,.99,'Refining final teams');
+    progress(0,1,.66,'Refining final teams');
     const candidates=await deepen(distinct(rows).slice(0,3));
     const refined=candidates.flatMap(candidate=>{
       try {
@@ -238,26 +239,47 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     for(const row of alternatives)rows.push(inspect({...row,...buildRow(row,row.plan)}));
     rows.sort(compare);
   }
+  function bestOrder(seed,report){
+    let best;
+    let checked=0;
+    for(const order of finalistOrders(seed.order)){
+      const proposal=inspect({...seed,order});
+      if(!best||compare(proposal,best)<0)best=proposal;
+      if(report&&++checked%8===0)report(checked/120);
+    }
+    const after=buildRow(best,best.plan);
+    const winner={...best,...after,reviewedScore:best.reviewedScore};
+    if(seed.plan){
+      const original={...winner,plan:undefined,boards:undefined};
+      const baseline=buildRow(original);
+      const before=inspect({...original,...baseline});
+      winner.plan={...seed.plan,orderExhaustive:true,before:{...seed.plan.before,...baseline,reviewedScore:before.reviewedScore},
+        after:{...seed.plan.after,...after,reviewedScore:winner.reviewedScore}};
+    }
+    return winner;
+  }
   if(!options.pc){
     const finalists=finalistSetups(rows,Math.max(6,options.topN),scenarioKey);
     rows=finalists.map((seed,index)=>{
-      let best;
-      for(const order of finalistOrders(seed.order)){
-        const proposal=inspect({...seed,order});
-        if(!best||compare(proposal,best)<0)best=proposal;
-      }
-      const after=buildRow(best,best.plan);
-      const winner={...best,...after,reviewedScore:best.reviewedScore};
-      if(seed.plan){
-        const original={...winner,plan:undefined,boards:undefined};
-        const baseline=buildRow(original);
-        const before=inspect({...original,...baseline});
-        winner.plan={...seed.plan,orderExhaustive:true,before:{...seed.plan.before,...baseline,reviewedScore:before.reviewedScore},
-          after:{...seed.plan.after,...after,reviewedScore:winner.reviewedScore}};
-      }
-      progress(index+1,finalists.length,(index+1)/finalists.length,'Checking all 120 Mobile slot orders');
+      const winner=bestOrder(seed);
+      progress(index+1,finalists.length,.76+.12*(index+1)/finalists.length,'Checking slot orders');
       return winner;
     }).sort(compare);
+  }
+  // A reference or kernel score is only a proposal. Compare against the
+  // finished results using this run's verified chart and event rules.
+  if(planRows&&replanNeighbors&&rows.length&&!scenarioKey&&chartCount===1){
+    progress(0,1,.89,'Checking alternative teams');
+    const picks=await replanNeighbors(distinct(rows).slice(0,options.topN));
+    for(const [index,seed] of picks.entries()){
+      try{
+        rows.push(bestOrder(seed,part=>progress(index,picks.length,.89+.11*(index+part)/picks.length,'Checking alternative teams')));
+      }catch(error){
+        if(!(error instanceof MobileCoverageError))throw error;
+        onUnverified?.(error);
+      }
+    }
+    rows.sort(compare);
   }
   return {rows:distinct(rows).slice(0,options.topN),scored};
 }

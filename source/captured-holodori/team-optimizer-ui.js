@@ -7,6 +7,7 @@ import {loadOptimizerPreferences,ratingQuickCounts,saveOptimizerPreferences} fro
 import {boardChangeBadge,boardConnectArtwork,createHolomemBoard} from './holomem-board-ui';
 import {boardNodeLabel,connectCard} from './holomem-board';
 import {accountProgressMemoryBonus} from './account-progress';
+import {runClock,clockText} from './optimizer-progress';
 import {currentBoards,currentPointRows,currentMemberRank,currentOwnedCards,currentGachaPoints,currentUpgradeBonus,currentDreamRank,savedPlanBases} from './current-account';
 import {automaticChapter,defaultEvent,eventStatus} from './optimizer-events';
 import {optimizerPowerUpPresets,referencePowerUpOverride,referenceSearchRoster} from './reference-team-solver';
@@ -128,7 +129,8 @@ const colors = [['red','leader'],['blue','card'],['yellow','content'],['green','
 const boardItems = colors.flatMap(([color,branch])=>['Cube','Hexa'].map((kind,index)=>({
   id:`item-skill_tree_${branch}-${index+1}`,key:color+kind,label:`${capitalize(color)} ${kind}`,
 })));
-boardItems.push({id:'item-skill_tree_leader-3',key:'redStarCube',label:'Red Star Cube'});
+const starCube={id:'item-skill_tree_leader-3',key:'redStarCube',label:'Red Star Cube'};
+boardItems.push(starCube);
 const boardRosterGroups=accountRosterBranches.flatMap(branch=>branch.generations);
 const boardRosterOrder=new Map(boardRosterGroups.flatMap((group,index)=>
   group.characters.map((member,order)=>[member.id,{group,index,order}])));
@@ -170,6 +172,30 @@ function previewLanes(chart){
 
 /** Team search and planning inside the captured Seelie shell. */
 export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headingClass,titleClass}) {
+  // Only this component ticks. Updating elapsed time must never re-render
+  // the setup form, leaderboard, card artwork or inline Boards.
+  const SearchMeter={
+    props:{clock:Object},
+    data(){return {sample:this.clock.read()};},
+    mounted(){this.timer=setInterval(()=>{this.sample=this.clock.read();},150);},
+    beforeUnmount(){clearInterval(this.timer);},
+    render(){
+      const {phase,fraction,elapsed,remaining}=this.sample;
+      const pct=formatNumber(fraction,{style:'percent'});
+        const eta=remaining!=null?'About '+clockText(remaining)+' left':fraction>=.9?'Finishing…':'Estimating…';
+      return h('div',{class:'holo-encore-search-progress'},[
+        h('div',{class:'holo-encore-search-status text-sm text-gray-400'},[
+          h('span',{role:'status',title:phase},phase),
+          h('div',{class:'holo-encore-search-time'},[
+            h('span',{},clockText(elapsed)+' elapsed'),h('span',{},eta),
+            h('strong',{class:'holo-encore-search-percent','aria-hidden':'true'},pct),
+          ]),
+        ]),
+        h('progress',{class:'holo-encore-meter',max:1,value:fraction,'aria-label':'Team search progress',
+          'aria-valuetext':pct+' · '+eta}),
+      ]);
+    },
+  };
   const OutfitPreview=createOutfitPreview(h);
   const Board = createHolomemBoard({h,vnode,Search,Dialog});
   const BoardPlanView={props:{view:Function},data:()=>({open:false,expanded:{},editing:{},
@@ -721,6 +747,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         // The full-reset refund is already in the shared starting balance.
         return {ignoreExisting:this.boardIgnoreExisting,noRefund:this.boardIgnoreExisting,
           maxResets:budget.maxResets,infiniteMaterials:this.boardUnlimited,materials,maxBoardPoints:this.boardMaxPoints,
+          ...(this.boardPreferFewerResetBoards&&!this.boardIgnoreExisting&&budget.maxResets!==0?{preferFewerResetBoards:true}:{}),
           allInvited:this.boardAllInvited,branches:[...this.boardBranches],keep:{targets:{...this.boardKeep}},
            ...(Object.keys(this.boardProtection).length?{protection:{...this.boardProtection}}:{}),
            ...(!this.boardOptimizeConnectors?{preserveConnects:true,connectorPaths:budget.connectorPaths}:{})};
@@ -908,11 +935,12 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             if(workers.get(this)!==worker)return;
             if(data.type==='gpu-worker'&&this.searching)this.startGpuWorker(data.request,ports);
             if(data.type==='review-details' && data.request===this.detailRequest)this.reviewDetails=data;
-            if(data.type==='progress' && this.searching)this.progress = data;
+            if(data.type==='progress' && this.searching)this.progress?.update(data);
             if(data.type==='search-backend'&&this.searching)this.searchBackend=data.backend;
             if(data.type==='rating-batch'&&this.searching)this.result=data;
             if(data.type==='rating-leader'&&this.searching&&this.result?.ratingLeaders)this.result.ratingLeaders.push(data.leader);
             if(data.type==='result' && this.searching){
+              this.progress?.finish();
               this.result = data;
               this.searching = false;
               this.stopSearchWorkers();
@@ -946,7 +974,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         this.searchBackend = null;
       },
       stopSearchWorkers(){
-        for(const {worker,port} of searchWorkers.get(this)??[]){worker.terminate();port.close();}
+        for(const {worker,port} of searchWorkers.get(this)??[]){worker.terminate();port?.close();}
         searchWorkers.delete(this);
       },
       startGpuWorker(request,[port,...inputs]){
@@ -962,24 +990,28 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           worker.postMessage(request,inputs);
         }catch{fail();}
       },
-      createSearchPorts(useBoardWorkers, gpuBoards=false){
+      createSearchPorts(parallelTeams, gpuBoards=false){
         const pool=[];
         const ports=[];
         searchWorkers.set(this,pool);
         try{
           const cores=Math.min(16,Math.max(1,(navigator.hardwareConcurrency||4)-1));
           const memory=navigator.deviceMemory;
-          const count=gpuBoards?Math.min(2,cores):useBoardWorkers ? (memory===undefined?Math.min(8,cores):memory<=2?1:memory<=4?Math.min(2,cores):cores) : Math.min(4,cores);
+          const capacity=memory===undefined?Math.min(8,cores):memory<=2?1:memory<=4?Math.min(2,cores):cores;
+          const maxWorkers=gpuBoards||!parallelTeams?4:capacity;
+          const count=Math.min(maxWorkers,capacity,this.challengeMode?this.challengeStage.songIds.length:Infinity);
           for(let index=0;index<count;index++){
             const worker=new Worker(workerUrl,{type:'module'});
             const {port1,port2}=new MessageChannel();
-            pool.push({worker,port:port1});
+            pool.push({worker});
             ports.push(port2);
-            let failed=false;
-            const reportFailure=()=>port1.postMessage({type:'worker-error',message:'A solver worker stopped unexpectedly.'});
-            port1.onmessage=({data})=>failed?reportFailure():worker.postMessage(data);
-            worker.onmessage=({data})=>port1.postMessage(data);
-            worker.onerror=worker.onmessageerror=()=>{failed=true;reportFailure();};
+            worker.onerror=worker.onmessageerror=()=>{
+              if(searchWorkers.get(this)!==pool)return;
+              this.error='A solver worker stopped unexpectedly. Try again.';
+              this.stopWorker();
+            };
+            // Keep large Board jobs and all intermediate updates off the UI thread.
+            worker.postMessage({type:'search-port'},[port1]);
           }
           return ports;
         }catch{
@@ -1520,9 +1552,12 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
            ...(boardOpt?.preserveConnects?{preserveConnects:true,boardPlanConnectBase:startingBoards}:{}),
           boardBudget:boardOpt?clone(this.boardBudget):null,
            boards:boardMode==='none'?{}:boardPlanningBaseline(startingBoards,boardOpt)};
-        this.progress = null;
+        this.progress=runClock(JSON.stringify([this.useGpu,this.mode,this.objective,pc,boardMode,
+          this.effectivePool,this.ratingMode&&this.ratingMerge,this.ratingBatch?this.ratingLeaderIds.length:0,
+          this.ratingScope==='quick'?this.ratingQuickCount:null,chart?.key,this.topN,this.lockedCardIds.length]));
         this.searching = true;
-        const useBoardWorkers=this.effectiveBoards==='optimize'&&this.mode!=='next';
+        // Next Unit Score starts with the exact same sharded search as Best team.
+        const parallelTeams=this.mode!=='next'||this.unitMode;
         const useGpu=this.useGpu;
         const standaloneGpu=useGpu&&(!!boardOpt||this.challengeMode);
         const nextAcquisition=this.mode==='next'&&this.nextAcquisition!=='any'?{
@@ -1565,7 +1600,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           if(nextAcquisition)nextAcquisition.catalog=message.source?.exchangeCatalog;
           const sharedGpu=useGpu&&this.ratingBatch&&this.ratingLeaderIds.length>1;
           if(sharedGpu)message.gpuHost=true;
-          worker.postMessage(message,sharedGpu||useGpu&&!standaloneGpu?[]:this.createSearchPorts(useBoardWorkers,standaloneGpu));
+          worker.postMessage(message,sharedGpu||useGpu&&!standaloneGpu?[]:this.createSearchPorts(parallelTeams,standaloneGpu));
         }catch{
           if(workers.get(this)!==worker)return;
           this.stopWorker();
@@ -2212,26 +2247,32 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           const total=selectedBudget?.bill,reservedBill=reserved?.bill;
           const costs=budget?node('div',{class:'holo-team-board-costs','aria-label':'Shared Board budget','aria-live':'polite'},[
             reservedBill?materials('Reserved',budgetItems(reservedBill.bought,resetGold(reservedBill.resets))):null,
-            total&&reservedBill?materials('Selected changes',budgetItems(difference(total.bought,reservedBill.bought),
-              resetGold(total.resets-reservedBill.resets))):null,
+            total&&reservedBill?materials('Selected changes',budgetItems(difference(total.bought,reservedBill.bought))):null,
             total?materials('Refunded by resets',budgetItems(total.refunded)):null,
-            total?.resets?node('div',{class:'holo-team-board-cost-row'},[
-              node('span',{},'Resets'),
-              node('strong',{},count(total.resets)+(budget.limits.maxResets===null?'':' / '+count(budget.limits.maxResets))),
+            total?node('div',{class:'holo-team-board-cost-row','aria-label':'Reset cost'},[
+              node('strong',{},count(total.resetMembers)+(total.resetMembers===1?' member':' members')),
+              node('span',{},'·'),
+              node('span',{},count(total.resets)+(budget.limits.maxResets===null?'':' / '+count(budget.limits.maxResets))+(total.resets===1?' reset':' resets')),
+              material('hologold',resetGold(total.resets)),
               reservedBill.resets?node('span',{},`(${count(reservedBill.resets)} reserved)`):null,
               selectedBudget.overResets?node('span',{class:'text-red-400'},`${count(selectedBudget.overResets)} over limit`):null,
             ]):null,
             selectedBudget?.short?materials('Short',budgetItems(selectedBudget.short)):null,
             selectedBudget?.error?node('p',{class:'text-xs text-red-400'},selectedBudget.error):null,
           ]):null;
+          const singerCap=team.boardSongCap>0&&team.breakdown?.songBonus>=team.boardSongCap?
+            node('span',{class:'text-xs text-gray-300',title:'The optimized plan reaches the shared singer bonus limit for this song. More yellow nodes or Connect boosts cannot raise it.'},
+              'Singer bonus '+percent(team.boardSongCap)+' (cap)'):null;
           const planBody=!changes.length?
             node('div',{class:'holo-team-board-plan-body'},[
-              costs,node('p',{class:'text-sm text-gray-300'},'No Board changes for this team.'),
+              costs,node('div',{class:'holo-team-board-toggles'},[
+                node('p',{class:'text-sm text-gray-300'},'No Board changes for this team.'),singerCap,
+              ]),
             ]):
               node('div',{class:'holo-team-board-plan-body'},[
                 node('div',{class:'holo-team-board-toolbar'},[
                   node('div',{class:'holo-team-board-toggles'},[
-                    sortMembers,
+                    sortMembers,singerCap,
                   ]),
                   saveAll,
                 ]),
@@ -3447,6 +3488,9 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           extra?h('span',{},extra):null,
         ]);
       };
+      const stockField=item=>number(item.id,
+        [itemIcon(item),h('span',{class:'holo-encore-visually-hidden'},item.label)],0,99999999,
+        this.boardStock[item.key],value=>this.change('boardMaterials',{...this.boardMaterials,[item.id]:value}),item.label);
       const boardControls = [
         h('div',{class:'holo-board-mode'},[
           choices('boardMode','Holomem Boards',this.hasSavedBoards?boardChoices:boardChoices.filter(([mode])=>mode!=='saved'),
@@ -3499,18 +3543,18 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
                 button('Limit',()=>this.change('boardMaxResets',this.boardResetLimit),{'aria-pressed':this.boardMaxResets!==null,disabled}),
               ]),
               this.boardMaxResets!==null?number('boardMaxResets',null,0,9999,this.boardMaxResets,undefined,'Max resets'):null,
+              !this.boardIgnoreExisting&&this.boardMaxResets!==0?flag('boardPreferFewerResetBoards','Prefer fewer reset Boards'):null,
             ]),
           ]),
-          !this.boardUnlimited ? h('div',{class:'holo-board-materials'},[
+          !this.boardUnlimited ? h('div',{class:'holo-encore-material-grid',role:'group','aria-label':'Available Board materials'},[
             h('div',{class:'holo-board-materials-heading'},[
               h('h5',{class:'holo-board-section-title'},'Available materials'),
               Object.keys(this.boardMaterials).length?button('Use inventory amounts',()=>this.change('boardMaterials',{}),
                 {class:action,disabled}):null,
+              h('span',{class:'holo-board-star-label text-xs text-gray-400','aria-hidden':'true'},starCube.label),
             ]),
-            h('div',{class:'holo-encore-material-grid',role:'group','aria-label':'Available Board materials'},
-              boardItems.map(item=>number(item.id,[itemIcon(item),h('span',{class:'holo-encore-visually-hidden'},item.label)],0,99999999,
-                this.boardStock[item.key],
-                value=>this.change('boardMaterials',{...this.boardMaterials,[item.id]:value}),item.label))),
+            stockField(starCube),
+            ...boardItems.slice(0,-1).map(stockField),
           ]) : null,
           setupBudget?.quote?setupBudgetRow('Reserved for protected Boards',{
             ...setupBudget.reserved.bought,hologold:resetGold(setupBudget.reserved.resets),
@@ -3849,14 +3893,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             `${this.automaticSongs.size} automatic · ${this.ratingExtraSongs.length} manual`]:null,
         ])]),
       ]);
-      const progressFraction=Number.isFinite(this.progress?.fraction)?Math.max(0,Math.min(.99,this.progress.fraction)):0;
-      const searchMeter=()=>h('div',{class:'holo-encore-search-progress'},[
-        h('div',{class:'holo-encore-search-status text-sm text-gray-400'},[
-          h('span',{role:'status'},this.progress?.phase?`${this.progress.phase}…`:'Searching teams…'),
-          h('span',{class:'holo-encore-search-percent','aria-hidden':'true'},formatNumber(progressFraction,{style:'percent'})),
-        ]),
-        h('progress',{class:'holo-encore-meter',max:1,value:progressFraction,'aria-label':'Team search progress'}),
-      ]);
+      const searchMeter=()=>vnode(SearchMeter,{clock:this.progress});
       return h('section',{class:'holo-team','aria-label':'Team Optimizer'},[
         h('header',{class:`${headingClass} holo-encore-header`},[
           h('h1',{class:titleClass},'Team Optimizer'),

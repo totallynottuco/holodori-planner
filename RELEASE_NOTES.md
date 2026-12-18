@@ -1,10 +1,11 @@
-## Improvements
+## New and improved
 
-- **Smaller updates:** Setup downloads only the changes when upgrading from a matching installation. It skips the core download when all installed files already match. Optional media stays installed.
-- **Already on v1.4.1?** Run the replacement Setup once to get build 28. Earlier versions will offer it through the in-app updater.
-- **Holomem Rating:** CPU and GPU now check a reset-free alternative when a finalist calls for resets. If ratings tie, the selected score wins first. Max Score uses Average Score as its tiebreaker, and Average Score uses Max Score. If both match, the plan with fewer resets wins.
-- **Merged Rating searches:** Ties are now decided using the three songs that count toward your rating.
+- **Team Optimizer** runs faster on CPU and GPU by reusing calculations across teams, songs, and Board plans.
+- **Prefer fewer reset Boards** lets you take materials from fewer Holomems when scores and tiebreakers match. Check the member count, total resets, and Hologold cost before saving.
+- **Search progress** shows the current step, elapsed time, and estimated time remaining.
 
 ## Fixes
 
-- **Board plans:** Fixed recommendations to reset built nodes when the final team could keep them and still meet its score, material costs, and Board Point limits.
+- **Board planning** checks whether moving materials or Connect cards to another member can improve the score when a song bonus hits its cap.
+- **Search progress** no longer jumps backward between stages or shows 100% while results are still being calculated.
+- **Smaller windows** keep reset options together and align the Board material fields.

@@ -1,0 +1,101 @@
+import {boardFrontierPaths,boardPointsAtRank} from './unit-score-board-search';
+import {boardPlanningBaseline,boardProtection} from './board-protection';
+import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
+import {compareSongResults} from './optimizer-score-order';
+
+// A substitution can turn on an outfit that was weak for the original
+// lineup. Test both moves together, without carrying over its Board spend.
+export function chartNeighbors(data,payload,seed){
+  const {options,account}=payload;
+  const {order,leaderChar}=seed;
+  const locked=new Set(options.focusCardIds);
+  const pool=data.cards.filter(card=>account.owned[card.id]?.owned&&isTeamCardEligible(card,options));
+  const members=new Map(pool.map(c=>[c.id,c.characterId]));
+  if(order.some(id=>!members.has(id))||locked.size===5)return [];
+  const outfits=eligibleTeamOutfits(data,payload,leaderChar);
+  const trials=[];
+  for(const [slot,id] of order.entries()){
+    if(locked.has(id))continue;
+    const occupied=new Set(order.filter(other=>other!==id).map(other=>members.get(other)));
+    for(const card of pool){
+      if(card.id===id||occupied.has(card.characterId)||options.leaderNoOverlap&&card.characterId===leaderChar)continue;
+      const team=order.slice();
+      team[slot]=card.id;
+      for(let i=0;i<team.length;i++){
+        const rotated=team.slice(i).concat(team.slice(0,i));
+        for(const [outfitId] of outfits)trials.push({order:rotated,leaderChar,outfitId});
+      }
+    }
+  }
+  return trials;
+}
+
+export function distinctChartNeighbors(ranked,existing,options,limit=2){
+  const key=row=>JSON.stringify([row.leaderChar,row.outfitId,row.order.slice().sort()]);
+  const seen=new Set(existing.map(key)),picks=[];
+  for(const row of ranked.slice().sort((a,b)=>compareSongResults(a,b,options))){
+    const id=key(row);
+    if(seen.has(id))continue;
+    seen.add(id);
+    picks.push({order:row.order,outfitId:row.outfitId,leaderChar:row.leaderChar});
+    if(picks.length===limit)break;
+  }
+  return picks;
+}
+
+// Optimistic for screening only. Every selected formation is rescored on
+// current progress before it competes for a real, shared-inventory plan.
+export function projectedActiveBoards(data,payload,context,cards){
+  const {account,boardOpt}=payload;
+  if(!boardOpt?.branches?.includes('blue'))return null;
+  const board=new Map(context.board);
+  const startingBoards=boardPlanningBaseline(account.boards,boardOpt);
+  const branches=new Set(boardOpt.branches);
+  for(const owner of new Set(cards.map(card=>card.characterId))){
+    const protection=boardProtection(boardOpt,owner);
+    if(protection==='locked')continue;
+    const nodes=data.boards[owner];
+    const rank=boardOpt.maxBoardPoints?data.boardPointLadder.length-1:account.ranks[owner]??(boardOpt.allInvited?1:0);
+    if(!rank||!nodes)continue;
+    let save=startingBoards[owner]??{nodes:[],cards:{}};
+    const budget=boardPointsAtRank(data.boardPointLadder,rank);
+    const stats={};
+    const awarded=new Set(save.nodes);
+    const base=board.get(owner);
+    if(!base)continue;
+    const skillValue=node=>node.kind==='activeChance'?node.value:
+      node.kind==='activeFreq'?0.6*node.value:0;
+    const parameterValue=node=>node.kind==='param'?node.value*3/30:
+      ['performance','technique','sense'].includes(node.kind)?node.value/30:
+      node.kind?.endsWith('Permil')?node.value/3:0;
+    // Blue Board opportunities are a separate screening lens. New socket
+    // locations can amplify connected blue nodes, and the Board planner
+    // will choose the actual Connect cards and validate all spending.
+    for(;;){
+      const frontier=boardFrontierPaths(nodes,save,account.dreamRank,branches,8);
+      if(!frontier)break;
+      let best;
+      for(const move of frontier.paths){
+        if(!move.points||move.points+frontier.spent>budget||move.path.some(node=>node.branch&&node.branch!=='blue'))continue;
+        const gain=move.path.reduce((sum,node)=>sum+skillValue(node)+parameterValue(node),0)/(1+move.points);
+        if(gain>(best?.gain??0))best={move,gain};
+      }
+      if(!best)break;
+      const {move}=best;
+      save={...save,nodes:[...save.nodes,...move.path.filter(node=>node.pts).map(node=>node.id)]};
+    }
+    const sockets=nodes.filter(node=>node.socket&&(node.pts===0||save.nodes.includes(node.id)));
+    for(const node of nodes){
+      if(awarded.has(node.id)||!save.nodes.includes(node.id)||(!skillValue(node)&&!parameterValue(node)))continue;
+      const hasConnectReach=sockets.some(socket=>Math.abs(socket.x-node.x)+Math.abs(socket.y-node.y)<=3);
+      const value=node.value*(hasConnectReach?2.25:1);
+      stats[node.kind]=(stats[node.kind]??0)+value;
+    }
+    if(Object.keys(stats).length){
+      const projected={...base};
+      for(const [kind,gain] of Object.entries(stats))projected[kind]=(projected[kind]??0)+gain;
+      board.set(owner,projected);
+    }
+  }
+  return {...context,board};
+}

@@ -4,7 +4,7 @@ import {createReferenceScoreContext,evaluateReferenceTeam,referenceBoardSongMatc
 import {evaluateUnitScore,referenceUnitScoreInput,unitScoreContext} from './unit-score-search';
 import {createGpuObjectiveScorer,createGpuTradeScorer} from './gpu-trade-scoring';
 import {refineBoardExchanges} from './gpu-board-exchanges';
-import {hasGpuBoardBonusTargets,improveGpuBoardBonuses} from './gpu-board-bonus-targets';
+import {hasGpuBoardBonusTargets,improveGpuBoardBonuses,protectedBoardBonus as protectedNode} from './gpu-board-bonus-targets';
 import {searchGpuNextUpgrades} from './gpu-next-upgrades';
 import * as cpuBoardKernels from './cpu-board-kernels';
 import {compareSongResults,compareObjectives,ratingFor,ratingTotals} from './optimizer-score-order';
@@ -23,15 +23,6 @@ const priorityWeights={paramGroup:3,param:3,activeChance:100,activeFreq:90,activ
 const arrangements=(fixed,remaining)=>remaining.length?remaining.flatMap((card,index)=>
   arrangements([...fixed,card],remaining.filter((_,position)=>position!==index))):[fixed];
 const nonScoringKinds=new Set(['workReward','miniGameReward','rewardExp','rewardQty','life','leaderActiveAdd','leaderActiveLevel']);
-const keepPrefixes={workReward:'holowork',leaderActiveAdd:'holomemSkill',leaderActiveLevel:'holomemSkillUp',
-  miniGameReward:'minigame'};
-const protectedNode=(node,targets)=>{
-  const leader=node.charTrigger==='SET_LIVE_LEADER';
-  const prefix=node.kind==='rewardQty'?(leader?'leaderGold':'memberGold'):
-    node.kind==='rewardExp'?(leader?'leaderExp':'memberExp'):keepPrefixes[node.kind];
-  return Object.hasOwn(targets,node.kind)||!!prefix&&
-    (Object.hasOwn(targets,prefix)||Object.hasOwn(targets,prefix+':'+node.variant));
-};
 
 export const createGpuTeamOptimizer=(data,objective,dispatcher)=>createTeamOptimizer(data,objective,false,dispatcher);
 export const createCpuBoardPlanner=(data,objective)=>createTeamOptimizer(data,objective,true);
@@ -391,14 +382,15 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       .sort(byPick).slice(0,12)};
   }
 
-  const solveNext=(payload,findOwnedTeams)=>searchGpuNextUpgrades({
+  const solveNext=(payload,findOwnedTeams,progress,planBatch)=>searchGpuNextUpgrades({
+    progress,planBatch,
     data,payload,scorer,rank:cpu?null:rankObjective,plan,findOwnedTeams,refine:cpu?null:rankFundedTeams,
   });
 
-  async function solve(payload){
+  async function solve(payload,progress){
     if(payload.options.goal==='next'){
       const start=performance.now();
-      const result=await solveNext(payload,async query=>(await solve(query)).results);
+      const result=await solveNext(payload,async query=>(await solve(query)).results,progress);
       timings.screen+=performance.now()-start;
       examined+=result.evaluated??0;
       return result;
@@ -414,12 +406,14 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       return {results:teams};
     }
     const boardScores=[];
+    let projectedShare=0;
     if(payload.boardOpt&&(payload.options.lbCharts?.length||objective!=='holomemLb')){
       // Build legal representative Board layouts before ranking lineups.
       // These estimates guide selection. Each finalist is planned again
       // after its exact training bill and remaining reset gold are known.
       const start=performance.now();
       const preliminary=await shortlistGpuTeams(lineupKernels,data,payload,context,score,{limit:8,width:12,rounds:0,activeProjection:false});
+      progress?.('Checking Board potential',.1);
       examined+=preliminary.examined;
       const representatives=[];
       const chosenOutfits=new Set();
@@ -439,9 +433,15 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         }
       }
       timings.projection+=performance.now()-start;
+      projectedShare=.23;
+      progress?.('Finding teams',projectedShare);
     }
     const start=performance.now();
     const result=await shortlistGpuTeams(lineupKernels,data,payload,context,score,{
+      // Unit Score has its own additive stat pass. Keep its current-Board
+      // shortlist intact so a forecast cannot displace a funded runner-up.
+      statProposals:!unit,
+      report:fraction=>progress?.('Finding teams',projectedShare+(.95-projectedShare)*fraction),
       limit:Math.max(32,payload.options.topN*3),width:24,boardScores,rounds:boardScores.length?2:3,
     });
     timings.screen+=performance.now()-start;
@@ -2233,7 +2233,19 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     return {plan};
   }
 
-    return {solve,solveNext,plan,rankResults,rankFundedTeams,
+    async function screenUnitGrowth(payload,context){
+      const start=performance.now();
+      const rate=(order,outfitId,leader)=>{
+        const team=evaluateUnitScore(context,order,outfitId,leader);
+        return {...team,value:team.displayUnitScore};
+      };
+      const result=await shortlistGpuTeams(lineupKernels,data,payload,context,rate,
+        {width:16,limit:12,rounds:2,activeProjection:false});
+      examined+=result.examined;
+      timings.screen+=performance.now()-start;
+      return result.teams;
+    }
+    return {solve,solveNext,plan,rankResults,rankFundedTeams,screenUnitGrowth,
     close:kernels.close,metrics:()=>({examined,boardMoves,
     tradeTiming,
     timings,kernelTiming:kernels.timings,timelineCache:{skillHits,skillMisses},objectiveTrials})};

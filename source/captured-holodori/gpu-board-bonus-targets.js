@@ -1,5 +1,15 @@
 import {boardFrontierPaths,boardReachability} from './unit-score-board-search';
 
+const keepPrefixes={workReward:'holowork',leaderActiveAdd:'holomemSkill',leaderActiveLevel:'holomemSkillUp',
+  miniGameReward:'minigame'};
+export const protectedBoardBonus=(node,targets)=>{
+  const leader=node.charTrigger==='SET_LIVE_LEADER';
+  const prefix=node.kind==='rewardQty'?(leader?'leaderGold':'memberGold'):
+    node.kind==='rewardExp'?(leader?'leaderExp':'memberExp'):keepPrefixes[node.kind];
+  return Object.hasOwn(targets,node.kind)||!!prefix&&
+    (Object.hasOwn(targets,prefix)||Object.hasOwn(targets,prefix+':'+node.variant));
+};
+
 export function boardBonusTarget(node,targets){
   const id=node.kind==='rewardExp'?'memberExp':node.kind==='rewardQty'?'memberGold':
     node.kind==='miniGameReward'?'minigame':null;

@@ -1,0 +1,70 @@
+import {expect,it} from 'vitest';
+import {clockText,runClock,searchReporter,searchStage} from './optimizer-progress';
+
+it('scales local batches into a monotonic search including a change of scorer',()=>{
+  let time=0;
+  const received:{fraction:number,phase:string}[]=[];
+  const report=searchReporter(row=>received.push(row),()=>time);
+  const teams=searchStage(report,.04,.3,'Teams');
+  teams(0,10,0);
+  time+=30;
+  teams(3,10,.3);
+  time+=110;
+  teams(10,10,1);
+  time+=120;
+  teams(2,10,.2);
+  expect(received.map(row=>row.fraction)).toEqual([.04,.3]);
+  report.restart('Fallback');
+  time+=120;
+  searchStage(report,0,.8,'Boards')(1,2);
+  time+=120;
+  report(1,1,1,'Checking final teams');
+  expect(received[2]).toMatchObject({fraction:.3,phase:'Fallback'});
+  expect(received[3].fraction).toBeCloseTo(.58);
+  expect(received[4].fraction).toBeLessThan(1);
+});
+
+it('reports wall time during long jobs and learns only from finished runs',()=>{
+  let time=0;
+  const now=()=>time;
+  const first=runClock('batch',now);
+  time=800;
+  first.update({phase:'Searching',fraction:.04});
+  time=1600;
+  first.update({fraction:.14});
+  expect(first.read().remaining).toBeNull();
+  time=2400;
+  first.update({fraction:.24});
+  const sample=first.read();
+  expect(sample.remaining).toBe(7);
+  time=4400;
+  first.update({phase:'Previous job',fraction:.16});
+  expect(first.read()).toMatchObject({elapsed:4,remaining:5,phase:'Searching',fraction:.24});
+  expect(runClock('batch',now).read().remaining).toBeNull();
+  time=9200;
+  expect(first.read().remaining).toBeNull();
+  first.finish();
+  const repeat=runClock('batch',now);
+  expect(repeat.read()).toMatchObject({elapsed:0,remaining:10,fraction:0});
+  expect(runClock('other',now).read().remaining).toBeNull();
+  time+=250;
+  repeat.finish();
+  expect(runClock('batch',now).read().remaining).toBe(10);
+});
+
+it('retains the stage name under throttling and never displays 100% before the result',()=>{
+  let time=0;
+  const clock=runClock('throttle',()=>time);
+  const report=searchReporter(entry=>clock.update(entry),()=>time);
+  report(1,20,.05,'Leaders');
+  time=25;
+  report(4,20,.2,'Checking Boards');
+  time=120;
+  report(5,20,.25);
+  expect(clock.read().phase).toBe('Checking Boards');
+  report(20,20,1);
+  expect(clock.read().fraction).toBe(.99);
+  expect(clockText(9)).toBe('00:09');
+  expect(clockText(3599)).toBe('59:59');
+  expect(clockText(3604)).toBe('1:00:04');
+});

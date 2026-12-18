@@ -46,7 +46,7 @@ function arrangements(order){
   return rows;
 }
 
-export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findOwnedTeams,refine}){
+export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findOwnedTeams,refine,progress,planBatch}){
   const {account,options,extras,boardOpt,currentUnitTeams}=payload;
   const {owned,ranks}=account;
   const optionsOwned={...options,cardPool:'owned'};
@@ -133,14 +133,19 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
   }
   // Preserve the settings on every independent Board plan. A proposed
   // acquisition exists only in that plan's temporary account.
-  async function optimizedBoard(row,pulls,seed){
-    if(!row||!boardOpt)return row;
+  function boardRequest(row,pulls,seed){
     const query=rosterPayload(pulls);
-    const {plan:optimized}=await plan({...query,options:{...optionsOwned,leaderMode:'fixed'},
+    return {...query,options:{...optionsOwned,leaderMode:'fixed'},
       team:row.order,leaderChar:row.leaderChar,outfitId:row.outfitId,
-      ...(seed&&{seedBoards:seed.saves,generalist:true,qualityRefine:true})});
+      ...(seed&&{seedBoards:seed.saves,generalist:true,qualityRefine:true})};
+  }
+  function applyBoard(row,optimized){
     return optimized&&(keepBoardBonuses||byScore(optimized.after,row,optimized.resetCount,row.plan?.resetCount)<0)?
       {...row,...optimized.after,boards:optimized.saves,plan:optimized}:row;
+  }
+  async function optimizedBoard(row,pulls,seed){
+    if(!row||!boardOpt)return row;
+    return applyBoard(row,(await plan(boardRequest(row,pulls,seed))).plan);
   }
   if(!currentUnitTeams)base=await optimizedBoard(base,[]);
   const priorityOutfits=(candidate,scoring)=>{
@@ -161,6 +166,8 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
   let evaluated=0;
   const retain=Math.max(12,Math.min(40,options.topN*2));
   for(let depth=1;depth<=limits&&pool.length;depth++){
+    const report=fraction=>progress?.('Checking upgrades',.12+(boardOpt ? .36 : .83)*(depth-1+fraction)/limits);
+    report(0);
     const candidates=new Map();
     function add(order,pulls){
       const key=lineupKey(order)+'/'+pullKey(pulls);
@@ -216,6 +223,7 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
     // Rank the bounded expansion on the device. Each trial uses the
     // scenario's actual Bloom, unlocked outfits and chart conditions.
     for(let start=0;start<complete.length;start+=96){
+      report(start/complete.length);
       const batch=complete.slice(start,start+96);
       const proposals=[];
       for(const candidate of batch){
@@ -271,15 +279,26 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
     });
     best=best.map(onFunded);
     const extra=refine&&!payload.reviewedFinals?best.slice(6,10).filter(row=>row.value>=best[0].value*.97).length:0;
-    const leading=await Promise.all(best.slice(0,6+extra).map(row=>optimizedBoard(row,row.pulls,row.plan)));
-    for(const {index,row} of rivals){
-      const planned=await optimizedBoard(row,row.pulls,row.plan);
+    const main=best.slice(0,6+extra);
+    const entries=main.concat(rivals.map(({row})=>row));
+    let done=0;
+    const update=(count,total)=>progress?.('Planning upgrade Boards',.48+.4*count/total);
+    const requests=entries.map(row=>boardRequest(row,row.pulls,row.plan));
+    const responses=planBatch?await planBatch(requests,update):await Promise.all(requests.map(async request=>{
+      const response=await plan(request);
+      update(++done,requests.length);
+      return response;
+    }));
+    const leading=main.map((row,i)=>applyBoard(row,responses[i].plan));
+    for(const [i,{index,row}] of rivals.entries()){
+      const planned=applyBoard(row,responses[main.length+i].plan);
       if(payload.reviewedFinals)best.push(planned);
       else if(byScore(planned,leading[index])<0)leading[index]=planned;
     }
     best=[...leading,...best.slice(leading.length)].sort(byScore);
   }
   if(refine&&!payload.reviewedFinals&&!keepBoardBonuses){
+    progress?.('Checking final upgrades',.9);
     const leading=await Promise.all(best.slice(0,3).map(async row=>{
       const query=rosterPayload(row.pulls);
       query.options={...query.options,focusCardIds:[...locked]};

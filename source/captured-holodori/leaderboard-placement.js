@@ -39,7 +39,8 @@ export function rankedRatingLeaders(rows,standings,field,reversed) {
   const byPlacement=field==='placement'&&entries.some(entry=>entry.place);
   const compare=(a,b,direction=1)=>(byPlacement?compareLeaderboardPlaces(a.place,b.place,direction):0)||
     direction*(b.row.ratingTotal-a.row.ratingTotal);
-  const withinRank=(a,b)=>compareRatingTotals(a.totals,b.totals)||(a.row.ratingResets??0)-(b.row.ratingResets??0)||
+  const withinRank=(a,b)=>compareRatingTotals(a.totals,b.totals)||(a.row.ratingResetMembers??0)-(b.row.ratingResetMembers??0)||
+    (a.row.ratingResets??0)-(b.row.ratingResets??0)||
     a.row.name.localeCompare(b.row.name);
   entries.sort((a,b)=>compare(a,b)||withinRank(a,b));
   let rank=0;

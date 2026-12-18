@@ -28,7 +28,6 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
   const scoreAt=index=>planScore(plans[index]);
   const topPlans=(indices,limit)=>topIndices(indices,limit,scoreAt,(a,b)=>compareBoardPlans(plans[a],plans[b],options));
   const lens=(index,key)=>candidates[index].lens?.[key]??-1;
-  const report=(done,total)=>onProgress(done,total,total?done/total:1,'Planning Boards');
 
   function keepPlan(index,plan,lite) {
     if(keepBoardBonuses&&plan&&!lite){
@@ -57,7 +56,8 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     const plan=async(index,lite)=>{
       try{keepPlan(index,(await runFallback(planRequest(index,lite)))?.plan,lite);}
       catch{/* The reference keeps any earlier successful plan. */}
-      report(++done,total);
+      done++;
+      onProgress(done,total,done/total,'Planning Boards');
     };
     for(const index of indices)await plan(index,true);
     const finalists=topPlans(indices,fullLimit);
@@ -76,6 +76,18 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     let pendingWalks=0,pendingRoundLite=0,pendingRoundFull=0,roundCandidates=[];
     let ceilingByIndex,maxByIndex;
 
+    // The queue grows as the first plans reveal promising neighbors. Keep
+    // their share open until those rounds actually run, including full plans
+    // promoted from the quick pass. The current queue only covers known jobs.
+    function report(){
+      const coverage=total?done/total:0;
+      const rounds=NEIGHBOR_SEEDS.length;
+      const wave=round<0?0:round>=rounds?1:
+        (round+(pendingWalks ? .15*(1-pendingWalks/NEIGHBOR_SEEDS[round]) :
+          pendingRoundLite ? .15+.35*(1-pendingRoundLite/Math.max(1,roundCandidates.length)) :
+          .5+.5*(1-pendingRoundFull/NEIGHBOR_FINALISTS[round])))/rounds;
+      onProgress(done,total,finished?1:.42*coverage+.58*wave,'Planning Boards');
+    }
     function queueJob(job) {
       queue.push({...job,sequence:sequence++,attempts:0});
       total++;
@@ -116,7 +128,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     }
     function schedule(jobs) {
       for(const job of jobs)queueJob(job);
-      report(done,total);
+      report();
       dispatchIdle();
     }
     function maybeFinish() {
@@ -127,7 +139,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
         for(let index=queue.length-1;index>=0;index--){
           if(queue[index].priority===PRIORITY.reserve){queue.splice(index,1);total--;}
         }
-        report(done,total);
+        report();
       }
       if(running.size||queue.length)return;
       finished=true;
@@ -230,7 +242,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
       if(job.kind==='plan')finishPlan(job,response?.plan??null);
       else finishWalk(response?.results??[]);
       maybeFinish();
-      report(done,total);
+      report();
     }
     function complete(slot,job,response) {
       if(finished||running.get(slot)!==job)return;
@@ -261,7 +273,7 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     for(const index of primary){if(!fullScheduled.has(index))queueJob(planJob(index,'lite',PRIORITY.lite,true));}
     candidates.forEach((row,index)=>{if(row.source==='reserve')queueJob(planJob(index,'reserve',PRIORITY.reserve,true));});
     if(!primaryPending.size)establishFrontier();
-    report(done,total);
+    report();
     const count=Math.min(workerCount,queue.length);
     for(let slot=0;slot<count;slot++)slots.add(slot);
     for(const slot of slots)dispatch(slot);

@@ -1,9 +1,47 @@
 import {compareObjectives} from './optimizer-score-order';
 import {evaluateReferenceTeam,withReferenceChart} from './reference-rating-math';
-import {boardFrontierPaths,boardPointsAtRank} from './unit-score-board-search';
-import {boardPlanningBaseline,boardProtection} from './board-protection';
+import {projectedActiveBoards} from './board-screening';
 import {eligibleTeamOutfits as eligibleGpuOutfits,isTeamCardEligible} from './team-card-pool';
 export {eligibleGpuOutfits};
+
+const outfitStatFields={PERFORMANCE_UP_PERMIL_UP:'performance',TECHNIQUE_UP_PERMIL_UP:'technique',
+  SENSE_UP_PERMIL_UP:'sense'};
+
+// The fourth kernel lane can hold any one of the three stats. Keep a
+// separate set of proposals for each actual outfit condition so raw power
+// cannot crowd out teams that need two or three matching members together.
+export function outfitStatPools(outfits,cards,stats,skills,locked,context,width){
+  const occupied=new Set(locked.map(i=>cards[i].characterId));
+  const open=cards.map((_,i)=>i).filter(i=>!occupied.has(cards[i].characterId));
+  const pools=new Map();
+  for(const [,outfit] of outfits){
+    const gates=(outfit.triggers??[]).filter(t=>t.type==='DECK_CARD_ATTRIBUTE'||t.type==='DECK_CARD_CHARACTER_GROUPING');
+    for(const effect of outfit.effects){
+      const field=outfitStatFields[effect.type];
+      if(!field||!effect.permil)continue;
+      for(const gate of gates.length?gates:[null]){
+        const group=gate?.type==='DECK_CARD_CHARACTER_GROUPING'?gate.grouping:null;
+        const attr=gate?.type==='DECK_CARD_ATTRIBUTE'?gate.attr:null;
+        const match=i=>group?cards[i].groupingIds.includes(group):attr!=null?cards[i].attribute===attr:true;
+        const needed=Math.max(0,(gate?.count??0)-locked.filter(match).length);
+        if(needed>5-locked.length)continue;
+        const key=[field,needed,needed?gate.type:'',needed?group??attr:''].join('|');
+        const weight=Math.min(500,Math.round(effect.permil/10));
+        if(weight<=(pools.get(key)?.weight??0))continue;
+        const features=stats.map(([member,power,type],i)=>
+          [member,power+skills[i],type,context.stats.get(cards[i].id)[field]]);
+        const strength=i=>features[i][1]+features[i][3]*weight/100;
+        const all=open.slice().sort((a,b)=>strength(b)-strength(a));
+        const matching=needed?all.filter(match):all;
+        if(new Set(matching.map(i=>cards[i].characterId)).size<needed)continue;
+        const slots=Array.from({length:5},(_,i)=>i<locked.length?[locked[i]]:
+          (i<locked.length+needed?matching:all).slice(0,width));
+        pools.set(key,{slots,features,weight});
+      }
+    }
+  }
+  return pools;
+}
 
 const workgroupSize=64;
 
@@ -31,6 +69,28 @@ fn slotCard(seat: u32, index: u32) -> Card {
 fn contribution(card: Card) -> u32 {
   let matchesType = search.preferredAttribute != 0u && card.cardType == search.preferredAttribute;
   return card.power + select(0u,card.power/10u,matchesType) + card.performance*search.performance/100u;
+}
+
+// All one-slot changes in a round are independent. Preserve the original
+// leader/seat/card order so a tie is resolved exactly as in separate passes.
+@compute @workgroup_size(64)
+fn searchSwaps(@builtin(global_invocation_id) invocation: vec3u) {
+  let index = invocation.x;
+  if (index >= search.count) { return; }
+  var power = 0u;
+  var members: array<u32,5>;
+  for (var seat = 0u; seat < 5u; seat++) {
+    let card = cards[slots[index*5u+seat]];
+    for (var j = 0u; j < seat; j++) {
+      if (members[j] == card.member) {
+        winners[index] = Candidate(0xffffffffu, 0u);
+        return;
+      }
+    }
+    members[seat] = card.member;
+    power += card.power;
+  }
+  winners[index] = Candidate(index, power);
 }
 
 @compute @workgroup_size(64)
@@ -322,7 +382,7 @@ export async function createGpuDispatcher(gpu=globalThis.navigator?.gpu) {
 
 export async function createGpuSearchKernels(gpu,dispatcher) {
   const {pipeline,dispatch,close}=dispatcher??await createGpuDispatcher(gpu);
-  let team,teamRanges,board,trade;
+  let team,teamRanges,swaps,board,trade;
   const connectPipelines=new Map();
   const timings={teamDispatch:0,teamRead:0,teamPasses:0};
   async function checkBoardBatch(moves,available,{unlimited=false}={}){
@@ -337,6 +397,26 @@ export async function createGpuSearchKernels(gpu,dispatcher) {
   return {
     timings,
     pipeline,dispatch,
+    async searchSwaps(cards,orders){
+      if(!orders.length)return {examined:0,teams:[]};
+      const started=globalThis.performance.now();
+      const packed=new Uint32Array(orders.length*5);
+      for(const [i,order] of orders.entries()){
+        if(order.length!==5||order.some(index=>!uint(index)||index>=cards.length))
+          throw Error('Invalid GPU substitution.');
+        packed.set(order,i*5);
+      }
+      swaps??=pipeline(teamShader,'searchSwaps');
+      const result=await dispatch(await swaps,[cards.flat(),packed,[orders.length,0,0,0]],
+        orders.length*2,[Math.ceil(orders.length/workgroupSize)]);
+      timings.teamDispatch+=globalThis.performance.now()-started;
+      timings.teamPasses++;
+      const teams=[];
+      for(let i=0;i<result.length;i+=2){
+        if(result[i]!==0xffffffff)teams.push({order:orders[result[i]],power:result[i+1]});
+      }
+      return {examined:orders.length,teams};
+    },
     async searchTeams(cards,slots,{attribute=0,performance=0,retainAll=false,deduplicate=false}={}){
       if(slots.length!==5)throw Error('GPU team search requires five slots.');
       if(slots.some(slot=>!slot.length))return {examined:0,teams:[]};
@@ -467,62 +547,7 @@ function fitsOutfit(outfit,lineup){
   });
 }
 
-function projectedActiveBoards(data,payload,context,cards){
-  const {account,boardOpt}=payload;
-  if(!boardOpt?.branches?.includes('blue'))return null;
-  const board=new Map(context.board);
-  const startingBoards=boardPlanningBaseline(account.boards,boardOpt);
-  const branches=new Set(boardOpt.branches);
-  for(const owner of new Set(cards.map(card=>card.characterId))){
-    const protection=boardProtection(boardOpt,owner);
-    if(protection==='locked')continue;
-    const nodes=data.boards[owner];
-    const rank=boardOpt.maxBoardPoints?data.boardPointLadder.length-1:account.ranks[owner]??(boardOpt.allInvited?1:0);
-    if(!rank||!nodes)continue;
-    let save=startingBoards[owner]??{nodes:[],cards:{}};
-    const budget=boardPointsAtRank(data.boardPointLadder,rank);
-    const stats={};
-    const awarded=new Set(save.nodes);
-    const base=board.get(owner);
-    if(!base)continue;
-    const skillValue=node=>node.kind==='activeChance'?node.value:
-      node.kind==='activeFreq'?0.6*node.value:0;
-    const parameterValue=node=>node.kind==='param'?node.value*3/30:
-      ['performance','technique','sense'].includes(node.kind)?node.value/30:
-      node.kind?.endsWith('Permil')?node.value/3:0;
-    // Blue Board opportunities are a separate screening lens. New socket
-    // locations can amplify connected blue nodes, and the Board planner
-    // will choose the actual Connect cards and validate all spending.
-    for(;;){
-      const frontier=boardFrontierPaths(nodes,save,account.dreamRank,branches,8);
-      if(!frontier)break;
-      let best;
-      for(const move of frontier.paths){
-        if(!move.points||move.points+frontier.spent>budget||move.path.some(node=>node.branch&&node.branch!=='blue'))continue;
-        const gain=move.path.reduce((sum,node)=>sum+skillValue(node)+parameterValue(node),0)/(1+move.points);
-        if(gain>(best?.gain??0))best={move,gain};
-      }
-      if(!best)break;
-      const {move}=best;
-      save={...save,nodes:[...save.nodes,...move.path.filter(node=>node.pts).map(node=>node.id)]};
-    }
-    const sockets=nodes.filter(node=>node.socket&&(node.pts===0||save.nodes.includes(node.id)));
-    for(const node of nodes){
-      if(awarded.has(node.id)||!save.nodes.includes(node.id)||(!skillValue(node)&&!parameterValue(node)))continue;
-      const hasConnectReach=sockets.some(socket=>Math.abs(socket.x-node.x)+Math.abs(socket.y-node.y)<=3);
-      const value=node.value*(hasConnectReach?2.25:1);
-      stats[node.kind]=(stats[node.kind]??0)+value;
-    }
-    if(Object.keys(stats).length){
-      const projected={...base};
-      for(const [kind,gain] of Object.entries(stats))projected[kind]=(projected[kind]??0)+gain;
-      board.set(owner,projected);
-    }
-  }
-  return {...context,board};
-}
-
-export async function shortlistGpuTeams(kernels,data,payload,context,score,{limit=24,width=16,boardScores=[],rounds=3,activeProjection=true}={}){
+export async function shortlistGpuTeams(kernels,data,payload,context,score,{limit=24,width=16,boardScores=[],rounds=3,activeProjection=true,statProposals=true,report}={}){
   const timing={sweep:0,initialScore:0,swapScore:0,activeScore:0};
   let started=performance.now();
   const {account,options}=payload;
@@ -568,8 +593,6 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
         powers.set(card.id,powers.get(card.id)+teamPower*options.challengeStage.bonusPermil/1000);
     }
     const candidates=cards.filter(card=>!fixed.has(card.characterId));
-    const fields={PERFORMANCE_UP_PERMIL_UP:'performance',TECHNIQUE_UP_PERMIL_UP:'technique',
-      SENSE_UP_PERMIL_UP:'sense'};
     const match=(row,card)=>row.type==='DECK_CARD_ATTRIBUTE'?card.attribute===row.attr:
       row.type==='DECK_CARD_CHARACTER_GROUPING'?card.groupingIds.includes(row.grouping):true;
     function build(outfit,weighted){
@@ -577,7 +600,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       const points=card=>{
         const stats=context.stats.get(card.id);
         return powers.get(card.id)+(weighted?outfit.effects.reduce((sum,effect)=>
-          sum+(fields[effect.type]?stats[fields[effect.type]]*effect.permil/1000:0),0):0);
+          sum+(outfitStatFields[effect.type]?stats[outfitStatFields[effect.type]]*effect.permil/1000:0),0):0);
       };
       const pool=candidates.filter(card=>!options.leaderNoOverlap||card.characterId!==outfit.characterId)
         .map(card=>({card,points:points(card)})).sort((a,b)=>b.points-a.points);
@@ -713,6 +736,15 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       }
     }
   }
+  if(statProposals&&rounds>0&&locked.length<5&&!payload.ratingScout){
+    for(const [key,{slots,features,weight}] of outfitStatPools(outfits,cards,stats,skillWeights,locked,context,Math.min(width,14))){
+      const sweep=await kernels.searchTeams(features,slots,{performance:weight,deduplicate:true});
+      examined+=sweep.examined;
+      const choices=new Map();
+      for(const {order,power} of sweep.teams)choices.set(order.slice().sort((a,b)=>a-b).join(','),{order,power});
+      outfitOrders.set('stat:'+key,choices);
+    }
+  }
   if(options.scoringMode==='chart'){
     const weighted=stats.map((row,id)=>[row[0],row[1]+skillWeights[id],row[2],row[3]]);
     const pool=weighted.map((_,id)=>id).filter(id=>!locked.some(fixed=>stats[id][0]===stats[fixed][0]))
@@ -782,12 +814,13 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     }
   }
   timing.sweep+=performance.now()-started;
+  report?.(.36);
   started=performance.now();
   const selectedOrders=new Map();
   for(const {order} of [...orders.values()].sort((a,b)=>b.power-a.power).slice(0,limit*12))
     selectedOrders.set(order.slice().sort((a,b)=>a-b).join(','),order);
   for(const [lens,candidates] of outfitOrders){
-    const gated=lens.startsWith('attribute:')||lens.startsWith('group:');
+    const gated=lens.startsWith('attribute:')||lens.startsWith('group:')||lens.startsWith('stat:');
     const ordered=[...candidates.values()].sort((a,b)=>b.power-a.power);
     const keep=ordered.slice(0,gated?24:limit*4);
     if(lens.startsWith('group:')&&!merged){
@@ -800,8 +833,10 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
         if(keep.length>=36)break;
       }
     }
-    for(const {order} of keep)
-      selectedOrders.set(order.slice().sort((a,b)=>a-b).join(','),order);
+    for(const {order} of keep){
+      const key=order.slice().sort((a,b)=>a-b).join(',');
+      if(!lens.startsWith('stat:')||!selectedOrders.has(key))selectedOrders.set(key,order);
+    }
   }
   for(const order of selectedOrders.values()){
     const lineup=order.map(id=>cards[id]);
@@ -813,6 +848,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     }
   }
   timing.initialScore+=performance.now()-started;
+  report?.(.52);
   started=performance.now();
   // Expand the highest-scoring compositions across the full owned roster.
   // This admits lower-power cards whose skills trigger a stronger outfit.
@@ -826,6 +862,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
         data.costumes[row.outfitId]?.triggers?.length&&row.value>=ranked[0].value*.9&&untested(row))
         .sort(compare)[0]:undefined;
     const leaders=[...new Set([...ranked.filter(untested).slice(0,specialist?5:6),...(specialist?[specialist]:[])])];
+    const swaps=[],candidates=[];
     for(const leader of leaders){
       expanded.add(leader.order.join(','));
       const order=leader.order.map(id=>byId.get(id));
@@ -835,23 +872,35 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
         const occupied=new Set(order.filter((_,position)=>position!==slot).map(index=>stats[index][0]));
         const available=stats.flatMap(([member],index)=>occupied.has(member)||
           options.leaderNoOverlap&&cards[index].characterId===outfit.characterId?[]:[index]);
-        const slots=order.map((index,position)=>slot===position?available:[index]);
-        const result=await kernels.searchTeams(stats,slots,{retainAll:true});
-        examined+=result.examined;
-        for(const {order} of result.teams){
-          const key=[...order].sort((a,b)=>a-b).join(',');
-          const orderKey=order.join(',');
-          if(tested.has(orderKey))continue;
-          tested.add(orderKey);
-          const lineup=order.map(index=>cards[index]);
-          for(const [outfitId,outfit] of outfits){
-            if(options.leaderNoOverlap&&lineup.some(card=>card.characterId===outfit.characterId))continue;
-            const team=evaluate(lineup,outfitId,outfit.characterId);
-            record(key,team);
+        if(kernels.searchSwaps){
+          for(const card of available){
+            const trial=order.slice();
+            trial[slot]=card;
+            swaps.push(trial);
           }
+        }else{
+          const slots=order.map((index,position)=>slot===position?available:[index]);
+          const result=await kernels.searchTeams(stats,slots,{retainAll:true});
+          examined+=result.examined;
+          for(const row of result.teams)candidates.push(row);
         }
       }
     }
+    const result=swaps.length?await kernels.searchSwaps(stats,swaps):{teams:candidates,examined:0};
+    examined+=result.examined;
+    for(const {order} of result.teams){
+      const orderKey=order.join(',');
+      if(tested.has(orderKey))continue;
+      tested.add(orderKey);
+      const key=[...order].sort((a,b)=>a-b).join(',');
+      const lineup=order.map(index=>cards[index]);
+      for(const [outfitId,outfit] of outfits){
+        if(options.leaderNoOverlap&&lineup.some(card=>card.characterId===outfit.characterId))continue;
+        const team=evaluate(lineup,outfitId,outfit.characterId);
+        record(key,team);
+      }
+    }
+    report?.(.52+.44*(round+1)/rounds);
     // The full Board search independently revisits nearby lineups around
     // its finalists. Before then, widen only where the initial walk gave
     // weak coverage or changed which outfits could compete.

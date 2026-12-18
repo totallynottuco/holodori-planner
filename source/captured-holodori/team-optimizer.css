@@ -88,7 +88,7 @@
 @container encore-step (max-width: 25rem) {
   .holo-encore-build-choices { grid-template-columns: minmax(0, 1fr); }
 }
-.holo-board-mode, .holo-board-settings, .holo-board-materials { display: grid; gap: .5rem; }
+.holo-board-mode, .holo-board-settings { display: grid; gap: .5rem; }
 .holo-board-settings, .holo-board-bonuses { border-top: 1px solid #35405b; padding-top: .625rem; }
 .holo-board-section-title { color: #d4ddf0; font-size: .8125rem; font-weight: 600; }
 .holo-team-choice.holo-board-protect-trigger { gap: .625rem; }
@@ -113,14 +113,21 @@
   white-space: nowrap;
 }
 .holo-board-protect-trigger > .holo-team-choice-arrow { margin-inline-start: 0; }
-.holo-board-flags { gap: .375rem 1rem; }
+.holo-team-options.holo-board-flags { display:grid; grid-template-columns: repeat(2,max-content); gap:.375rem 1rem; }
+@container encore-step (max-width: 28rem) {
+  .holo-team-options.holo-board-flags { grid-template-columns: minmax(0,1fr); }
+}
 .holo-board-materials-heading, .holo-board-bonuses > summary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .375rem .5rem;
 }
-.holo-board-materials-heading { justify-content: space-between; }
+.holo-board-materials-heading { grid-column: 1 / -2; }
+.holo-board-star-label { margin-left:auto; }
+@container encore-step (max-width: 32rem) {
+  .holo-board-star-label { display:none; }
+}
 .holo-board-materials-heading button { min-height: 1.625rem; }
 .holo-board-bonuses > summary { list-style: none; cursor: pointer; }
 .holo-board-bonuses > summary::-webkit-details-marker { display: none; }
@@ -256,15 +263,21 @@
 .holo-team-input.holo-encore-power-up { min-block-size: 1.875rem; font-size: .75rem; }
 .holo-encore-fact-person { display: inline-flex; align-items: center; justify-content: end; gap: .25rem; }
 .holo-encore-facts > div:last-child { border-bottom: 0; }
-.holo-encore-search-progress { display: grid; gap: .375rem; padding-block: .125rem; }
-.holo-encore-search-status { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .125rem .5rem; }
-.holo-encore-search-percent { color: #dfd2ff; font-variant-numeric: tabular-nums; }
+.holo-encore-search-progress { display: grid; gap: .375rem; min-width: 0; width: 100%; padding-block: .125rem; container: search-meter / inline-size; }
+.holo-encore-search-status { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: baseline; gap: .25rem .75rem; }
+@container search-meter (max-width: 24rem) {
+  .holo-encore-search-status { grid-template-columns: minmax(0,1fr); }
+}
+.holo-encore-search-status > [role="status"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.holo-encore-search-time { display:flex; flex-wrap:wrap; align-items:baseline; gap:.125rem .75rem; margin-left:auto; font-variant-numeric:tabular-nums; }
+.holo-encore-search-time > * { white-space:nowrap; }
+.holo-encore-search-percent { min-width: 3ch; text-align: right; color: #dfd2ff; }
 .holo-encore-meter {
   appearance: none; display: block; width: 100%; height: .5rem; overflow: hidden;
   border: 0; border-radius: 999px; background: #35425f; accent-color: #ad91f4;
 }
 .holo-encore-meter::-webkit-progress-bar { background: #35425f; }
-.holo-encore-meter::-webkit-progress-value { border-radius: 999px; background: #ad91f4; }
+.holo-encore-meter::-webkit-progress-value { border-radius: 999px; background: #ad91f4; transition: width .18s linear; }
 .holo-encore-step-button:focus-visible,
 .holo-encore-choice:focus-visible,
 .holo-encore-chart:focus-visible,
@@ -1334,7 +1347,7 @@
 }
 .holo-board-connect-effect { display: flex; flex-wrap: wrap; gap: .25rem .5rem; }
 @container (max-width: 48rem) { .holo-team-workspace { grid-template-columns: minmax(0, 1fr); } }
-@container encore-step (max-width: 20rem) { .holo-encore-material-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container encore-step (max-width: 27rem) { .holo-encore-material-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (max-width: 22rem) {
   .holo-encore-step-button { grid-template-columns: auto minmax(0, 1fr) auto; }
   .holo-encore-step-summary { grid-column: 2; grid-row: 2; text-align: left; }

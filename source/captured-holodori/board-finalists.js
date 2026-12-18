@@ -1,0 +1,173 @@
+import {boardPlanningBaseline,preservesBoardProtection} from './board-protection';
+import {compareEffort} from './board-refinement-budget';
+import {refineSingerBoards} from './singer-board-refinement';
+import {refineResources} from './board-resource-trades';
+import {finalistRoster} from './finalist-context';
+import {compareSongResults,compareRatingTotals,ratingFor,ratingTotals} from './optimizer-score-order';
+import {createReferenceScoreContext,evaluateReferenceTeam,referenceChartBatch,referenceChartMatcher,
+  referenceMobileEffectWarnings} from './reference-rating-math';
+import {averageChartRows,boardRangeCharts} from './mobile-chart-average';
+import {evaluateUnitScore} from './unit-score-search';
+
+const noChanges={changes:[],resetCount:0};
+const primary=options=>options.sortBy==='max'?'maxScore':'score';
+
+// Share decoded, unchanged Boards between trials, never between different
+// rosters. A projected Bloom can change the same card's Connect footprint.
+function layoutData(data){
+  const cache=new WeakMap();
+  return {...data,boardOwners:Object.keys(data.boards),boardEffects(owner,save,roster,rank,read){
+    const previous=save&&cache.get(save);
+    if(previous?.owner===owner)return previous.effects;
+    const effects=[read('always'),read('leader'),read('song')];
+    if(save)cache.set(save,{owner,effects});
+    return effects;
+  }};
+}
+
+function initialPlan(row,account,opt,data){
+  const ranks={...account.ranks};
+  if(opt.allInvited)for(const owner of Object.keys(data.boards))ranks[owner]??=1;
+  if(opt.maxBoardPoints)for(const owner of Object.keys(ranks))ranks[owner]=data.boardPointLadder.length-1;
+  const {order,outfitId,leaderChar,score,maxScore,displayUnitScore,reviewedScore,breakdown,epPermil}=row;
+  const before={order,outfitId,leaderChar,score,maxScore,displayUnitScore,reviewedScore,breakdown,epPermil};
+  return {...noChanges,saves:boardPlanningBaseline(account.boards,opt),ranks,ignoredExisting:opt.ignoreExisting,
+    bought:{},refunded:{},before,after:before,outfitId,leaderChar};
+}
+
+export function compareFinalBoards(a,b,payload,merged=false,payout){
+  const {options,boardOpt}=payload;
+  if(merged){
+    const totals=row=>row.reviewedScore?.ratingSongs?row.reviewedScore:
+      ratingTotals(row.ratingContributors??row.ratingSongs);
+    const diff=compareRatingTotals(totals(a),totals(b));
+    if(diff)return diff;
+  }else if(boardOpt.objective==='unitScore'){
+    const diff=b.displayUnitScore-a.displayUnitScore;
+    if(diff)return diff;
+  }else{
+    if(options.eventPoints){
+      // An increase in fractional points can leave both real payouts unchanged.
+      // Compare paid points before spending an extra reset on such a tie.
+      const x=a.reviewedScore?.eventPoints??payout?.(a),y=b.reviewedScore?.eventPoints??payout?.(b);
+      if(x&&y){
+        const avg=y.eventPointsAvg-x.eventPointsAvg,max=y.eventPointsMax-x.eventPointsMax;
+        return (options.sortBy==='max'?max||avg:avg||max)||
+          compareEffort(a.plan??noChanges,b.plan??noChanges,boardOpt);
+      }
+    }
+    const diff=compareSongResults(a,b,options,0,0);
+    if(diff)return diff;
+  }
+  return compareEffort(a.plan??noChanges,b.plan??noChanges,boardOpt);
+}
+
+// Search only the funded formation. Specialized scorers (per-note, merged,
+// reviewed and stage) must accept the replacement on their own full objective.
+export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout}={}){
+  const {account,boardOpt:opt}=payload;
+  if(!opt?.branches?.length||!rows.length||!data.boardPointLadder)return rows;
+  const unit=opt.objective==='unitScore',merged=!!mergedCharts;
+  const options=unit?{...payload.options,scoringMode:'unit',songId:null,eventPoints:false,eventBonus:false}:payload.options;
+  const cards=new Map(data.cards.map(card=>[card.id,card]));
+  const compare=(a,b)=>compareFinalBoards(a,b,payload,merged);
+  const finalCompare=payout?(a,b)=>compareFinalBoards(a,b,payload,merged,payout):compare;
+  const generic=options.scoringMode==='generic'&&!merged;
+  // Only screen the range here. Its winner must still pass the full chart
+  // evaluation in verify, including any charts absent from the sample.
+  let charts=mergedCharts??(generic&&verify?boardRangeCharts(data,payload):null);
+  if(generic&&charts?.length>8){
+    const sorted=charts.slice().sort((a,b)=>a.chart.seconds-b.chart.seconds);
+    let index=0,weight=sorted[0].weight;
+    charts=Array.from({length:8},(_,i)=>{
+      while(index+1<sorted.length&&weight<(i+.5)/8)weight+=sorted[++index].weight;
+      return {...sorted[index],weight:1/8};
+    });
+  }
+  const match=charts?.length?referenceChartMatcher(data,charts):null;
+  const indices=charts?.map((_,i)=>i);
+  const key=primary(options),other=key==='score'?'maxScore':'score';
+  const songs=charts?.length?[...new Set(charts.map(c=>c.song))]:data.songs.filter(s=>s.id===options.songId);
+  const weights=generic?charts?.map(c=>c.weight):null;
+  const baseline=boardPlanningBaseline(account.boards,opt);
+  return rows.map(row=>{
+    const order=row.order.map(id=>cards.get(id));
+    if(order.some(c=>!c)||!row.leaderChar)return row;
+    const original=row.plan??initialPlan(row,account,opt,data);
+    if(!original?.ranks||!original.saves||!original.changes)return row;
+    const owned=finalistRoster(payload,row,cards);
+    const roster={...options.boardConnectEntries,...owned};
+    const local=layoutData(data);
+    const {leaderChar,outfitId}=row;
+    let base;
+    const context=plan=>createReferenceScoreContext(local,owned,plan.saves,plan.ranks,options,account.dreamRank,base);
+    base=context(original);
+    const evaluate=plan=>{
+      const ctx=plan===original?base:context(plan);
+      let result;
+      if(unit)result=evaluateUnitScore(ctx,order,outfitId,leaderChar);
+      else if(match){
+        const scores=referenceChartBatch(match(ctx))(indices,order,outfitId,leaderChar);
+        if(merged){
+          const ordered=scores.map((score,i)=>({i,score})).sort((a,b)=>compareSongResults(a.score,b.score,options));
+          const ratingSongs=ordered.map(({i,score})=>({songId:charts[i].song.id,difficulty:charts[i].chart.type,
+            rating:ratingFor(score[key]),score:score[key],otherScore:score[other]}));
+          result={...ordered[0].score,ratingSongs,...ratingTotals(ratingSongs)};
+        }else result=averageChartRows(scores,weights);
+      }else result=evaluateReferenceTeam(ctx,order,outfitId,leaderChar);
+      return {...result,plan};
+    };
+    const candidates=[],initial=evaluate(original);
+    let current=initial;
+    const accept=trial=>{
+      if(compare(trial,current)>=0)return;
+      candidates.push(trial);
+      current=trial;
+    };
+    const focus=merged?current.ratingSongs.slice(0,3).map(entry=>songs.find(s=>s.id===entry.songId)):
+      generic?songs.filter(song=>song.characterIds.some(id=>id===leaderChar||order.some(c=>c.characterId===id))).slice(0,2):songs;
+    if(!unit&&opt.branches.includes('yellow')){
+      for(const song of focus){
+        if(!song?.characterIds?.length||!song.singerType)continue;
+        accept(refineSingerBoards(data,payload,current,song,order,roster,evaluate,compare));
+      }
+    }
+    const exchanged=current;
+    accept(refineResources(data,payload,exchanged,order,roster,songs,evaluate,compare));
+    // Different cooldowns can reverse which skill windows benefit from a
+    // frequency change. Keep the unexchanged route in contention too.
+    if(exchanged!==initial)accept(refineResources(data,payload,initial,order,roster,songs,evaluate,compare));
+    let best=row;
+    function check(candidate){
+      const {plan,...scored}=candidate;
+      if(!preservesBoardProtection(opt,baseline,plan.saves))return;
+      const assignments=Object.values({...baseline,...plan.saves}).flatMap(board=>Object.values(board.cards));
+      if(new Set(assignments).size!==assignments.length)return;
+      const updated={...row,plan};
+      let trial;
+      if(verify)trial=verify(updated,context(plan));
+      else{
+        const result={...scored,value:unit?scored.displayUnitScore:scored[key],otherScore:scored[other]};
+        trial={...updated,...result,...(options.ratingSearch?{rating:ratingFor(result.value)}:{}),
+          plan:{...plan,after:{...plan.after,...result}}};
+      }
+      if(trial&&finalCompare(trial,best)<0)best=trial;
+    }
+    for(const candidate of candidates.reverse()){
+      check(candidate);
+      if(!verify&&best!==row)break;
+    }
+    // A timing change that helps the sample can lose across the complete
+    // range. Give stat trades and Connect returns a separate chance, without
+    // adding a reset or overriding either the per-note or payout comparison.
+    if(best===row&&candidates.length&&(generic||options.eventPoints)){
+      const stable={...payload,boardOpt:{...opt,maxResets:original.resetCount}};
+      const alternative=refineResources(data,stable,initial,order,roster,songs,evaluate,compare,{statsOnly:true});
+      if(alternative!==initial)check(alternative);
+    }
+    if(best===row)return row;
+    if(unit||verify)return best;
+    return {...best,effectWarnings:options.pc?[]:referenceMobileEffectWarnings(context(best.plan),
+      best.order.map(id=>cards.get(id)),best.outfitId,best.leaderChar)};
+  }).sort(finalCompare);
+}

@@ -143,23 +143,18 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
   }
 
   function scoreChart(team: Team, profile: ReturnType<typeof profileFor>, chart: OptimizerDecodedChart, averageOnly = false, compareRates = false) {
-    if (!options.pc) {
-      const timeline = timelineFor(team, profile, chart);
-      const activationComparison = compareRates ? formationActivationRates(timeline.team, true) : null;
-      try {
-        const totals = calculateExpectedScoreTotals(timeline, chart, data, denominators);
-        return { ...totals, average: (totals.low + totals.high) / 2, maximum: averageOnly ? null : totals.maximum, activationComparison };
-      } catch (error) {
-        if (activationComparison && error instanceof Error) Object.assign(error, { activationComparison });
-        throw error;
-      }
+    // The decoded chart selects the platform's note arithmetic. Search only
+    // needs the totals. Build the full trace on demand in details/preview.
+    const timeline = timelineFor(team, profile, chart);
+    const activationComparison = compareRates ? formationActivationRates(timeline.team, !options.pc) : null;
+    try {
+      const totals = calculateExpectedScoreTotals(timeline, chart, data, denominators);
+      return { ...totals, average: (totals.low + totals.high) / 2, maximum: averageOnly ? null : totals.maximum, activationComparison };
+    } catch (error) {
+      if (error instanceof Error && (activationComparison || options.pc))
+        Object.assign(error, { activationComparison: activationComparison ?? formationActivationRates(timeline.team, false) });
+      throw error;
     }
-    const evaluation = evaluate(team, profile, chart);
-    const plan = averageOnly ? null : distribution(evaluation, chart);
-    if (!averageOnly && !plan) throw Error('The modeled score bounds are unavailable.');
-    return { low: evaluation.low, high: evaluation.high, average: (evaluation.low + evaluation.high) / 2,
-      maximum: plan?.bounds.maximum.score ?? null, overallPower: evaluation.overallPower,
-      activationComparison: compareRates ? formationActivationRates(evaluation.timeline.team, false) : null };
   }
 
   function requireChart(key: string) {

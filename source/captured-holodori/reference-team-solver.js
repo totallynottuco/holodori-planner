@@ -1,6 +1,6 @@
 import {referencePowerUpBonus} from './reference-rating-math.js';
 import {compareSongResults} from './optimizer-score-order.js';
-import {pinsBoardConnects,retainedConnectorPaths} from './board-protection.js';
+import {boardPlanningBaseline,pinsBoardConnects,retainedConnectorPaths} from './board-protection.js';
 import {isTeamCardEligible,teamRarityFilter} from './team-card-pool.js';
 
 const endpoint = '/assets/team-optimizer/';
@@ -50,6 +50,13 @@ export function hasBoardBonusTargets(boardOpt) {
 
 export async function runReferenceJob(data,job,payload,onProgress) {
   const budget=payload.boardOpt;
+  // A paid empty start has already booked its resets and material refunds.
+  // The native planner otherwise subtracts old nodes from the point allowance
+  // even though it discards them when building the replacement layout.
+  if(budget?.ignoreExisting&&budget.noRefund){
+    const boards=boardPlanningBaseline(payload.account.boards,budget);
+    payload={...payload,account:{...payload.account,boards}};
+  }
   if(budget&&!budget.infiniteMaterials){
     // The native solver treats an omitted material as unrestricted.
     const materials=Object.fromEntries(Object.keys(data.boardItems).map(id=>[id,budget.materials?.[id]??0]));
