@@ -1,10 +1,13 @@
 import {formatNumber,parseNumber,formatDate,formatDateTime} from './regional-formats.js';
 import {clientSkillScoreRatio} from '../hololive/vendor/shared/live-skill-arithmetic';
 import {game,resourceImage} from './game';
+import {cardPickerRarity,cardRarityIcons} from './card-filter-ui';
 import {accountManifest,accountCharactersById,accountRosterBranches,boardPointsForMemberLevel,resolveBoardNodes} from '../hololive/vendor/shared/account-data';
 import {loadExtraSongs,saveExtraSongs} from './optimizer-song-unlocks';
 import {loadOptimizerPreferences,ratingQuickCounts,saveOptimizerPreferences} from './optimizer-preferences';
 import {boardChangeBadge,boardConnectArtwork,createHolomemBoard} from './holomem-board-ui';
+import {createBoardLevelHint} from './board-level-hint-ui';
+import {boardLevelSteps,lineupBoardGuide} from './board-level-guide';
 import {boardNodeLabel,connectCard} from './holomem-board';
 import {accountProgressMemoryBonus} from './account-progress';
 import {runClock,clockText} from './optimizer-progress';
@@ -19,6 +22,8 @@ import {boardPlanningBaseline,boardProtection,boardProtectionModes,pinsBoardConn
 import {boardBill,optimizerResetLimit,quoteBoardBudget,resetGold} from './board-budget';
 import {createOutfitPreview} from './outfit-preview.js';
 import {optimizerWorkspaceCatalog,prepareOptimizerWorkspace} from './optimizer-workspace-catalog.js';
+import {teamCardFit} from './optimizer-card-fit';
+import {createTeamCardPreview} from './optimizer-card-fit-ui';
 import {previewSoundtrack,rememberPreviewSoundtrack} from './optimizer-preview-audio.js';
 import {createPreviewHitPlayback} from './optimizer-preview-hit-playback.js';
 import {loadChartHitEvents} from './optimizer-chart-hit-events.js';
@@ -171,7 +176,7 @@ function previewLanes(chart){
 }
 
 /** Team search and planning inside the captured Seelie shell. */
-export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headingClass,titleClass}) {
+export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,OverlayPanel,headingClass,titleClass}) {
   // Only this component ticks. Updating elapsed time must never re-render
   // the setup form, leaderboard, card artwork or inline Boards.
   const SearchMeter={
@@ -197,7 +202,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
     },
   };
   const OutfitPreview=createOutfitPreview(h);
-  const Board = createHolomemBoard({h,vnode,Search,Dialog});
+  const Board = createHolomemBoard({h,vnode,resolve,Search,Dialog,OverlayPanel});
+  const LevelHint=createBoardLevelHint({h,vnode,resolve,OverlayPanel});
   const BoardPlanView={props:{view:Function},data:()=>({open:false,expanded:{},editing:{},
     selected:{},connectOverrides:{},pending:false,message:'',error:''}),
     render(){return this.view(this);}};
@@ -447,11 +453,12 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
     render(){return this.view(this);}};
   const icon = (name,className='holo-encore-icon') => vnode(resolve(name+'-icon'),{class:className,'aria-hidden':'true'});
   const button = (label,onClick,options={}) => h('button',{type:'button',class:action,onClick,...options},label);
+  const TeamCardPreview=createTeamCardPreview({h,button,icon});
   const details = (label,body) => h('details',{class:'holo-team-disclosure'},[
     h('summary',{class:'font-semibold'},label),h('div',{class:'holo-team-disclosure-body'},body),
   ]);
-  const image = (src,className,width,height) => h('img',{src,class:className,alt:'',width,height,
-    loading:'lazy',decoding:'async',draggable:false,
+  const image = (src,className,width,height,loading='lazy') => h('img',{src,class:className,alt:'',width,height,
+    loading,decoding:'async',draggable:false,
     onError:event=>{event.currentTarget.style.visibility='hidden';},
     onLoad:event=>{event.currentTarget.style.visibility='';}});
   const EventBanner={
@@ -480,8 +487,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
       return {
         ...loadOptimizerPreferences(localStorage,this.profileKey||window.__seelieApp?.account||'main'),
         catalog:workspace?.catalog??null,optimizerSource:workspace?.source??null,ratingExtraSongs:[],updatedJackets:null,
-        picker:null,pickerVisible:false,query:'',previewCard:null,outfitPreviewId:null,outfitDraftTraining:{},outfitMedia:{},outfitStageReady:false,searching:false,progress:null,result:null,error:'',
-        searchFailure:null,lineupActivationComparison:null,
+        picker:null,pickerVisible:false,query:'',previewLineup:null,outfitPreviewId:null,outfitDraftTraining:{},outfitMedia:{},outfitStageReady:false,searching:false,progress:null,result:null,error:'',
+        searchFailure:null,lineupActivationComparison:null,resultCardFit:null,resultBoardGuide:null,
         previewTeam:null,reviewDetails:null,detailRequest:0,previewChartKey:'',previewPc:false,previewSection:null,
         previewSlot:null,previewQuery:'',planTeam:null,planError:'',
         savedLineups:[],savedLineupId:null,lineupNameDraft:null,lineupDeleting:false,lineupError:'',lineupScore:null,lineupScoring:false,resultContext:null,
@@ -491,6 +498,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
       };
     },
     computed:{
+      previewCards(){return this.previewLineup?.cards??[];},
+      previewCard(){return this.previewLineup?this.previewCards[this.previewLineup.position]:null;},
       useGpu(){return window.__seelieApp?.settings?.optimizer_use_gpu===true;},
       profileId(){return this.profileKey||window.__seelieApp?.account||'main';},
       profile(){return window.__seelieApp?.data?.[`${this.profileId}-holodori`];},
@@ -600,6 +609,11 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         !this.ratingBatchInvitedOnly||this.invitedLeaderIds.has(id)).map(({id})=>id);},
       unitMode(){return this.objective==='unitScore';},
       activeLeaderId(){return this.ratingBatch?'':this.ratingMode?this.ratingCharacterId:this.leaderCharacterId;},
+      allowLeaderLimit(){
+        return !this.ratingMode&&!this.activeLeaderId&&this.activeLeaderMode!=='fixed'&&
+          (this.activeLeaderMode!=='holomem'||this.lockedCardIds.length>1);
+      },
+      leaderLimit(){return this.allowLeaderLimit?this.teamsPerLeader:0;},
       activeOutfitId(){return this.ratingBatch?null:this.ratingMode?this.ratingOutfitId:this.outfitId;},
       activeOutfitTraining(){return this.ratingMode?this.ratingOutfitTraining:this.outfitTraining;},
       activeOutfitAssumption(){
@@ -844,7 +858,10 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         }else if(this.hasRatingResults)this.showResults();
       });
     },
-    deactivated(){if(this.pickerVisible)this.closePicker();},
+    deactivated(){
+      if(this.previewLineup)this.previewLineup.visible=false;
+      if(this.pickerVisible)this.closePicker();
+    },
     methods:{
       async readRatingStandings(region){
         const standings=await window.__TAURI__?.core.invoke('desktop_holomem_rating_standings',{region});
@@ -892,7 +909,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
       },
       refreshOptimizerCatalog(){
         void this.refreshJackets();
-        if(this.searching||this.pickerVisible||this.catalogLoading){this.catalogRefreshPending=true;return;}
+        if(this.searching||this.pickerVisible||this.previewLineup||this.catalogLoading){this.catalogRefreshPending=true;return;}
         this.catalogRefreshPending=false;
         this.loadCatalog();
       },
@@ -1028,6 +1045,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         this.stageResultSongId=null;
         this.ratingResultsSort=null;
         this.resultContext = null;
+        this.resultCardFit = null;
+        this.resultBoardGuide = null;
         this.searchFailure = null;
         this.resultsChanged=false;
         this.searchBackend = null;
@@ -1110,6 +1129,51 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             if(this.picker==='outfit'&&this.pickerVisible)this.outfitStageReady=true;
           })));
         }
+      },
+      openCardFit(team,slot,opener){
+        if(!team.cardIds[slot])return;
+        const saved=this.picker==='saved-lineups'||this.picker==='saved-lineup'||this.planTeam?.saved;
+        const index=saved?this.catalog.cardFit:this.resultCardFit??this.catalog.cardFit;
+        // Keep the original slot for training and skill checks, even with holes in the editor.
+        const cards=team.cardIds.flatMap((id,i)=>id?[{
+          id,slot:i,entry:team.lineup?.[i],fit:teamCardFit(index,team,i),
+        }]:[]);
+        this.previewLineup={visible:true,cards,position:cards.findIndex(card=>card.slot===slot),opener};
+      },
+      focusCardFit(){
+        this.$nextTick(()=>{
+          if(this.previewLineup?.visible)this.$refs.fitHeadings?.closest('.p-dialog-header')?.querySelector('.p-dialog-header-close')?.focus({preventScroll:true});
+        });
+      },
+      finishCardFit(){
+        if(this.previewLineup?.visible)return;
+        const opener=this.previewLineup?.opener;
+        this.previewLineup=null;
+        if(opener?.isConnected)opener.focus({preventScroll:true});
+        if(this.catalogRefreshPending&&!this.pickerVisible)this.refreshOptimizerCatalog();
+      },
+      movePreviewCard(offset){
+        const lineup=this.previewLineup;
+        if(!lineup?.visible||lineup.cards.length<2)return;
+        const count=lineup.cards.length;
+        lineup.position=(lineup.position+offset+count)%count;
+        this.$nextTick(()=>{
+          const nav=this.$refs.fitNav;
+          const dialog=nav?.closest('.p-dialog');
+          if(!dialog||!this.previewLineup?.visible)return;
+          // A maxed card or a lower rarity can disable the currently focused tab.
+          if(!dialog.contains(document.activeElement)||document.activeElement.closest(':disabled,[inert]')){
+            const arrow=offset<0?nav.firstElementChild:nav.lastElementChild;
+            arrow.focus({preventScroll:true});
+          }
+        });
+      },
+      previewCardKey(event){
+        if(event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey)return;
+        if(event.key!=='ArrowLeft'&&event.key!=='ArrowRight')return;
+        event.preventDefault();
+        event.stopPropagation();
+        this.movePreviewCard(event.key==='ArrowLeft'?-1:1);
       },
       moveOutfitPreview(direction,focusRow=false){
         const outfits=this.visibleOutfits;
@@ -1339,7 +1403,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
       },
       openTeamPlan(team){
         window.__holodoriDesktop.flushEdits();
-        this.planTeam={profile:this.profileId,team};
+        this.planTeam={profile:this.profileId,team,saved:this.picker==='saved-lineup'};
         this.planError='';
         this.openPicker('plan-team');
       },
@@ -1378,7 +1442,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         return preview;
       },
       finishPicker(){if(!this.pickerVisible){
-        this.picker=null;this.previewCard=null;this.previewTeam=null;this.reviewDetails=null;this.planTeam=null;
+        this.picker=null;this.previewTeam=null;this.reviewDetails=null;this.planTeam=null;
         if(this.catalogRefreshPending)this.refreshOptimizerCatalog();
       }},
       searchPicker(query){
@@ -1535,8 +1599,11 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         }
         const ratingRankBy=this.ratingRankChoice?this.ratingRankBy:'rating';
         const ratingPlacementRegion=ratingRankBy==='placement'?selectedLeaderboardRegion(sessionStorage):null;
+        // A catalog refresh must not rewrite the skills of an existing search.
+        this.resultCardFit=this.catalog.cardFit;
+        this.resultBoardGuide=boardOpt?{songs:this.catalog.songs,branches:boardOpt.branches}:null;
         this.resultContext={profileId:this.profileId,connectPool,mode:this.mode,nextAcquisition:this.nextAcquisition,
-          objective:this.objective,ratingLeaderId:this.ratingMode?this.activeLeaderId:null,
+          objective:this.objective,ratingLeaderId:this.ratingMode?this.activeLeaderId:null,teamsPerLeader:this.leaderLimit,
           ...(this.challengeMode?{challengeStageId:this.challengeStage.id}:{}),
           ratingRankBy,ratingPlacementRegion,
           charts:chart?[chart]:[],pc,anyDiffMin:options.anyDiffMin,
@@ -1554,7 +1621,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
            boards:boardMode==='none'?{}:boardPlanningBaseline(startingBoards,boardOpt)};
         this.progress=runClock(JSON.stringify([this.useGpu,this.mode,this.objective,pc,boardMode,
           this.effectivePool,this.ratingMode&&this.ratingMerge,this.ratingBatch?this.ratingLeaderIds.length:0,
-          this.ratingScope==='quick'?this.ratingQuickCount:null,chart?.key,this.topN,this.lockedCardIds.length]));
+          this.ratingScope==='quick'?this.ratingQuickCount:null,chart?.key,this.topN,this.lockedCardIds.length,this.leaderLimit]));
         this.searching = true;
         // Next Unit Score starts with the exact same sharded search as Best team.
         const parallelTeams=this.mode!=='next'||this.unitMode;
@@ -1565,6 +1632,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         }:undefined;
         const message={type:'search',input:{
           options,objective:this.objective,reviewedMobile:true,eventId,eventChapter,liveBoost:this.liveBoost,outfitAssumption,plannedCards,
+          ...(this.leaderLimit?{teamsPerLeader:this.leaderLimit}:{}),
           ...(this.challengeMode?{challengeStageId:this.challengeStage.id,challengeDifficulties:[...this.challengeDifficulties]}:{}),
           useGpu,
           holoPassport:this.passport,ratingSongCount:this.ratingSongCount,ratingTeamsPerSong:this.ratingTeamsPerSong,
@@ -1622,6 +1690,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
       };
       const cardPortrait = id => game.cardImage(id,'vertical') || this.catalog?.gameArtwork?.[id] ||
         (this.catalog?.bundledCardIds?.includes(id)?`${optimizerArt}portraits/${id}.webp`:undefined);
+      const cardThumbnail = id => game.cardImage(id,'grid') || cardPortrait(id) || memberIcon(this.cardMember(id));
       const leader = this.availableLeaders.find(leader=>leader.id===this.activeLeaderId);
       const outfit = this.availableOutfits.find(outfit=>outfit.id===this.activeOutfitId);
       const clearable = (control,reset,chartControl=false) => {
@@ -1773,20 +1842,25 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
       const itemIcon = (item,size=22) => image(resourceImage(item.key),'holo-encore-material-icon',size,size);
       const cardFace = (id,entry,isLeader=false)=>{
         const card = this.catalog.cardDetails[id];
+        const rarity = card?.rarity ?? game.getCard(id)?.rarity;
+        const showRarity = [3,4,5].includes(rarity);
         return h('div',{class:'holo-team-face'},[
           image(cardPortrait(id),'holo-team-face-art',192,272),
-          card?.rarity ? h('span',{class:'holo-team-face-frame','data-rarity':card.rarity,'aria-hidden':'true'}) : null,
+          // VerticalCardThumbnail uses a different lower edge per rarity and one shared star sprite.
+          showRarity ? image(`/assets/ui/ui_999_thm_card_rarity_r${rarity}.webp`,'holo-team-face-frame',480,84) : null,
           card?.attributeIcon ? image(`/assets/ui/${card.attributeIcon}.webp`,'holo-team-face-attr',28,28) : null,
           card?.groups.length ? h('div',{class:'holo-team-face-groups'},card.groups.map(group=>h('span',{
             key:group.name,style:{'--group-accent':`#${group.color2}`},
           },group.name))) : null,
-          card?.rarity ? h('div',{class:'holo-team-face-stars',role:'img','aria-label':`${card.rarity} stars`},
-            Array.from({length:card.rarity},()=>image('/assets/ui/rarity-star.webp','',18,18))) : null,
-          entry?.bloom>0 ? h('span',{class:'holo-team-face-bloom','aria-label':`Bloom ${entry.bloom}`},[
-            image('/assets/ui/bloom-flower.webp','',24,24),h('span',{},String(entry.bloom)),
-          ]) : null,
-          Number.isFinite(entry?.level) ? h('span',{class:'holo-team-face-level','aria-label':`Level ${entry.level}`},[
-            h('small',{},'Lv'),h('strong',{},String(entry.level)),
+          showRarity ? h('div',{class:'holo-team-face-stars',role:'img','aria-label':`${rarity} stars`},
+            Array.from({length:rarity},()=>image('/assets/ui/rarity-star.webp','',18,18))) : null,
+          entry?.bloom>0 || Number.isFinite(entry?.level) ? h('span',{class:'holo-team-face-training'},[
+            entry.bloom>0 ? h('span',{class:'holo-team-face-bloom','aria-label':`Bloom ${entry.bloom}`},[
+              image('/assets/ui/bloom-flower.webp','',24,24),h('span',{},String(entry.bloom)),
+            ]) : null,
+            Number.isFinite(entry.level) ? h('span',{class:'holo-team-face-level','aria-label':`Level ${entry.level}`},[
+              h('small',{},'Lv'),h('strong',{},String(entry.level)),
+            ]) : null,
           ]) : null,
           isLeader ? h('span',{class:'holo-team-face-leader',title:'Leader','aria-label':'Leader'},'★') : null,
         ]);
@@ -1795,6 +1869,14 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         h('span',{class:'holo-team-card-name',title:this.cardName(id)},this.cardName(id)),
         h('span',{class:'holo-team-card-member text-gray-400',title:this.catalog.cardDetails[id]?.member},this.catalog.cardDetails[id]?.member),
       ];
+      const fitButton=(team,slot,content,classes,label)=>button(content,event=>this.openCardFit(team,slot,event.currentTarget),{
+        class:'holo-fit-trigger rounded '+classes,'aria-haspopup':'dialog',
+        'aria-label':label??'Preview '+this.cardName(team.cardIds[slot]),
+        title:'Team Fit · '+this.cardName(team.cardIds[slot]),
+      });
+      const lineupCards=team=>team.cardIds.map((id,slot)=>h('li',{key:id,class:'holo-team-slot'},[
+        fitButton(team,slot,[cardFace(id,team.lineup?.[slot],this.cardMember(id)===team.leaderChar),...cardLabels(id)],'holo-team-slot-card'),
+      ]));
       const cardTile = ({id,row})=>{
         const selected=this.lockedCardIds;
         const locked = selected.includes(id);
@@ -1809,7 +1891,6 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
       const pickerTitles = {stage:'Choose a stage',chart:'Choose a chart',event:'Choose an event',eventSong:this.objective==='event'?'Choose an event song':'Choose a song',
         cards:'Lock cards',leader:this.ratingMode?'Choose a Holomem':'Choose a leader',outfit:'Choose an outfit',
         ratingSongs:'Additional unlocked songs',ratingLeaders:'Choose leaders',boardProtection:'Protect Boards',
-        preview:this.previewCard && this.cardName(this.previewCard.id),
         team:'Preview details','plan-team':'Plan this team',
         'saved-lineups':'Saved lineups','saved-lineup':this.savedLineup?.name??'Saved lineup'};
       const pickerLabels = {stage:'Search stages',chart:'Search songs and difficulty',eventSong:'Search songs',
@@ -1823,8 +1904,21 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
       const selectingLeaders=this.picker==='ratingLeaders';
       const multiSelectPicker = selectingLeaders||['cards','ratingSongs','boardProtection'].includes(this.picker);
       const detailPicker = ['team','plan-team','saved-lineups','saved-lineup'].includes(this.picker);
+      const previewId = 'holo-team-fit';
+      const previewNavigation=()=>{
+        const {cards,position}=this.previewLineup;
+        if(cards.length<2)return null;
+        const arrow=(offset,label,key)=>button([icon('chevron-right')],()=>this.movePreviewCard(offset),{
+          class:'holo-team-action holo-fit-arrow rounded','aria-label':label,'aria-keyshortcuts':key,
+          title:label+(offset<0?' (←)':' (→)'),
+        });
+        return h('div',{ref:'fitNav',class:'holo-fit-nav',role:'group','aria-label':'Lineup cards'},[
+          arrow(-1,'Previous card','ArrowLeft'),
+          h('span',{},`${position+1} / ${cards.length}`),
+          arrow(1,'Next card','ArrowRight'),
+        ]);
+      };
       const pickerContentClass = this.picker==='outfit'?'holo-team-outfit-content':
-        this.picker==='preview'?'holo-team-preview-content':
         detailPicker?'holo-team-detail-content':'holo-team-picker-content';
       const pickerClear = (label,clear) => button(label,event=>{
         const done=event.currentTarget.nextElementSibling;
@@ -2099,7 +2193,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           ])),
         ]);
       };
-      const boardPlan = team => {
+      const boardPlan = (team,chartGroup) => {
         const node=(type,props,children)=>vnode(type,props,Array.isArray(children)?children.filter(child=>child!=null):children);
         const plan=team.plan;
         if(!plan)return null;
@@ -2207,6 +2301,11 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           const reserved=budgetFor([]);
           const selectedBudget=changed.length?budgetFor(changed):reserved;
           const selectionValid=changed.every(([,result])=>!result.error);
+          const accountRank=currentDreamRank(this.profile);
+          const levels=new Map(this.members.map(row=>[row.characterId,row.level]));
+          const levelStep=budget&&this.resultBoardGuide?boardLevelSteps(team,chartGroup,context,this.resultCardFit,
+            this.resultBoardGuide,{...context.boards,...saved,...Object.fromEntries(editorStatus.map(([row,r])=>[row.owner,r.board]))},
+            selectedBudget,accountRank):null;
           const canFund=quote=>quote?.fits!==false||
             (selectedBudget?.fits&&selectionValid&&!quote.error&&!quote.overResets&&!quote.short.hologold);
           const difference=(after,before)=>Object.fromEntries([...new Set([...Object.keys(after),...Object.keys(before)])]
@@ -2295,6 +2394,9 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
                     return label?[node('li',{key:socket},[chip(socket,'connect'),node('span',{},label)])]:[];
                   });
                   const pointsLeft=result.points===null?null:change.ptsBudget-result.points;
+                  const currentLevel=levels.get(change.owner);
+                  const step=levelStep?.(change.owner,currentLevel,result.points,
+                    selectionValid&&change.picks.every(p=>p.recommended||picked.has(p.key)));
                   const isSaved=!!saved[change.owner]&&!change.picks.length;
                   const hasChanges=boardChanges(base[change.owner],result.board).length;
                   const editing=!isSaved&&!!state.editing[change.owner];
@@ -2342,7 +2444,20 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
                         isSaved?node('span',{class:'sr-only'},'Saved Board'):null,
                         node('strong',{class:pointsLeft<0?'text-red-400':''},
                           pointsLeft<0?`${count(-pointsLeft)} Board Pt over`:`${count(pointsLeft)} Board Pt available`),
-                        node('span',{},`${count(result.points)} / ${count(change.ptsBudget)} used`),
+                        node('span',{class:'holo-team-board-usage'},[
+                          step?node('strong',{class:'holo-team-level-up','data-required':step.required,
+                            title:(step.required?'Selected plan':'Next unlock')+' · Lv '+count(currentLevel)+' → '+count(step.level)},
+                            'Lv '+count(step.level)+' (+'+count(step.delta)+')'):null,
+                          node('span',{},`${count(result.points)} / ${count(change.ptsBudget)} used`),
+                        ]),
+                        this.resultBoardGuide&&accountCharactersById.has(change.owner)?vnode(LevelHint,{
+                          owner:change.owner,memberName:memberName(change.owner),plan:()=>({
+                            ...lineupBoardGuide(change.owner,team,chartGroup,context,this.resultCardFit,
+                              this.resultBoardGuide.songs,this.resultBoardGuide.branches),
+                            portrait:memberIcon(change.owner),selected:result.points,
+                            current:currentLevel,step,accountRank,capped:!!singerCap,
+                          }),
+                        }):null,
                       ]),
                   ];
                   const memberAccordion=body=>[
@@ -2432,7 +2547,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         ['Unit Score',team.displayUnitScore],
         ['Average event points',team.eventPointsAvg],['Maximum event points',team.eventPointsMax],['Holomem Rating',team.rating],
       ];
-      const eventDetails = team => Number.isFinite(team.epPermil) ? h('section',{class:'holo-team-section'},[
+      const eventDetails = (team,lineup) => Number.isFinite(team.epPermil) ? h('section',{class:'holo-team-section'},[
         h('h3',{class:'font-semibold'},'Event points'),
         h('dl',{class:'holo-team-breakdown'},[
           h('div',{},[h('dt',{},'Team bonus'),h('dd',{},percent(team.epPermil))]),
@@ -2440,11 +2555,11 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           h('div',{},[h('dt',{},'Live Boost'),h('dd',{},`×${team.eventBoostMultiplier}`)]),
           h('div',{},[h('dt',{},'HoloPassport'),h('dd',{},`×${team.eventPassportMultiplier}`)]),
         ]),
-        team.eventCardBonuses?h('ul',{class:'text-xs'},team.cardIds.map((id,index)=>
-          h('li',{key:id},`${this.cardName(id)} · ${percent(team.eventCardBonuses[index])}`))):null,
+        team.eventCardBonuses?h('ul',{class:'text-xs'},lineup.cardIds.map((id,index)=>
+          h('li',{key:id},[fitButton(lineup,index,this.cardName(id),'holo-fit-name'),' · '+percent(team.eventCardBonuses[index])]))):null,
       ]):null;
       const previewNode=(type,props,children)=>vnode(type,props,Array.isArray(children)?children.filter(child=>child!=null):children);
-      const activationTable=comparison=>{
+      const activationTable=(comparison,team)=>{
         if(!comparison)return null;
         const chance=value=>value==null?'Unverified':formatNumber(value/10,{maximumFractionDigits:1})+'%';
         const isolated=!comparison.mobile||comparison.isolated;
@@ -2461,7 +2576,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           previewNode('thead',{},[previewNode('tr',{},['Card in slot order',...columns.map(([label])=>label)]
             .map(label=>previewNode('th',{scope:'col',key:label},label)))]),
           previewNode('tbody',{},comparison.rows.map((row,index)=>previewNode('tr',{key:row.id},[
-            previewNode('th',{scope:'row'},(index+1)+'. '+this.cardName(row.id)),
+            previewNode('th',{scope:'row'},[(index+1)+'. ',team?.cardIds[index]===row.id?
+              fitButton(team,index,this.cardName(row.id),'holo-fit-name'):this.cardName(row.id)]),
             ...columns.map(([,key])=>previewNode('td',{key},chance(row[key]))),
           ]))),
         ]);
@@ -2595,8 +2711,10 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         if(!chart?.seconds)return null;
         const position=seconds=>Math.max(0,Math.min(100,100*seconds/chart.seconds));
         const colors=['#52b9ac','#f49367','#a797e8','#e478b6','#a3ce66','#63a9d9'];
-        const lane=(name,windows,kind,art)=>previewNode('div',{class:'holo-team-timeline-row',key:name},[
-          previewNode('span',{title:name},[art?image(art,null,28,18):null,name]),
+        const lane=(name,windows,kind,slot)=>previewNode('div',{class:'holo-team-timeline-row',key:name},[
+          slot==null?previewNode('span',{},name):fitButton(team,slot,[
+            image(cardThumbnail(team.cardIds[slot]),null,24,24),name,
+          ],'holo-team-timeline-card','Preview '+name+' · '+this.cardName(team.cardIds[slot])),
           previewNode('div',{class:'holo-team-timeline-track','aria-label':name,onPointermove:event=>{
             const box=event.currentTarget.getBoundingClientRect();
             state.timelineCursor=(event.clientX-box.left)/box.width*chart.seconds;
@@ -2650,7 +2768,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             previewNode('span'),previewNode('div',{},Array.from({length:6},(_,i)=>previewNode('span',{key:i},tick(chart.seconds*i/5)))),
           ]),
           ...team.cardIds.map((id,slot)=>lane(this.catalog.cardDetails[id]?.member??this.cardName(id),
-            chart.active.filter(window=>window.slot===slot),'active',game.cardImage(id,'grid'))),
+            chart.active.filter(window=>window.slot===slot),'active',slot)),
           chart.active.some(w=>w.slot===5)?lane('Board',chart.active.filter(w=>w.slot===5),'active'):null,
           lane('Special',chart.special,'special'),
           chart.countCurve.length||chart.events?.times?.length?band('Notes',sample=>'rgb(57 194 207 / '+Math.min(1,Math.max(.08,sample.note/16))+')'):null,
@@ -3012,7 +3130,9 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         if(this.previewSection){
           const section=this.previewSection,query=this.previewQuery.trim().toLocaleLowerCase();
           const match=value=>contains(value,query);
-          const choice=(id,label,art,choose,selected)=>button([art,label],()=>{choose();edit(null);},
+          const choice=(id,label,art,choose,selected)=>button([art,previewNode('span',{},label),
+            section==='Card'?cardPickerRarity(h,color=>icon('star',color),this.catalog.cardDetails[id].rarity):null,
+          ],()=>{choose();edit(null);},
             {key:id,class:action+' holo-team-person','aria-pressed':selected});
           let options;
           if(section==='Song'){
@@ -3026,7 +3146,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             const members=new Set(team.cardIds.filter((id,index)=>id&&index!==this.previewSlot).map(id=>this.cardMember(id)));
             options=Object.keys(this.catalog.cardDetails).filter(id=>!members.has(this.cardMember(id))&&
               match(this.cardName(id)+' '+(this.catalog.cardDetails[id].member??''))).map(candidate=>
-              choice(candidate,this.cardName(candidate),image(game.cardImage(candidate,'grid'),'holo-team-preview-pick-art',48,27),
+              choice(candidate,this.cardName(candidate),image(cardThumbnail(candidate),'holo-team-preview-pick-art',48,27),
                 ()=>this.patchPreviewCard(this.previewSlot,candidate),candidate===id));
           }else if(section==='Leader'){
             options=this.availableLeaders.filter(row=>match(row.name)).map(row=>choice(row.id,row.name,portrait(row.id),()=>{
@@ -3085,14 +3205,19 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
               this.saveResultLineup(previewTeam,null,{pc:this.previewPc});
             },{disabled:!complete||preview?.chartOnly})]),
           ]),
-          previewNode('div',{class:'holo-team-preview-lineup'},[
-            ...team.cardIds.map((id,index)=>button([
-              id?cardFace(id,team.lineup[index],this.cardMember(id)===team.leaderChar):null,
-              previewNode('strong',{},id?this.cardName(id):'Choose card'),
-            ],()=>{if(!id)edit('Card',index);else this.previewSlot=this.previewSlot===index?null:index;},
-            {key:index,class:action+' holo-team-preview-member','aria-pressed':this.previewSlot===index,
-              'aria-label':id?'Select '+this.cardName(id):'Choose card for slot '+(index+1)})),
-          ]),
+          previewNode('div',{class:'holo-team-preview-lineup'},team.cardIds.map((id,index)=>id?
+            previewNode('div',{key:index,class:'holo-team-preview-member'},[
+              fitButton(team,index,[
+                cardFace(id,team.lineup[index],this.cardMember(id)===team.leaderChar),
+                previewNode('strong',{},this.cardName(id)),
+              ],'holo-team-preview-card'),
+              button(['Edit',icon('chevron-down')],()=>{this.previewSlot=this.previewSlot===index?null:index;},{
+                class:action+' holo-team-preview-edit','aria-expanded':this.previewSlot===index,
+                'aria-label':'Edit '+this.cardName(id),
+              }),
+            ]):button('Choose card',()=>edit('Card',index),{
+              key:index,class:action+' holo-team-preview-member','aria-label':'Choose card for slot '+(index+1),
+            }))),
           card&&entry?previewNode('div',{class:'holo-team-options'},[
             trainingSelect('Level',1,card.maxLevel,entry.level,level=>this.patchPreviewCard(this.previewSlot,id,{level})),
             trainingSelect('Bloom',0,card.maxBloom,entry.bloom,bloom=>this.patchPreviewCard(this.previewSlot,id,{bloom})),
@@ -3109,7 +3234,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             previewNode('strong',{},'Outfit skill'),previewNode('p',{},team.outfitDescription.replace(/\[\/?attribute(?:=[^\]]+)?\]/g,'')),
           ]):null,
           previewNode('h3',{class:'font-semibold'},'Information'),
-          preview?.backend==='game-pc-estimate'?caption('PC estimate from game chart data.'):null,
+          preview?.backend==='game-pc-estimate'?caption('PC estimate · Verified scoring is incomplete for this setup.'):null,
           !complete?caption('Choose five cards, a leader and an outfit to calculate details.'):null,
           complete&&preview?previewNode('div',{class:'holo-team-preview-scorebar'},teamMetrics({
             challengeStageId:team.challengeStageId,score:preview.score,maxScore:preview.maxScore,
@@ -3131,10 +3256,10 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
               ].map(([name,key])=>[name,percent(view.bonuses[key])]),rank('bonus')),
             ]):preview?.error?caption(preview.error):previewNode('p',{role:'status',class:'text-sm text-gray-300'},'Calculating details…'),
           ]):null,
-          complete?activationTable(preview?.activationComparison):null,
+          complete?activationTable(preview?.activationComparison,team):null,
           complete?effectWarnings(preview?.effectWarnings):null,
           complete&&preview&&!preview.error?distribution(preview.details,state,preview.simulation):null,
-          preview?eventDetails({...team,...preview}):null,
+          preview?eventDetails({...team,...preview},team):null,
           chartTimeline(team,preview?.chart??preview?.genericChart,preview?.details,state),
           preview?.chartOnly?caption('Team scoring is unavailable for this chart.'):null,
           preview?.chart?vnode(ChartDetailsView,{key:preview.chart.key,chart:preview.chart,
@@ -3143,14 +3268,14 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         ]);
       };
       const amounts=(current,target)=>current===target?count(target):`${current} → ${target}`;
-      const trainingTable = rows => h('table',{class:'holo-team-plan-table'},[
+      const trainingTable = (rows,team) => h('table',{class:'holo-team-plan-table'},[
         h('thead',{},[h('tr',{},['Card','Level','SP','Bloom'].map(label=>h('th',{scope:'col',key:label},label)))]),
-        h('tbody',{},rows.map(row=>h('tr',{key:row.id,'data-card-id':row.id},[
-          h('th',{scope:'row'},[h('div',{class:'holo-team-plan-card'},[
-            image(game.cardImage(row.id,'grid'),null,44,25),
+        h('tbody',{},rows.map((row,slot)=>h('tr',{key:row.id,'data-card-id':row.id},[
+          h('th',{scope:'row'},[fitButton(team,slot,[
+            image(cardThumbnail(row.id),null,28,28),
             h('span',{},[this.cardName(row.id),row.available&&(row.unowned||row.hidden)?
               h('small',{class:'text-gray-300'},[row.unowned?'Card needed':null,row.hidden?'Hidden from materials':null].filter(Boolean).join(' · ')):null]),
-          ])]),
+          ],'holo-team-plan-card')]),
           ...(row.available?[amounts(row.currentLevel,row.targetLevel),amounts(row.currentSP,row.targetSP),
             amounts(row.currentBloom,row.targetBloom)].map((value,index)=>h('td',{key:index},value)):
             [h('td',{colspan:3,class:'text-gray-300'},'Unavailable in Planner')]),
@@ -3162,7 +3287,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         ]);
         const hasShortages=plan.missing.length||plan.blooms.length;
         return [h('div',{class:'holo-team-plan'},[
-          trainingTable(plan.rows),
+          trainingTable(plan.rows,{...this.planTeam.team,lineup:plan.rows.map((row,slot)=>row.available?
+            {level:row.targetLevel,bloom:row.targetBloom}:this.planTeam.team.lineup[slot])}),
           !plan.changed?caption('These targets are already planned or reached.'):null,
           h('section',{class:'holo-team-plan-materials','aria-label':'Missing materials'},[
             h('h3',{class:'font-semibold'},'Missing materials'),
@@ -3188,12 +3314,16 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         if(row.charts.length>1)return `${count(row.charts.length)} rating songs`;
         return title?`${title} · ${capitalize(chart.difficulty)}`:row.objective==='unitScore'?'Unit Score':'Any song';
       };
-      const lineupLibrary = () => this.savedLineups.length?h('ul',{class:'holo-saved-lineups'},this.savedLineups.map(row=>h('li',{key:row.id},[
+      const lineupLibrary = () => this.savedLineups.length?h('ul',{class:'holo-saved-lineups'},this.savedLineups.map(row=>h('li',{
+        key:row.id,class:'holo-saved-lineup-row rounded bg-gray-700',
+      },[
+        h('div',{class:'holo-saved-lineup-art'},row.cardIds.map((id,slot)=>fitButton(row,slot,[
+          image(cardThumbnail(id),null,40,40),
+        ],'holo-saved-lineup-thumb',`Preview ${this.cardName(id)} in ${row.name}`))),
         button([
-          h('span',{class:'holo-saved-lineup-art','aria-hidden':'true'},row.cardIds.map(id=>image(game.cardImage(id,'grid'),null,26,15))),
           h('span',{class:'holo-saved-lineup-name'},[h('strong',{},row.name),h('small',{class:'text-gray-300'},lineupContext(row))]),
           icon('chevron-right'),
-        ],()=>this.openSavedLineup(row.id),{class:`${action} holo-saved-lineup-row`,'aria-label':`Open ${row.name}`}),
+        ],()=>this.openSavedLineup(row.id),{class:`${action} holo-saved-lineup-open`,'aria-label':`Open ${row.name}`}),
       ]))):caption('Save a team from your optimizer results to find it here.');
       const lineupDetail = row => {
         const leader=this.catalog?.leaders.find(leader=>leader.id===row.leaderChar)?.name??row.leaderChar;
@@ -3230,9 +3360,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             h('span',{class:'text-gray-300'},row.boardMode==='none'?'Boards ignored':'Saved Board setup'),
           ]),
           outfitAssumptionSummary(row.outfitAssumption),
-          h('ol',{class:'holo-team-lineup holo-saved-lineup-cards','aria-label':'Saved card order'},row.cardIds.map((id,index)=>h('li',{
-            key:id,class:'holo-team-slot',
-          },[cardFace(id,row.lineup[index],this.cardMember(id)===row.leaderChar),...cardLabels(id)]))),
+          h('ol',{class:'holo-team-lineup holo-saved-lineup-cards','aria-label':'Saved card order'},lineupCards(row)),
           this.snapshot?caption(`${reached} / 5 card targets reached · ${this.missingLineupCards.length?`${this.missingLineupCards.length} cards to acquire`:'All cards owned'}`):null,
           h('div',{class:'holo-team-options holo-saved-lineup-edit'},[
             button(this.lineupScoring?'Recalculating…':'Recalculate',this.recalculateLineup,
@@ -3241,7 +3369,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           ]),
           !this.canRecalculateLineup?caption('Add to your owned roster in Characters or import your account.'):null,
           this.lineupError?h('p',{role:'alert',class:'text-sm text-amber-300'},this.lineupError):null,
-          activationTable(this.lineupActivationComparison),
+          activationTable(this.lineupActivationComparison,row),
           effectWarnings(score?.effectWarnings),
           score?h('div',{class:'holo-team-estimates holo-saved-lineup-edit','aria-label':'Recalculated scores',role:'status'},[
             summaryMetric('Unit Score',score.displayUnitScore),summaryMetric(row.objective==='challengeLive'?'Estimated average stage score':'Estimated average song score',score.score),
@@ -3288,10 +3416,13 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         return place?h('span',{class:'holo-rating-lineup-metric'},[metric,place]):metric;
       };
       const renderRows = (teams,openFirst=true,group=null,ratingResult=null)=>teams.map((team,index)=>h('details',{
-        key:`${group?.songId??''}-${index}-${team.cardIds.join(',')}`,class:'holo-team-result rounded bg-gray-800',open:openFirst&&index===0,
+        key:`${group?.songId??''}-${team.leaderChar}-${index}-${team.cardIds.join(',')}`,class:'holo-team-result rounded bg-gray-800',open:openFirst&&index===0,
       },[
         h('summary',{class:'holo-team-result-head'},[
           h('span',{class:'holo-team-result-rank font-semibold'},`#${index+1}`),
+          this.resultContext?.teamsPerLeader?h('span',{class:'holo-team-result-leader font-semibold text-xs'},[
+            portrait(team.leaderChar,24),team.leaderName,
+          ]):null,
           h('span',{class:'holo-team-estimates'},[
             summaryMetric(resultStage?'Estimated average stage score':'Estimated average song score',scoreOf(team)),
             summaryMetric(team.reviewedScore?.chartCount?'Avg. chart max':'Est. max score',maxOf(team)),
@@ -3309,12 +3440,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
               {'aria-haspopup':'dialog'}),
             button('Save lineup',()=>this.saveResultLineup(team,group),{'aria-haspopup':'dialog'}),
           ]),
-          h('ol',{class:'holo-team-lineup','aria-label':'Ordered lineup'},team.cardIds.map((id,position)=>h('li',{key:id,class:'holo-team-slot'},[
-            button([cardFace(id,team.lineup?.[position],this.cardMember(id)===team.leaderChar),...cardLabels(id)],()=>{
-              this.previewCard = {id,entry:team.lineup?.[position]};
-              this.openPicker('preview');
-            },{class:'holo-team-slot-card rounded','aria-label':`Preview ${this.cardName(id)}`,'aria-haspopup':'dialog'}),
-          ]))),
+          h('ol',{class:'holo-team-lineup','aria-label':'Ordered lineup'},lineupCards(team)),
           team.leaderName || team.outfitName ? h('div',{class:'holo-team-identity text-xs'},[
             team.leaderName ? h('span',{},[h('span',{class:'text-gray-400'},'Leader'),
               team.leaderChar ? portrait(team.leaderChar,28) : null,h('strong',{},team.leaderName)]) : null,
@@ -3341,7 +3467,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           resultBaseline ?
             caption(Math.abs(scoreOf(team)-this.result.baseline)<.5?'Matches the current best':
               `${count(Math.abs(scoreOf(team)-this.result.baseline))} points ${scoreOf(team)>this.result.baseline?'above':'below'} current best`):null,
-          upgrades(team),boardPlan(team),
+          upgrades(team),boardPlan(team,group),
         ]),
       ]));
       const stageSongs=this.result?.challengeSongs??[];
@@ -3451,7 +3577,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         if(!targets.length)return null;
         return h('section',{key:name,class:'holo-board-bonus-group','aria-label':name},[
           h('h4',{class:'holo-board-bonus-heading'},[
-            image(`/assets/boards/effects/img_skill_icon_tree_${art}.webp`,null,20,20),
+            image(`/assets/boards/effects/img_skill_icon_tree_${art}.webp`,null,20,20,'eager'),
             h('strong',{},name),keepOnly?h('small',{class:'holo-board-keep-only',title:'Preserves existing unlocks only'},'Keep only'):null,
           ]),
           ...targets.map(({id,name:original})=>{
@@ -3749,9 +3875,9 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
                   h('div',{class:'holo-team-field'},[
                     h('span',{class:'holo-team-label font-semibold'},'Exclude rarity'),
                     h('div',{role:'group','aria-label':'Exclude card rarity',class:'holo-encore-rarity'},
-                      [[3,'excludeThreeStars','text-white'],[4,'excludeFourStars','text-epic-400']].map(([rarity,key,color])=>{
+                      [[3,'excludeThreeStars'],[4,'excludeFourStars']].map(([rarity,key])=>{
                         const label=`Exclude ${rarity}★ cards`;
-                        return button([icon('star',color)],()=>this.change(key,!this[key]),{
+                        return button([icon('star',cardRarityIcons[rarity])],()=>this.change(key,!this[key]),{
                           key,title:label,'aria-label':label,'aria-pressed':this[key],disabled,
                         });
                       })),
@@ -3798,6 +3924,11 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
               this.ratingMode?flag('ratingMerge','Use one team across songs'):null,
               h('div',{class:'holo-encore-run-fields'},[
                 !this.ratingMode||this.ratingMerge ? number('topN','Teams to show',1,25) : null,
+                this.allowLeaderLimit?h('div',{class:'holo-team-field'},[
+                  h('span',{class:'holo-team-label font-semibold'},'Teams per leader'),
+                  choices('teamsPerLeader','Teams per leader',[[0,'Unlimited'],[1,'1'],[2,'2'],[3,'3']],
+                    undefined,this.teamsPerLeader,'holo-encore-leader-limit'),
+                ]):null,
                 !this.unitMode?h('div',{class:'holo-team-field'},[
                   h('span',{class:'holo-team-label font-semibold'},'Search sorting'),
                   choices('sortBy','Search sorting',[['avg','Average score'],['max','Max score']],
@@ -3817,7 +3948,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         lineup:`${this.lockedCardIds.length&&this.mode!=='best'?`${this.lockedCardIds.length} locked · `:''}${poolTitle}`,
         boards:boardTitle,
         run:disabled?'Searching':this.resultsChanged?'Setup changed':this.result?'Results ready':this.ratingMode&&!this.ratingMerge?
-          `${this.ratingSongCount} songs`:`${this.topN} teams`,
+          `${this.ratingSongCount} songs`:`${this.topN} teams`+(this.leaderLimit?` · ${this.leaderLimit} per leader`:''),
       };
       const workflow = h('div',{class:'holo-team-settings holo-encore-steps','aria-label':'Search setup'},steps.map(([id,label],index)=>{
         const open=this.activeStep===id;
@@ -3858,7 +3989,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
         this.mode==='next'&&this.nextAcquisition!=='any'?
           ['Acquisition',nextAcquisitionChoices.find(([id])=>id===this.nextAcquisition)?.[1]]:null,
         ['Leader',leader?h('span',{class:'holo-encore-fact-person'},[portrait(leader.id,18),leader.name]):
-          this.ratingBatch?`${count(this.ratingLeaderIds.length)} leaders`:this.ratingMode?'Not selected':'Automatic'],['Boards',boardTitle],
+          this.ratingBatch?`${count(this.ratingLeaderIds.length)} leaders`:this.ratingMode?'Not selected':
+            this.leaderLimit?`Automatic · ${this.leaderLimit} per leader`:'Automatic'],['Boards',boardTitle],
       ];
       const brief = h('aside',{class:'holo-encore-brief','aria-label':'Search brief'},[
         h('div',{class:'holo-encore-brief-heading'},[jacketTile(),h('div',{},[
@@ -3876,7 +4008,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             this.result.scoringModel==='mobile-per-note-estimate'?
               ('Mobile per-note estimate ('+count(this.result.results[0].rangeCoverage.perNote)+' of '+count(this.result.results[0].chartCount)+' charts)'):
             this.result.scoringModel==='steam'?'Steam game model':
-            this.result.scoringModel==='game-pc-estimate'?'PC estimate from game charts':'Mobile reference estimate']:null,
+            this.result.scoringModel==='game-pc-estimate'?'PC estimate':'Mobile reference estimate']:null,
           this.rosterSource==='planned'?['Planned cards',count(this.plannedCards.length)]:this.useOwned?['Owned cards',count(this.ownedCards.length)]:null,
           ['Invited Holomems',count(this.members.length)],
           ['Outfit',outfit?h('span',{class:'holo-encore-fact-person'},[
@@ -3929,7 +4061,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
               ]),
             ]),
             this.resultsChanged?h('p',{class:'text-xs text-gray-400',role:'status'},'These results use your previous search setup. Run again to apply changes.'):null,
-            this.result.scoringModel==='game-pc-estimate'?caption('PC estimate from game chart data.'):null,
+            this.result.scoringModel==='game-pc-estimate'?caption('PC estimate · Verified scoring is incomplete for this setup.'):null,
             !batchRows&&resultObjective==='holomemLb'?h('div',{class:'holo-rating-single-total text-xs text-gray-400',role:'status'},[
               `${count(this.result.ratingTotal)} ${this.result.byMax?'max rating':'rating'}`,
               placementBadge(singleRatingLeader,this.result.ratingTotal),
@@ -3958,14 +4090,12 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
           ]),
           vnode(Dialog,{visible:this.pickerVisible,'onUpdate:visible':visible=>{if(!visible)this.closePicker();},
             onShow:this.focusPickerSearch,onAfterHide:this.finishPicker,
+            inert:this.previewLineup?.visible?'':null,closeOnEscape:!this.previewLineup,
             header:pickerTitles[this.picker],modal:true,draggable:false,dismissableMask:true,position:'top',
             class:this.picker==='outfit'?'holo-team-dialog holo-outfit-dialog':'holo-team-dialog',contentClass:pickerContentClass,
-            style:{width:this.picker==='preview'?'320px':this.picker==='team'?'1040px':this.picker==='outfit'?'880px':'650px',
+            style:{width:this.picker==='team'?'1040px':this.picker==='outfit'?'880px':'650px',
               maxWidth:'calc(100vw - 24px)',maxHeight:'calc(100dvh - 24px)'},
-          },{default:()=>this.picker==='preview' && this.previewCard ? [h('div',{class:'holo-team-card-preview'},[
-            cardFace(this.previewCard.id,this.previewCard.entry),
-            caption(this.catalog.cardDetails[this.previewCard.id]?.member ?? ''),
-          ])] : this.picker==='team'&&this.previewTeam ? [vnode(TeamDetailsView,{
+          },{default:()=>this.picker==='team'&&this.previewTeam ? [vnode(TeamDetailsView,{
             report:this.reviewDetails,
             view:(state,report)=>teamDetails(this.previewTeam,state,report),
           })] :
@@ -3981,6 +4111,30 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,headin
             ]),
             h('div',{ref:'pickerList',class:'holo-team-picker-list'},pickerBody()),
           ] : []}),
+          // Keep the source dialog mounted, including the preview editor, chart and scroll position.
+          this.previewLineup?vnode(Dialog,{
+            id:previewId,visible:this.previewLineup.visible,'onUpdate:visible':visible=>{this.previewLineup.visible=visible;},
+            onShow:this.focusCardFit,onAfterHide:this.finishCardFit,onKeydown:this.previewCardKey,
+            modal:true,draggable:false,dismissableMask:true,position:'top',
+            class:'holo-team-dialog holo-fit-dialog',contentClass:'holo-team-preview-content',
+            style:{maxWidth:'calc(100vw - 24px)',maxHeight:'calc(100dvh - 24px)'},
+          },{
+            header:attrs=>[
+              h('div',{ref:'fitHeadings',class:'holo-fit-headings holo-fit-stack','aria-live':'polite','aria-atomic':'true'},
+                this.previewCards.map(({id},slot)=>{
+                  const active=slot===this.previewLineup.position;
+                  return h('div',{key:id,class:'holo-fit-heading',inert:active?null:''},[
+                    h('span',{id:active?previewId+'_header':undefined,class:attrs.class},this.cardName(id)),
+                    h('span',{class:'holo-fit-member'},[
+                      portrait(this.cardMember(id),24),this.catalog.cardDetails[id]?.member,
+                    ]),
+                  ]);
+                })),
+              previewNavigation(),
+            ],
+            default:()=>vnode(TeamCardPreview,{cards:this.previewCards,position:this.previewLineup.position,portrait},
+              {default:()=>cardFace(this.previewCard.id,this.previewCard.entry)}),
+          }):null,
         ],
       ]);
     },

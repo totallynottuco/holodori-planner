@@ -8,6 +8,7 @@ import { progressionManifest as manifest } from "../hololive/vendor/shared/manif
 import { resourceKeys as storedResourceKeys } from "../hololive/vendor/shared/types";
 import { accountManifest, refreshAccountCatalogIndexes } from "../hololive/vendor/shared/account-data";
 import type { CatalogOverlay } from "./catalog-update";
+import type { ConnectLinks } from "./optimizer-connect-catalog";
 import {materialJarStock,planBundleExchanges,planCrystalSupply,planMaterialJars,remainingBeadBundles,type MaterialJarPlan} from "./material-jars";
 import {
   upgradeRecipes, loungeRecipes, sodaPopCoin, batchAmounts, conversionRecipe,
@@ -289,6 +290,20 @@ export function data() {
 
 const bundledAccount = { ...accountManifest };
 
+// Only send links for newly catalogued cards. The scoring worker verifies
+// these against its own effect definitions before using them for Connect.
+export function newCatalogConnects(overlay: CatalogOverlay): ConnectLinks {
+  const links: ConnectLinks = {};
+  for (const [id, effectId] of Object.entries(overlay.cardConnectEffectIds)) {
+    if (bundledAccount.cardParameterProfiles[id]) continue;
+    const profile = overlay.cardParameterProfiles[id];
+    const effect = overlay.connectEffects[effectId];
+    links[id] = { profile, effectId, level2Bloom: overlay.connectLevel2BloomByGroup?.[profile.potentialGroupId],
+      levels: effect.levels.map(row => row.effectPermilUp), extent: overlay.connectExtents[effect.extentGroupId] };
+  }
+  return links;
+}
+
 /** Install only normalized, fully cached data before the captured app hydrates.
  * Existing objects retain their identities for the captured renderer contracts. */
 export function installCatalogData(overlay: CatalogOverlay, images: Record<string, CardImages>) {
@@ -316,6 +331,7 @@ export function installCatalogData(overlay: CatalogOverlay, images: Record<strin
   const connectIds = { ...bundledAccount.cardConnectEffectIds };
   for (const id of Object.keys(overlay.cardParameterProfiles)) delete connectIds[id];
   accountManifest.cardConnectEffectIds = { ...connectIds, ...overlay.cardConnectEffectIds };
+  accountManifest.connectLevel2BloomByGroup = { ...bundledAccount.connectLevel2BloomByGroup, ...overlay.connectLevel2BloomByGroup };
   for (const key of ["cardParameterProfiles", "cardLevelBases", "cardPotentialParameterBonuses", "connectEffects", "connectExtents"] as const)
     Object.assign(accountManifest, { [key]: { ...bundledAccount[key], ...overlay[key] } });
   for (const key of ["characters", "productions", "groups", "memberLevelGroups", "costumes"] as const)
@@ -438,7 +454,7 @@ function withConversionFees(context: GameContext, costs: Costs, conversions=proj
 }
 
 /** Bind as Sk.methods.characterCosts. No XP-item conversion or unrelated currency cost. */
-function rawCharacterCosts(context: GameContext, goal: CharacterGoal, knownCurrentSP?: number): Costs {
+export function rawCharacterCosts(context: GameContext, goal: CharacterGoal, knownCurrentSP?: number): Costs {
   const id = goal.character;
   if (!catalog.has(id)) return {};
   const max = rulesFor(id).maxLevel,
@@ -490,7 +506,7 @@ export function goalCosts(this: GameContext, goal: SeelieGoal): Costs {
 }
 
 /** Bind as Sk.computed.totalCosts. Level/SP share training costs once per card. */
-function rawTotalCosts(context: GameContext): Costs {
+function rawTotalCosts(context: GameContext, byCard?: Map<string, Costs>): Costs {
   const total: Costs = {};
   // Index only for this calculation. Vue changes nested records in place, so
   // an array-identity cache would retain stale current/target/profile data.
@@ -527,6 +543,7 @@ function rawTotalCosts(context: GameContext): Costs {
       const raw = rawCharacterCosts(context, level, from).lessonPoints;
       if (raw) add(costs, "lessonPoints", raw.need);
     }
+    byCard?.set(id,costs);
     for (const [key, cost] of Object.entries(costs)) {
       if (!cost) continue;
       const resource = key as ResourceKey;
@@ -570,10 +587,13 @@ type MaterialSupply={costs:Costs;jars:MaterialJarPlan;conversions:Conversion[];e
   pendingExchanges:PendingExchange[];exchangeCoinShortfall:number;sodaCoinShortfall:number;
   craftable:Partial<Record<ResourceKey,number>>;exchangeOutput:Partial<Record<ResourceKey,number>>};
 export function materialSupply(this:GameContext):MaterialSupply {
-  const profile=this.$root?.data?.[`${this.account??'main'}-holodori`] as AppProfileV2|undefined;
+  return plannerSupply(this);
+}
+export function plannerSupply(context:GameContext,byCard?:Map<string,Costs>):MaterialSupply {
+  const profile=context.$root?.data?.[`${context.account??'main'}-holodori`] as AppProfileV2|undefined;
   const quantities=Object.entries(profile?.gameInventory??{}).map(([item,value])=>({type:item,item,tier:0,value}));
-  const stock=materialJarStock([...quantities,...this.inventory??[]],profile?.currentDataVersion===1?undefined:profile?.gameAccountImport?.snapshot);
-  return allocateMaterialSupply(rawTotalCosts(this),key=>held(this,key),stock,true);
+  const stock=materialJarStock([...quantities,...context.inventory??[]],profile?.currentDataVersion===1?undefined:profile?.gameAccountImport?.snapshot);
+  return allocateMaterialSupply(rawTotalCosts(context,byCard),key=>held(context,key),stock,true);
 }
 function allocateMaterialSupply(costs:Costs,amount:(key:ResourceKey)=>number,stock:ReadonlyMap<string,bigint>,includePending:boolean):MaterialSupply {
   const shortages=Object.fromEntries(resourceKeys.map(key=>[

@@ -23,7 +23,7 @@ export function greenValue(base,limit,first,second){
   return 3*delta+base.length*(first.flat+(second?.flat??0));
 }
 
-export function refineResources(data,payload,row,order,roster,songs,evaluate,compare,{statsOnly=false}={}){
+export function refineResources(data,payload,row,order,roster,songs,evaluate,compare,{statsOnly=false,complete}={}){
   const {account,boardOpt:options}=payload;
   const {dreamRank}=account,leader=row.leaderChar;
   const baseline=boardPlanningBaseline(account.boards,options);
@@ -69,18 +69,18 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
   // skill window off a dense passage. Test capped chance against a replacement
   // in the same transaction so a neutral cut needn't win on its own.
   const skillOwners=statsOnly?[]:active.filter(({owner})=>personal.size&&(owner===leader||members.has(owner)));
-  function bestPersonal(info){
+  function bestPersonal(info,addOnly=false){
     const {owner,nodes,byId}=info;
     const useful=node=>affectsTeam(node,owner,order,leader)||
       node.songTrigger&&node.kind!=='songBonus'&&(owner===leader||node.charTrigger!=='SET_LIVE_LEADER')&&
         songs.some(song=>referenceBoardSongMatches(node.songTrigger,owner,{song,data}));
     const targets=new Set(nodes.filter(n=>personal.has(n.branch)&&useful(n)));
     if(!targets.size)return current;
-    const board=info.board(),cuts=boardResetCuts(nodes,board,dreamRank);
+    const board=info.board(),cuts=addOnly?[]:boardResetCuts(nodes,board,dreamRank);
     let best=current;
     const variants=[[]];
     const spare=info.budget-boardReachability(nodes,board,dreamRank).spent;
-    const refunds=current.plan.changes.find(c=>c.owner===owner)?.resets??[];
+    const refunds=addOnly?[]:current.plan.changes.find(c=>c.owner===owner)?.resets??[];
     for(const id of refunds){
       const n=byId.get(id);
       if(n&&personal.has(n.branch))best=improve(current,[{info,board:plus(board,[n])}],best);
@@ -106,6 +106,7 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
       for(const {path,points} of graph.paths){
         if(points>room||fromGreen&&points<=spare)continue;
         const end=path.at(-1);
+        if(addOnly&&end.kind!=='activeFreq'&&end.kind!=='activeChance')continue;
         if(end.branch==='green'?points<=spare||!useful(end):!targets.has(end))continue;
         if(path.some(n=>cut.includes(n.id)))continue;
         best=improve(current,[{info,board:plus(reduced,path)}],best);
@@ -120,9 +121,11 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
   const starting=current;
   for(const {info,result} of first){
     let trial=current===starting?result:bestPersonal(info);
-    for(let pass=0;pass<3&&trial!==current;pass++){
+    // Bound expensive replacements, never the number of beneficial skill
+    // purchases. Each additional trial must grow the Board and win on score.
+    for(let pass=1;trial!==current;pass++){
       current=trial;
-      if(pass<2)trial=bestPersonal(info);
+      trial=bestPersonal(info,pass>=3);
     }
   }
 
@@ -186,6 +189,10 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
     for(const buy of buys){
       if(greenValue(base,limit,buy)<=0&&buy.resets>=0)continue;
       offer(buy);
+      // If the path already fits, removing a positive stat on another Board
+      // cannot improve its gain. Neutral cuts are considered independently.
+      if(buy.points<=buy.room&&(options.infiniteMaterials||Object.keys(buy.cost).every(id=>
+        buy.cost[id]<=(options.materials[id]??0)+(refunded[id]??0)-(bought[id]??0))))continue;
       for(const cut of cuts)offer(buy,cut);
     }
     candidates.sort((a,b)=>b.gain-a.gain||(options.preferFewerResetBoards?a.newOwner-b.newOwner:0)||
@@ -262,6 +269,7 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
   }
   // An empty slot may now reach a funded node. Group interchangeable
   // footprints at their actual Bloom, then replay before claiming a card.
+  if(complete)current=complete(current);
   used=locationsOf();
   const available=Object.keys(roster).filter(id=>roster[id].owned&&!used.has(id)&&data.connects[id]?.extent);
   for(const info of active){

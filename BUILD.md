@@ -16,4 +16,6 @@ powershell -File scripts/verify-holodori-package.ps1 -PackageOnly
 
 Packaging requires Python 3.9+, Inno Setup 6.5 or newer and a Microsoft-signed x64 WebView2 offline installer. Use PowerShell 7 for hosted builds so unchanged media archives retain the same bytes and hashes as the published packs. Keep the previous release's verified core available when building. For a same-version reissue, also retain the original build's core. Setup can then update either installation with a verified patch. Upload the generated core parts and patches from `hosted-core` to the media feed and put the single Setup executable from `release/local-setup/download` on the app release. The separate offline Setup uses its adjacent payload folder.
 
+For a core-only release, add `-ReuseMediaPacks` to the Setup command to reuse the previous local package’s verified archives on the same feed. Run the package verification step to check each archived file against the current media library. If the library changed, rebuild without that option.
+
 See [THIRD_PARTY.md](THIRD_PARTY.md) and the [license notices](licenses) for attribution and license terms.

@@ -158,7 +158,7 @@ simple(functions.get('T1').body,{Identifier(node){if(node.name==='M1')patch(node
 patch(0,0,'const holoTierSlot={props:{content:Object},render(){return i("div",Lw,[this.content]);}};\nconst holoChecklist=Z1(()=>import("/captured/achievements-ui.js").then(({createAchievements})=>createAchievements({h:i,vnode:g,resolve:M,Search:Ys,Toggle:Ae,Rail:sw,Row:Qs,OverlayPanel:N1,headingClass:ow.class,titleClass:lw.class})));\n','Lazy Holodori achievement checklist in the captured Vue runtime');
 patch(0,0,'const holoProgress=Z1(()=>import("/captured/account-progress-ui.js").then(({createAccountProgress})=>createAccountProgress({h:i,vnode:g,resolve:M,Search:Ys,OverlayPanel:N1,Dialog:le,Toggle:Ae,headingClass:ow.class,titleClass:lw.class})));\n','Lazy account progress and Board in the captured Vue shell');
 patch(0,0,'const holoLeaderboards=Z1(()=>import("/captured/holomem-leaderboard-ui.js").then(({createHolomemLeaderboards})=>createHolomemLeaderboards({h:i,reactive:ea,vnode:g,resolve:M,Search:Ys,Dialog:le,headingClass:ow.class,titleClass:lw.class})));\n','Lazy Holomem Leaderboards');
-patch(0,0,'const importTeamOptimizer=()=>import("/captured/team-optimizer-ui.js");\nconst prepareTeamOptimizer=async()=>{const module=await importTeamOptimizer();await module.prepareOptimizerWorkspace().catch(()=>{});};\nconst holoTeamOptimizer=()=>importTeamOptimizer().then(({createTeamOptimizer})=>createTeamOptimizer({h:i,vnode:g,resolve:M,Search:Ys,Dialog:le,Toggle:Ae,headingClass:ow.class,titleClass:lw.class}));\n','Resolve the optimizer catalog before entering its captured route');
+patch(0,0,'const importTeamOptimizer=()=>import("/captured/team-optimizer-ui.js");\nconst prepareTeamOptimizer=async()=>{const module=await importTeamOptimizer();await module.prepareOptimizerWorkspace().catch(()=>{});};\nconst holoTeamOptimizer=()=>importTeamOptimizer().then(({createTeamOptimizer})=>createTeamOptimizer({h:i,vnode:g,resolve:M,Search:Ys,OverlayPanel:N1,Dialog:le,Toggle:Ae,headingClass:ow.class,titleClass:lw.class}));\n','Resolve the optimizer catalog before entering its captured route');
 patch(0,0,'import {holoKeepAlive} from "./vendor-8ba3b986.js";\n','Reuse the captured Vue KeepAlive component for the optimizer route');
 simple(functions.get('Jo').body,{CallExpression(node){
   if(text(node)!=='g(z)')return;
@@ -441,7 +441,6 @@ simple(functions.get('xl').body,{
 });
 replaceInit('cl','["src","alt","loading"]','Refresh imported artwork attributes in the original tile');
 for(const name of ['xl','Ll','Ql'])if(functions.has(name))simple(functions.get(name).body,{Literal(node){if(node.value==='credit')patch(node.start,node.end,'"hologold"','Use original currency input for Hologold');if(['char_xp','cone_xp'].includes(node.value))patch(node.start,node.end,'"lessonPoints"','Use existing XP input for Lesson Points');}});
-simple(ast,{ArrayExpression(node){if(text(node)==='[5, 4]')patch(node.start,node.end,'[5,4,3]','All Holodori card rarities');}});
 replaceObjectMethod('qd','computed','subjectEstimation','return this.subjectCosts.filter(cost=>Number(cost.need)>0).length;');
 replaceObjectMethod('qd','computed','estimation','return this.totalCosts.filter(cost=>Number(cost.need)>0).length;');
 simple(functions.get('Kd').body,{CallExpression(node){if(node.callee.name==='i'&&['Bd','Wd'].includes(node.arguments[1]?.name))patch(node.arguments[2].start,node.arguments[2].end,'e.$t("materials")','No invented farming time; original summary label shows materials');if(node.callee.name==='i'&&['Ud','Qd'].includes(node.arguments[1]?.name))patch(node.start,node.end,'C("",true)','No unsupported premium energy estimate');if(node.callee.name==='i'&&node.arguments[0]?.value==='img'&&text(node).includes('src: f1'))patch(node.start,node.end,'C("",true)','Remove premium energy material image');}});
@@ -549,6 +548,8 @@ const labels={...dataModule.game.translations,title:'Hololive Dreams Planner',ch
 Object.assign(labels,{goal_bloom:'Goal Bloom',resin_full:'Full',account:'Profile',more_than_one_account:'Keep separate card progress and inventories in each profile.',export_account:'Export profile',import_account:'Import profile',delete_profile_confirmation:'Delete this profile? A recovery backup will be created first.',hide_artifacts_expanded_goals:'Hide Artwork from expanded cards',hide_weapons_expanded_goals:'Hide Bloom from expanded cards',hour_format:'Time format',sidebar_density:'Sidebar density',sidebar_divider_style:'Sidebar divider'});
 Object.assign(labels,{inventory_training:'Training',inventory_construction:'Construction',inventory_other:'Others',inventory_hide_zero:'Hide zero quantities'});
 labels.show_added_cards='Show added cards';
+labels.toggle_inactive='Show inactive cards';
+labels.toggle_favorite='Favorites only';
 labels.back_to_seelie='Back to Planner';
 await adaptCapturedData(stage,source,labels);
 await adaptCapturedLazyAssets(stage);
@@ -760,7 +761,15 @@ const html='<!doctype html><html lang="en"><head><meta charset="utf-8"><meta nam
 const mainOutput=Object.entries(result.metafile.outputs).find(([filename])=>filename.endsWith('/app/main.js'))?.[1];
 const capturedEntry=mainOutput?.imports.find(entry=>entry.kind==='dynamic-import'&&path.basename(entry.path).startsWith('index-f19fde22-'));
 const preload=capturedEntry?`<link rel="modulepreload" href="/app/${path.basename(capturedEntry.path)}">`:'';
-await fs.writeFile(path.join(out,'index.html'),html.replace('</head>',preload+'<link rel="stylesheet" href="/captured/desktop-settings.css"></head>'));
+// A single paint server keeps the original SVG star shape in the app and teleported dialogs.
+const rarityPaint=`<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs><linearGradient id="card-rarity-rainbow" x1="0%" y1="30%" x2="100%" y2="70%">
+    <stop stop-color="#8bfff0"/><stop offset=".26" stop-color="#64d8ff"/>
+    <stop offset=".49" stop-color="#b6a2ff"/><stop offset=".73" stop-color="#ff94e0"/>
+    <stop offset="1" stop-color="#ffe599"/>
+  </linearGradient></defs>
+</svg>`;
+await fs.writeFile(path.join(out,'index.html'),html.replace('</head>',preload+'<link rel="stylesheet" href="/captured/desktop-settings.css"></head>').replace('</body>',rarityPaint+'</body>'));
 await fs.mkdir(path.join(root,'evidence/captured-base'),{recursive:true});
 await fs.copyFile(path.join(stage,'artwork-adaptations.json'),path.join(root,'evidence/captured-base/artwork-adaptations.json'));
 await fs.writeFile(path.join(root,'evidence/hololive-build.json'),JSON.stringify(result.metafile,null,2));

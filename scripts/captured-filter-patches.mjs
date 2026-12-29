@@ -34,10 +34,17 @@ export function capturedFilterPatches(source,ast) {
     }});
     if(count!==3)throw Error('Missing captured filter predicates '+name);
   }
+  function rarityControl(node){
+    const props=node.arguments[1],colors=prop(props,'colors'),options=prop(props,'options');
+    if(prop(props,'icon')?.value.value!=='star-icon'||!colors||!options||colors.end>options.start)
+      throw Error('Missing original card rarity filter');
+    return source.slice(node.start,colors.start)+'...cardRarityFilter'+source.slice(options.end,node.end);
+  }
   for(const [name,component]of [['l6','h']]){
     let added=false;
     simple(functions.get(name).body,{CallExpression(node){
       if(!added&&node.callee.name==='g'&&node.arguments[0]?.name===component&&text(node.arguments[1]).includes('a.filters.tier')){
+        patch(node,rarityControl(node),'Match Characters rarity filter icons to the game card bands');
         insert(node.end,`,g(${component},{textOptions:true,options:["owned","unowned"],onFilter:value=>r.filter("ownership",value),"active-item":r.ownershipAvailable?a.filters.ownership:[],disabled:!r.ownershipAvailable,divider:""},null,8,["active-item","disabled"])`,'Ownership choices beside rarity in the original '+name+' filter row');added=true;
       }
     }});
@@ -56,6 +63,10 @@ export function capturedFilterPatches(source,ast) {
   let sortButton=false,sortMenu=false;
   simple(functions.get('G8').body,{CallExpression(node){
     const [tag,props,children]=node.arguments;
+    if(node.callee.name==='g'&&tag?.name==='Oe'&&props?.type==='ObjectExpression'){
+      insert(props.start+1,'onBeforeLeave:el=>{el.inert=true;},onBeforeEnter:el=>{el.inert=false;},',
+        'Stop the closing sort menu accepting clicks or keyboard focus during its fade');
+    }
     if(node.callee.name==='i'&&tag?.value==='button'&&text(props).includes('a.isVisible = !a.isVisible')){
       insert(props.start+1,'type:"button","aria-label":"Sort cards","aria-expanded":a.isVisible,title:"Sort cards",','Name the original sort trigger and expose its open state');
       // The compiler treats the original trigger as static, so its expanded state must be tracked.
@@ -88,6 +99,7 @@ export function capturedFilterPatches(source,ast) {
   if(!heading||!types||!ownership)throw Error('Missing original Add Card filter rows');
   const [rarity,added,search]=ownership.arguments[2].elements;
   const [type,stat]=types.arguments[2].elements;
+  // Each keyed chip needs its own Vue block so its star component survives re-renders and unmounts.
   changes.push({start:heading.start,end:ownership.end,reason:'Reorganize the original Add Card controls into Search and Refine',value:`
     i("div",{class:"card-picker-toolbar"},[
       ${text(search).replace('i("div", r_, [','i("div", {class:"card-picker-query"}, [g(M("search-icon"),{class:"card-picker-search-icon","aria-hidden":"true"}),').replace('type: "text",','type: "search", "aria-label": e.$t("search"),').replace('class: "absolute right-0 mr-2",','class: "absolute right-0 mr-2", type:"button", "aria-label":"Clear search",')},
@@ -100,16 +112,17 @@ export function capturedFilterPatches(source,ast) {
         pickerOptions:pickerSortOptions},null,8,["modelValue"]),
     ]),
     i("div",{class:"card-picker-refinements",hidden:!a.refineOpen,role:"group","aria-label":"Card filters"},[
-      ${text(type)},${text(stat)},${text(rarity).replace('options: [5, 4]','options: [5, 4, 3]')},
+      ${text(type)},${text(stat)},${rarityControl(rarity)},
       g(c,{textOptions:true,options:["owned","unowned"],onFilter:value=>r.filter("ownership",value),
         "active-item":r.ownershipAvailable?a.filters.ownership:[],disabled:!r.ownershipAvailable,divider:""},null,8,["active-item","disabled"]),
       ${text(added)},
     ],8,["hidden"]),
     i("div",{class:"card-picker-chips",hidden:a.refineOpen||!r.refineChips.length,role:"group","aria-label":"Active filters"},[
-      (o(true),l(A,null,P(r.refineChips,chip=>i("button",{key:chip.group+chip.value,type:"button",
+      (o(true),l(A,null,P(r.refineChips,chip=>(o(),l("button",{key:chip.group+chip.value,type:"button",
         "aria-label":"Remove "+chip.label,onClick:()=>r.removeRefinement(chip)},[
-        T(chip.label),i("span",{"aria-hidden":"true"},"×"),
-      ],8,["aria-label","onClick"])),128)),
+        chip.group==="tier"?cardPickerRarity(i,color=>g(M("star-icon"),{class:color}),chip.value):T(chip.label),
+        i("span",{"aria-hidden":"true"},"×"),
+      ],8,["aria-label","onClick"]))),128)),
     ],8,["hidden"])`});
   const pickerGrid=prop(bindings.get('i_'),'class').value;
   patch(pickerGrid,JSON.stringify('card-picker-grid'),'Keep the original card grid at four columns and reflow it when narrow');
@@ -120,5 +133,5 @@ export function capturedFilterPatches(source,ast) {
       insert(node.arguments[1].start+1,'type:"button","aria-label":e.$t("search"),','Keep the original magnifier accessible');
     }
   }});
-  return {changes,imports:'import {cardFilters,pickerSortOptions} from "/captured/card-filters.ts";\nimport {configureCardFilters,configureFilterSearch} from "/captured/card-filter-ui.js";\n'};
+  return {changes,imports:'import {cardFilters,pickerSortOptions} from "/captured/card-filters.ts";\nimport {configureCardFilters,configureFilterSearch,cardPickerRarity,cardRarityFilter} from "/captured/card-filter-ui.js";\n'};
 }

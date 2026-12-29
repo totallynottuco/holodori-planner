@@ -6,6 +6,12 @@ const sumCost=(a,b)=>a.map((value,index)=>value+b[index]);
 const compare=(a,b)=>compareObjectives(b,a);
 const amount=(materials,values)=>materials.map(id=>values[id]??0);
 
+// Keep signed changes in the plan. Only the remaining allowance goes to
+// WebGPU, where a negative reset sentinel cannot be represented.
+export function remainingBoardResets(limit,used){
+  return limit==null||limit<0?0xffffffff:Math.min(0xffffffff,Math.max(0,limit-used));
+}
+
 export async function refineBoardExchanges({boards,owners,topology,allowed,dreamRank,budgets,order,leader,
   materials,stock,maxResets,resetCount,original,protectedNode,canReset,rankLayouts,checkTrades,score,includeSong,pinnedSlot,
   rematchSockets=false,infinite=false,explore=false}){
@@ -23,7 +29,7 @@ export async function refineBoardExchanges({boards,owners,topology,allowed,dream
   const frontier=(owner,layout,depth=8)=>boardFrontierPaths(topology[owner],layout,dreamRank,allowed,depth);
   const offsets=new Map(materials.map((id,index)=>[id,index]));
   let uses=Array.isArray(stock)?stock:amount(materials,stock);
-  let remaining=maxResets<0?0xffffffff:maxResets-resetCount;
+  let usedResets=resetCount;
   let current=score(boards);
   const baseline=boards;
   const cached=new WeakMap();
@@ -87,7 +93,7 @@ export async function refineBoardExchanges({boards,owners,topology,allowed,dream
       out.push(...new Set([...blue.slice(0,limit),...green.slice(0,limit),...timing.slice(0,2),...others.slice(0,limit)]));
     };
     addPaths(board,graph,[],0,12);
-    if(!canReset(owner))return out;
+    if(!canReset(owner))for(const id of original.get(owner))preserve.add(id);
     const cuts=new Set();
     const removals=boardResetCuts(topology[owner],board,dreamRank);
     for(const id of board.nodes){
@@ -110,6 +116,7 @@ export async function refineBoardExchanges({boards,owners,topology,allowed,dream
   }
   let widened=false;
   for(let step=0;step<(explore?8:6);step++){
+    const remaining=remainingBoardResets(maxResets,usedResets);
     const wide=widened||step>=6;
     const rows=owners.flatMap(owner=>boards[owner]?layoutVariants(owner,boards[owner]):[]);
     const cuts=rows.filter(row=>!row.receiver);
@@ -214,8 +221,10 @@ export async function refineBoardExchanges({boards,owners,topology,allowed,dream
     }
     boards=best.layout.boards;
     current=best.row;
-    uses=uses.map((stock,index)=>stock-best.layout.delta[index]);
-    if(maxResets>=0)remaining-=best.layout.resets;
+    // Unlimited purchases may exceed real stock. The next trade still needs
+    // an unsigned stock vector, but only finite budgets consume it.
+    if(!infinite)uses=uses.map((stock,index)=>stock-best.layout.delta[index]);
+    usedResets+=best.layout.resets;
   }
   return boards===baseline?null:{boards,row:current};
 }

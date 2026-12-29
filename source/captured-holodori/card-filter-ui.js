@@ -3,6 +3,17 @@ import {getCard,rulesFor} from './game';
 import {currentOwnership} from './current-account';
 import catalogOrder from './card-catalog-order.json';
 
+// Only the compact rarity controls use the colors from the card's lower edge.
+export const cardRarityIcons={3:'card-star-ice',4:'card-star-gold',5:'card-star-rainbow'};
+const rarities=[5,4,3];
+export const cardRarityFilter={options:rarities,colors:rarities.map(tier=>cardRarityIcons[tier])};
+export function cardPickerRarity(h,star,rarity){
+  const color=cardRarityIcons[rarity];
+  return color?h('span',{class:'card-picker-rarity',role:'img','aria-label':rarity+' stars'},[
+    h('span',{},String(rarity)),star(color),
+  ]):null;
+}
+
 function sortPickerCards(cards,sort){
   const order=card=>getCard(card.key)?.catalogOrder??catalogOrder[card.key];
   return cards.sort((a,b)=>{

@@ -1,9 +1,10 @@
 import {createGpuSearchKernels,eligibleGpuOutfits,shortlistGpuTeams} from './gpu-search-kernels';
 import {boardFrontierPaths,boardPointsAtRank,boardReachability,boardResetCuts} from './unit-score-board-search';
-import {createReferenceScoreContext,evaluateReferenceTeam,referenceBoardSongMatches,referenceCardStats,referenceChartBatch,referenceChartMatcher} from './reference-rating-math';
+import {completeBoardPlan} from './board-completion';
+import {createReferenceScoreContext,evaluateReferenceTeam,referenceBoardSongMatches,referenceCardStats,referenceChartMatcher} from './reference-rating-math';
 import {evaluateUnitScore,referenceUnitScoreInput,unitScoreContext} from './unit-score-search';
 import {createGpuObjectiveScorer,createGpuTradeScorer} from './gpu-trade-scoring';
-import {refineBoardExchanges} from './gpu-board-exchanges';
+import {refineBoardExchanges,remainingBoardResets} from './gpu-board-exchanges';
 import {hasGpuBoardBonusTargets,improveGpuBoardBonuses,protectedBoardBonus as protectedNode} from './gpu-board-bonus-targets';
 import {searchGpuNextUpgrades} from './gpu-next-upgrades';
 import * as cpuBoardKernels from './cpu-board-kernels';
@@ -99,9 +100,11 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
   const chartMatchers=new WeakMap();
   const layoutScorers=new WeakMap();
   const timelineOrders=new WeakMap();
-  const timelineStates=new Map(), timelineRing=new Array(4096);
+  // Numeric summaries are cheap enough to hold all 120 orders for a
+  // typical range. Keep the much larger GPU window buffers independently bounded.
+  const timelineStates=new Map(), timelineRings=[new Array(16384),new Array(4096)];
   const timelineMemo={forFormation:cachedTimeline};
-  let nextTimeline=0;
+  const nextTimeline=[0,0];
   const skillIds=new WeakMap();
   let skillId=0;
   let skillHits=0,skillMisses=0;
@@ -117,22 +120,28 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     }
     const mode=options.pc?(options.scoringMode==='chart'?'pc-chart':'pc-range'):'mobile';
     const key=[mode,outfitSupport,lineup,...blooms,...effects,...chance,...frequency,...passive].join('|');
+    let state;
     return (scenario,capture,compute)=>{
-      let state=timelineStates.get(key);
-      if(!state)timelineStates.set(key,state=[new Map(),new Map()]);
-      const entries=state[Number(capture)];
+      if(!state||state.evicted){
+        state=timelineStates.get(key);
+        if(!state)timelineStates.set(key,state=[new Map(),new Map()]);
+      }
+      const kind=Number(capture),entries=state[kind];
       const existing=entries.get(scenario);
       if(existing){skillHits++;return existing;}
       skillMisses++;
       const value=compute();
       entries.set(scenario,value);
-      const oldest=timelineRing[nextTimeline];
+      const ring=timelineRings[kind],index=nextTimeline[kind],oldest=ring[index];
       if(oldest){
         oldest.entries.delete(oldest.scenario);
-        if(!oldest.state[0].size&&!oldest.state[1].size)timelineStates.delete(oldest.key);
+        if(!oldest.state[0].size&&!oldest.state[1].size){
+          oldest.state.evicted=true;
+          timelineStates.delete(oldest.key);
+        }
       }
-      timelineRing[nextTimeline]={key,state,entries,scenario};
-      nextTimeline=(nextTimeline+1)%timelineRing.length;
+      ring[index]={key,state,entries,scenario};
+      nextTimeline[kind]=(index+1)%ring.length;
       return value;
     };
   }
@@ -149,8 +158,8 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       createReferenceScoreContext(scoringData,account.owned,boards,ranks,options,account.dreamRank,prepared);
     if(!prepared)referenceContexts.set(payload,context);
     const selection=payload.rangeCharts??options.lbCharts;
-    let chartContexts;
-    if(selection){
+    let batch;
+    if(selection?.length&&!unit){
       let match=chartMatchers.get(selection);
       if(!match){
         const entries=payload.rangeCharts??selection.map(({songId,difficulty})=>{
@@ -161,13 +170,12 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         });
         chartMatchers.set(selection,match=referenceChartMatcher(scoringData,entries));
       }
-      chartContexts=match(context);
+      batch=match.batch(context);
     }
     const metric=options.sortBy==='max'?'maxScore':'score';
     const secondary=metric==='score'?'maxScore':'score';
     const targetCharts=payload.targetCharts;
-    const indices=targetCharts??chartContexts?.map((_,index)=>index);
-    const batch=chartContexts?.length?referenceChartBatch(chartContexts):null;
+    const indices=targetCharts??selection?.map((_,index)=>index);
     const evaluate=(chart,order,outfit,leader,capture)=>
       evaluateReferenceTeam(chart,order,outfit,leader,false,null,capture,timelineMemo);
     const score=(order,outfit,leader)=>{
@@ -175,7 +183,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         const row=evaluateUnitScore(context,order,outfit,leader);
         return {...row,value:row.displayUnitScore};
       }
-      if(chartContexts?.length){
+      if(batch){
         const byChart=batch(indices,order,outfit,leader,undefined,timelineMemo);
         if(payload.rangeCharts){
           const row=averageChartRows(byChart,payload.rangeWeights);
@@ -192,14 +200,16 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     };
     const timeline=(order,outfit,leader)=>{
       const result=[];
-      const capture=(windows,base)=>result.push({...windows,base});
+      // Cached chart windows are immutable. Their identity covers the
+      // formation, skill timings, curve and platform, but excludes power.
+      const capture=(windows,base)=>result.push({...windows,base,schedule:windows});
       if(batch)batch(indices,order,outfit,leader,capture,timelineMemo);
       else evaluate(context,order,outfit,leader,capture);
       return result;
     };
     const gpuTrial=(order,outfit,leader)=>{
       if(unit)return referenceUnitScoreInput(context,order,outfit,leader,true);
-      if(chartContexts?.length)return {windows:timeline(order,outfit,leader)};
+      if(batch)return {windows:timeline(order,outfit,leader)};
       const windows=[];
       const row=evaluate(context,order,outfit,leader,(skill,base)=>windows.push({...skill,base}));
       return {windows,eventBonus:options.challengeStage?challengeBonusPermil(options.challengeStage,order):row.breakdown.eventBonus,
@@ -499,6 +509,10 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     if(boardOpt.maxBoardPoints)for(const id of Object.keys(ranks))ranks[id]=data.boardPointLadder.length-1;
     let saves=boardPlanningBaseline(account.boards,boardOpt);
     const originalBoards=saves;
+    // A partial refinement only replaces the Boards it specifies. Keep
+    // other members' purchases and occupied Connect cards in the search.
+    if(payload.seedBoards&&Object.keys(originalBoards).some(id=>!Object.hasOwn(payload.seedBoards,id)))
+      payload={...payload,seedBoards:{...originalBoards,...payload.seedBoards}};
     const canReset=owner=>boardProtection(boardOpt,owner)==='flexible';
     const pinnedSlot=(owner,socket)=>pinsBoardConnects(boardOpt,owner)&&Object.hasOwn(originalBoards[owner]?.cards??{},socket);
     const allCharts=payload.targetCharts?undefined:payload.options.lbCharts;
@@ -533,6 +547,9 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     const bought={},refunded={},changes=new Map();
     const materials=Object.keys(data.boardItems);
     const owners=Object.keys(ranks).filter(id=>data.boards[id]&&boardProtection(boardOpt,id)!=='locked');
+    const budgets=new Map(owners.map(owner=>[owner,boardPointsAtRank(data.boardPointLadder,ranks[owner])]));
+    const emptyBoard={nodes:[],cards:{}};
+    const originalNodes=new Map(owners.map(owner=>[owner,new Set(originalBoards[owner]?.nodes??[])]));
     const keep=boardOpt.keep?.targets??{};
     const charts=payload.rangeCharts?.map(({song})=>song)??(payload.options.lbCharts??[{songId:payload.options.songId}]).map(({songId})=>
       data.songs.find(song=>song.id===songId));
@@ -554,7 +571,10 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         referenceBoardSongMatches(node.songTrigger,owner,{song,data})?[index]:[]));
       return chartMatches.get(node);
     };
-    const exactAvailable=()=>materials.map(id=>cap((boardOpt.materials[id]??0)+(refunded[id]??0)-(bought[id]??0)));
+    // Candidate generation and the GPU must agree on which resources are
+    // limited. Real inventory must never trigger donors in unlimited mode.
+    const unlimitedStock=boardOpt.infiniteMaterials?materials.map(()=>0xffffffff):null;
+    const exactAvailable=()=>unlimitedStock??materials.map(id=>cap((boardOpt.materials[id]??0)+(refunded[id]??0)-(bought[id]??0)));
     const materialKnown=new Set(materials);
     if(boardOpt.ignoreExisting&&!boardOpt.noRefund){
       for(const [owner,saved] of Object.entries(account.boards)){
@@ -566,6 +586,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       }
     }
     let resetCount=0;
+    const availableResets=()=>remainingBoardResets(boardOpt.maxResets,resetCount);
     const reclaimable=[];
     const staticPriorities=new WeakMap();
     let lastSongPriority,songHeadroom;
@@ -617,20 +638,10 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
           cards:Object.fromEntries(Object.entries(saved.cards).filter(([id])=>!removed.has(id)))};
         const connected=boardReachability(nodes,next,account.dreamRank);
         if(!connected||next.nodes.some(id=>!connected.active.has(id)))continue;
-        const removedItems={};
-        for(const id of resets)for(const item of byId.get(id).items)
-          removedItems[item.id]=(removedItems[item.id]??0)+item.qty;
-        reclaimable.push({owner,next,resets,removedItems});
-      }
-      const maxResets=boardOpt.maxResets;
-      for(const {owner,next,resets,removedItems} of reclaimable){
-        if(maxResets>=0&&resetCount+resets.length>maxResets)continue;
+        if(resets.length>availableResets())continue;
+        reclaimable.push(owner);
+        recordTrade(owner,next);
         saves={...saves,[owner]:next};
-        resetCount+=resets.length;
-        for(const [id,quantity] of Object.entries(removedItems))refunded[id]=(refunded[id]??0)+quantity;
-        const connects=Object.keys(account.boards[owner].cards).filter(socket=>!Object.hasOwn(next.cards,socket))
-          .map(socket=>({socket,cardId:null}));
-        changes.set(owner,{owner,buys:[],resets,connects,ptsBudget:boardPointsAtRank(data.boardPointLadder,ranks[owner])});
       }
       after=bestOutfit(scorer(payload,saves,ranks).score);
     }
@@ -700,9 +711,6 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       return priority*(boosts.get(position(node.x,node.y))??1);
     };
     const frontiers=new Map();
-    const budgets=new Map(owners.map(owner=>[owner,boardPointsAtRank(data.boardPointLadder,ranks[owner])]));
-    const emptyBoard={nodes:[],cards:{}};
-    const originalNodes=new Map(owners.map(owner=>[owner,new Set(originalBoards[owner]?.nodes??[])]));
     const compare=(a,b)=>compareObjectives(b,a);
     const donorTopology=new WeakMap();
     const recipientBoards=new WeakMap();
@@ -880,7 +888,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
             return socketFootprint(socket,id).some(key=>potentialCells.has(key));
           });
           if(incumbent||estimate.some(Boolean))
-            slots.push({owner,socket:socket.id,board,incumbent,estimate,spent:field.spent});
+            slots.push({owner,socket:socket.id,board,incumbent,estimate,active:potentialCells,spent:field.spent});
         }
         for(const [id,card] of Object.entries(board.cards))if(!field.active.has(id))reserved.add(card);
       }
@@ -891,13 +899,12 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       // Identical effects share a score, but each physical card keeps its
       // own column so no card can be placed in two sockets.
       const baseline=scorer(payload,saves,ranks).context;
-      const weights=slots.map(({owner,socket,board,incumbent,estimate})=>{
+      const weights=slots.map(({owner,socket,board,incumbent,estimate,active})=>{
         const cards={...board.cards};
         delete cards[socket];
         const without={...board,cards};
         const empty=scoreValue(scorer(payload,{...saves,[owner]:without},ranks,baseline).score(order,outfit,leaderChar));
         const socketNode=nodeMaps.get(owner).get(socket);
-        const active=connectField(owner,board,after).weights;
         const gains=new Map();
         return rankedConnects.map((id,index)=>{
           if(reserved.has(id))return 0;
@@ -1143,14 +1150,18 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       const scoringOwners=red?[leaderChar]:yellow?owners.filter(owner=>
         data.boards[owner].some(node=>node.branch===color&&node.kind==='songBonus'&&
           matchingCharts(node,owner).some(index=>!payload.targetCharts||payload.targetCharts.includes(index)))):teamMembers;
-      if(!branches.has(color)||boardOpt.maxResets===0&&!refineBranches)return false;
+      if(!branches.has(color))return false;
       const reachable=(owner,board)=>boardReachability(data.boards[owner],board,account.dreamRank);
       const proposals=new Map();
       for(const owner of scoringOwners){
-        if(!budgets.has(owner)||!canReset(owner))continue;
+        if(!budgets.has(owner))continue;
         const base=saves[owner]??emptyBoard;
         const all=data.boards[owner];
-        if(!all||!budgets.has(owner))continue;
+        // No resets pins existing purchases. New paths can still use
+        // leftover points and replace other proposed purchases for free.
+        const pinOriginal=!canReset(owner)||boardOpt.maxResets===0;
+        if(pinOriginal&&(originalBoards[owner]?.nodes??[]).reduce((sum,id)=>
+          sum+(nodeMaps.get(owner).get(id)?.pts??0),0)>=budgets.get(owner))continue;
         const targetedYellow=yellow&&(deepen||refineBranches&&payload.targetCharts);
         const matching=node=>matchingCharts(node,owner).filter(index=>!payload.targetCharts||payload.targetCharts.includes(index));
         const routes=targetedYellow?boardFrontierPaths(all,base,account.dreamRank,new Set(['yellow']),12)?.paths:undefined;
@@ -1183,7 +1194,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         const canDetach=(node,save)=>!!node?.socket&&!pinnedSlot(owner,node.id)&&
           (canDetachInactiveSocket(node,owner,save)||red&&node.pts&&(!save.cards[node.id]||connectorEntry(save.cards[node.id])?.owned));
         const mustKeep=node=>node.branch&&!branches.has(node.branch)||protectedNode(node,keep)||
-          boardOpt.maxResets===0&&originalNodes.get(owner).has(node.id);
+          pinOriginal&&originalNodes.get(owner).has(node.id);
         const variants=new Map();
         const sizes=red?[1,.5,1.75,3]:targetedYellow?
           (payload.seedBoards?[1,.5,1.75,6]:[1,.5,1.75]):green?[1,.5,1.75]:[1];
@@ -1259,7 +1270,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
           const visited=new Set(),faces=new Map();
           let beam=[{board:full,score:starting,spent:reachable(owner,full).spent}];
           const available=exactAvailable();
-          const maxResets=boardOpt.maxResets<0?Infinity:boardOpt.maxResets-resetCount;
+          const maxResets=availableResets();
           for(let depth=0;beam.length&&depth<8;depth++){
             const next=[],trials=[];
             for(const {board,score,spent} of beam){
@@ -1310,8 +1321,8 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
           // absolute intermediate shape while trimming a complete branch.
           const fixed=new Set(base.nodes.filter(id=>{
             const node=nodeMaps.get(owner).get(id);
-            return Object.hasOwn(base.cards,id)||protectedNode(node,keep)||
-              node.branch&&(!branches.has(node.branch)||!['blue','green'].includes(node.branch));
+            return Object.hasOwn(base.cards,id)||mustKeep(node)||
+              node.branch&&!['blue','green'].includes(node.branch);
           }));
           const orders=order===screenedOrder?[order]:[order,screenedOrder];
           const rank=board=>value(bestOutfit(contextFor(board).score,orders));
@@ -1445,7 +1456,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       }
       const legal=await kernels.checkTrades(candidates.map(({delta,resets})=>[0,0,Math.max(0,resets),1,
         ...delta.map(n=>Math.max(0,n)),...delta.map(n=>Math.max(0,-n))]),
-        [boardOpt.maxResets<0?0xffffffff:boardOpt.maxResets-resetCount,...stock],{unlimited:boardOpt.infiniteMaterials});
+        [availableResets(),...stock],{unlimited:boardOpt.infiniteMaterials});
       const layouts=candidates.flatMap(({edits},i)=>legal[i]?[{boards:{...saves,
         ...Object.fromEntries(edits.map(({owner,board})=>[owner,board]))},edits}]:[]);
       const getOrder=board=>bestOutfit(scorer(payload,board,ranks).score,
@@ -1533,7 +1544,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       async function findLayouts(candidates){
         const allowed=await kernels.checkTrades(candidates.map(({delta,resets})=>[0,0,Math.max(0,resets),1,
           ...delta.map(n=>Math.max(0,n)),...delta.map(n=>Math.max(0,-n))]),
-          [boardOpt.maxResets<0?0xffffffff:boardOpt.maxResets-resetCount,...stock],{unlimited:boardOpt.infiniteMaterials});
+          [availableResets(),...stock],{unlimited:boardOpt.infiniteMaterials});
         return candidates.flatMap(({edits},index)=>allowed[index]?assemble(edits):[]);
       }
       function assemble(edits){
@@ -1582,7 +1593,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     async function rebalance(){
       let tick=performance.now();
       const stock=exactAvailable();
-      const resetsLeft=boardOpt.maxResets<0?0xffffffff:Math.max(0,boardOpt.maxResets-resetCount);
+      const resetsLeft=availableResets();
       const donors=[],receivers=[];
       for(const owner of owners){
         const save=saves[owner]??emptyBoard;
@@ -1600,7 +1611,6 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         const skillPaths=paths.filter(move=>move.path.some(node=>node.kind==='activeChance'||node.kind==='activeFreq'));
         const shortlisted=new Set([...paths.slice(0,10),...skillPaths.slice(0,8)]);
         for(const move of shortlisted)receivers.push({...move,save,spent:frontier.spent,budget});
-        if(!canReset(owner))continue;
         let removable=donorTopology.get(save);
         if(!removable){
           removable=[];
@@ -1612,6 +1622,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
               !canDetachInactiveSocket(node,owner,save)&&(!branches.has(node.branch)||Object.hasOwn(save.cards,id)))continue;
             const removed=cuts?.get(id)??[];
             if(!removed.length||removed.some(other=>{
+              if(!canReset(owner)&&original.has(other))return true;
               const node=byId.get(other);
               return !canDetachInactiveSocket(node,owner,save)&&(Object.hasOwn(save.cards,other)||
                 !branches.has(node.branch)||protectedNode(node,keep));
@@ -1793,6 +1804,24 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     }
     const buyStart=performance.now();
     if(await mixFundedBoards())await matchConnects();
+    // With unconstrained stock, buy positive stats together on Boards with
+    // room for every scoring route. Keep the normal timing, Connect and
+    // redistribution search, including the objective check on the batch.
+    if(boardOpt.infiniteMaterials&&boardOpt.maxBoardPoints&&!payload.exchangeOnly&&!refineBranches&&
+      !boardOpt.litePlan&&!payload.seedBoards&&!payload.options.lbCharts?.length){
+      const start={saves,ranks,bought,refunded,resetCount,changes:[...changes.values()]};
+      const relevant=unit?[]:charts.filter(Boolean);
+      const filled=completeBoardPlan(data,payload,start,order,leaderChar,connectRoster,relevant,
+        scorer(payload,saves,ranks).context,true);
+      if(filled!==start){
+        const trial=bestOutfit(scorer(payload,filled.saves,ranks).score);
+        if(compare(trial,after)>0){
+          for(const owner of owners)if(filled.saves[owner]!==saves[owner])recordTrade(owner,filled.saves[owner]);
+          saves=filled.saves;
+          after=trial;
+        }
+      }
+    }
     if(deepen&&payload.expandPaths){
       // A preview leaves some of the Board open. Try whole routes before
       // greedy buys fill it, and keep only funded, objective-improving edits.
@@ -1819,6 +1848,10 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       return kernels.checkBoardBatch(batch,stock,limits);
     }
     for(let step=0;step<(refineBranches||payload.exchangeOnly?0:boardOpt.litePlan?18:payload.seedBoards?40:140);step++){
+      // The next neighborhood differs from this layout by just one owner.
+      // Reuse the current formation instead of rebuilding every changed
+      // owner against the original account after each purchase.
+      referenceContexts.set(payload,scorer(payload,saves,ranks).context);
       const available=[0,0,...exactAvailable()];
       if(!distinctConnects){
         const assigned=new Set(Object.values(saves).flatMap(board=>Object.values(board.cards)));
@@ -1993,47 +2026,42 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         if(neutral&&step<32)best=neutral;
         else break;
       }
-      const {move,nodes,boards,row}=best;
+      const {move,boards,row}=best;
       if(!boardOpt.infiniteMaterials&&Object.entries(move.materials).some(([id,quantity])=>
         quantity+(bought[id]??0)>(boardOpt.materials[id]??0)+(refunded[id]??0)))
         throw Error('GPU Board move exceeds the available materials.');
+      // Restoring an existing node cancels the pending reset and refund
+      // immediately, including in shortlisting and seeded searches.
+      recordTrade(move.owner,boards[move.owner]);
       saves=boards;
       after=row;
-      for(const [id,quantity] of Object.entries(move.materials))bought[id]=(bought[id]??0)+quantity;
-      const change=changes.get(move.owner)??{owner:move.owner,buys:[],resets:[],connects:[]};
-      change.buys.push(...nodes);
-      if(move.socket){
-        distinctConnects=undefined;
-        change.connects=change.connects.filter(connection=>connection.socket!==move.socket);
-        change.connects.push({socket:move.socket,cardId:move.cardId});
-      }
-      changes.set(move.owner,{...change,ptsBudget:move.budget,ptsSpent:move.spent+move.points});
+      if(move.socket)distinctConnects=undefined;
     }
     timings.purchases+=performance.now()-buyStart;
-    if(!boardOpt.litePlan)await matchConnects();
+    if(!boardOpt.litePlan){
+      await matchConnects();
+      referenceContexts.set(payload,scorer(payload,saves,ranks).context);
+    }
     // Restore connected groups first, then individual affordable nodes.
-    for(const {owner,resets} of reclaimable.reverse()){
-      const change=changes.get(owner);
-      if(!change?.resets.length)continue;
-      const board=saves[owner];
-      const nodeById=new Map(data.boards[owner].map(node=>[node.id,node]));
-      const repurchased=resets.filter(id=>change.buys.includes(id));
-      const candidates=[resets,repurchased,...resets.map(id=>[id])];
-      const nodes=new Set(board.nodes);
+    for(const owner of reclaimable.reverse()){
+      const resets=changes.get(owner)?.resets;
+      if(!resets?.length)continue;
+      const nodeById=nodeMaps.get(owner);
+      const candidates=resets.length===1?[resets]:[resets,...resets.map(id=>[id])];
       for(const ids of candidates){
-        const undo=ids.filter(id=>change.resets.includes(id));
-        if(!undo.length)continue;
-        const remaining=new Set(undo),cost={};
-        for(const id of undo)if(!change.buys.includes(id)){
+        const change=changes.get(owner);
+        if(!change.resets.length)break;
+        const cost={};
+        for(const id of ids){
           for(const item of nodeById.get(id).items)cost[item.id]=(cost[item.id]??0)+item.qty;
         }
         if(!boardOpt.infiniteMaterials&&Object.entries(cost).some(([id,quantity])=>
           (bought[id]??0)+quantity>(boardOpt.materials[id]??0)+(refunded[id]??0)))continue;
-        const restored=[...new Set([...nodes,...undo])];
+        const restored=[...saves[owner].nodes,...ids];
         const points=restored.reduce((total,id)=>total+nodeById.get(id).pts,0);
         if(points>change.ptsBudget)continue;
         const assigned=new Set(Object.values(saves).flatMap(save=>Object.values(save.cards)));
-        const restoreCards=undo.flatMap(socket=>{
+        const restoreCards=ids.flatMap(socket=>{
           const cardId=account.boards[owner]?.cards[socket];
           return cardId&&!assigned.has(cardId)&&!saves[owner].cards[socket]?[[socket,cardId]]:[];
         });
@@ -2043,43 +2071,12 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         const boards={...saves,[owner]:next};
         const row=bestOutfit(scorer(payload,boards,ranks).score);
         if(compare(row,after)<0)continue;
+        recordTrade(owner,next);
         saves=boards;
         after=row;
-        for(const id of undo){
-          nodes.add(id);
-          for(const item of nodeById.get(id).items){
-            refunded[item.id]-=item.qty;
-            if(change.buys.includes(id))bought[item.id]-=item.qty;
-          }
-        }
-        resetCount-=undo.length;
-        change.resets=change.resets.filter(id=>!remaining.has(id));
-        change.buys=change.buys.filter(id=>!remaining.has(id));
-        if(restoreCards.length){
-          const sockets=new Set(restoreCards.map(([socket])=>socket));
-          change.connects=change.connects.filter(({socket})=>!sockets.has(socket));
-        }
       }
-      change.ptsSpent=[...nodes].reduce((total,id)=>total+nodeById.get(id).pts,0);
-      if(!change.resets.length&&!change.buys.length&&!change.connects.length)changes.delete(owner);
     }
     if(!boardOpt.litePlan){
-      // Normalize the construction ledger to the actual diff before trading
-      // so that canceling a proposed buy cannot produce an in-game refund.
-      for(const [owner,change] of changes){
-        const original=originalNodes.get(owner);
-        const rebuilt=change.buys.filter(id=>original.has(id)&&change.resets.includes(id));
-        if(!rebuilt.length)continue;
-        const nodes=nodeMaps.get(owner);
-        const duplicate=new Set(rebuilt);
-        change.buys=change.buys.filter(id=>!duplicate.has(id));
-        change.resets=change.resets.filter(id=>!duplicate.has(id));
-        resetCount-=rebuilt.length;
-        for(const id of rebuilt)for(const {id:item,qty} of nodes.get(id).items){
-          bought[item]-=qty;
-          refunded[item]-=qty;
-        }
-      }
       let traded=false;
       for(let step=0;step<(refineBranches||payload.exchangeOnly?0:payload.seedBoards?8:12);step++){
         if(!await rebalance())break;
@@ -2191,7 +2188,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       };
       const rewards=await improveGpuBoardBonuses({owners,topology:data.boards,nodeMaps,budgets,originalNodes,
         targets:keep,branches,dreamRank:account.dreamRank,emptyBoard,materials,infinite:boardOpt.infiniteMaterials,
-        available:exactAvailable,resetsLeft:()=>boardOpt.maxResets<0?0xffffffff:Math.max(0,boardOpt.maxResets-resetCount),
+        available:exactAvailable,resetsLeft:availableResets,
         protectedNode:node=>protectedNode(node,keep),canReset,priority:priorityFor,checkTrades:kernels.checkTrades,
         score:boards=>{const row=bestOutfit(scorer(finalPayload,boards,ranks).score,[rewardOrder]);
           return {...row,rewardSongScore:songScoreFor(boards,row)};},

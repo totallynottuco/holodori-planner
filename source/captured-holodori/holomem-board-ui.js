@@ -4,6 +4,7 @@ import {resourceImage,resourceLabels} from './game';
 import {boardConnectCandidates,boardConnectRange,boardNodeLabel,connectCard,previewBoardPath,projectHolomemBoard} from './holomem-board';
 import {currentBoards,currentBoardPoints,currentOwnedCards,currentDreamRank} from './current-account';
 import {optimizerBoards} from './saved-lineups';
+import {createBoardLevelHint} from './board-level-hint-ui';
 
 const assets = '/assets/boards/';
 const home = 'S-001';
@@ -40,7 +41,8 @@ export function boardConnectArtwork(h,thumbnail,rarity){
   ];
 }
 
-export function createHolomemBoard({h,vnode,Search,Dialog,Toggle}) {
+export function createHolomemBoard({h,vnode,resolve,Search,Dialog,Toggle,OverlayPanel}) {
+  const LevelHint=createBoardLevelHint({h,vnode,resolve,OverlayPanel});
   const art = (file,cls) => h('img',{class:cls,src:assets+file,alt:'',decoding:'async',draggable:false});
   const texture = (file,cls) => h('span',{class:'holo-board-layer holo-board-texture '+cls,'aria-hidden':'true',
     style:{'--art':'url('+assets+file+')'}});
@@ -668,9 +670,12 @@ export function createHolomemBoard({h,vnode,Search,Dialog,Toggle}) {
             ]):null,
             this.selectedPreset?h('span',{class:'text-xs text-gray-400'},'Preset preview · '+(this.selectedPreset.userMemo||'Read only')):null,
             board.rank===null?null:h('span',{class:'holo-board-summary text-gray-300'},'Rank '+board.rank),
-            h('span',{class:'holo-board-summary holo-board-points',
-              title:board.reconciled?format(board.earned)+' earned · '+format(board.spent)+' spent':undefined,
-            },[art('img_resource_thumb_skilltreepoint-cmn.webp',''),pointsLabel]),
+            h('span',{class:'holo-board-balance'},[
+              h('span',{class:'holo-board-summary holo-board-points',
+                title:board.reconciled?format(board.earned)+' earned · '+format(board.spent)+' spent':undefined,
+              },[art('img_resource_thumb_skilltreepoint-cmn.webp',''),pointsLabel]),
+              this.profile?vnode(LevelHint,{key:this.member.id,owner:this.member.id}):null,
+            ]),
             h('span',{class:'holo-board-summary text-gray-300'},board.purchased.size+' / '+board.nodes.length+' unlocked'),
             this.editableSave?h('div',{class:'holo-board-click-controls',role:'group','aria-label':'Board click actions'},[
               vnode(Toggle,{label:'Left click to purchase node',small:true,modelValue:this.leftPurchase,

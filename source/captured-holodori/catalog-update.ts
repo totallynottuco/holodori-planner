@@ -44,6 +44,7 @@ export type CatalogOverlay = Pick<
   | "cardLevelBases"
   | "cardPotentialParameterBonuses"
   | "cardConnectEffectIds"
+  | "connectLevel2BloomByGroup"
   | "connectEffects"
   | "connectExtents"
   | "costumes"
@@ -345,11 +346,13 @@ export function normalizeCatalogCandidate(
       if (row.exp !== cumulativeExperience[row.level - 1])
         throw Error("Different card EXP curves require an app update.");
   const potentialRows = rows(candidate, "CardPotential"),
+    connectLevel2BloomByGroup: Record<string, number | null> = {},
     cardPotentialParameterBonuses: Account["cardPotentialParameterBonuses"] =
       {};
   for (const row of potentialRows) {
     const group = groupOf(row);
     cardPotentialParameterBonuses[group] ??= [];
+    connectLevel2BloomByGroup[group] ??= null;
     const effect = String(row.data.effectType).replace(
       "CardPotentialEffectType_CARD_POTENTIAL_EFFECT_TYPE_",
       "",
@@ -364,6 +367,11 @@ export function normalizeCatalogCandidate(
       ].includes(effect)
     )
       throw Error("New Bloom mechanics require an app update.");
+    if (effect === "SKILL_TREE_CONNECT_EFFECT_LEVEL_UP") {
+      if (connectLevel2BloomByGroup[group] !== null || Number(row.data.value) !== 2)
+        throw Error("Unsupported Bloom Connect level.");
+      connectLevel2BloomByGroup[group] = integer(row.data.upgradeCount, "Connect Bloom stage", 1, 5);
+    }
     if (effect !== "ALL_PARAMETER_UP_PERMIL_UP") continue;
     cardPotentialParameterBonuses[group].push({
       bloomStage: integer(row.data.upgradeCount, "Bloom stage", 1, 5),
@@ -638,6 +646,7 @@ export function normalizeCatalogCandidate(
     cardParameterProfiles,
     cardLevelBases,
     cardPotentialParameterBonuses,
+    connectLevel2BloomByGroup,
     cardConnectEffectIds,
     connectEffects,
     connectExtents,

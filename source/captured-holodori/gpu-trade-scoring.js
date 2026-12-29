@@ -186,6 +186,9 @@ export function createGpuTradeScorer(kernels){
   const curves=new WeakMap();
   const timelineKeys=new WeakMap();
   const cache=new Map();
+  // Board batches already intern schedules. Reuse the actual GPU output
+  // for the lifetime of that schedule without serializing all its windows.
+  const boardScores=[new WeakMap(),new WeakMap()];
   function multiplierKey({active,special,seconds,curve,outfit},maximumOnly){
     const previous=timelineKeys.get(active);
     if(previous?.special===special&&previous.seconds===seconds&&previous.curve===curve&&previous.outfit===outfit&&
@@ -199,15 +202,17 @@ export function createGpuTradeScorer(kernels){
   }
   return async function scoreTrades(trials,maximumOnly=false){
     const rows=[],offsets=[],ranges=[],pending=new Map(),retained=new Map();
+    const schedules=boardScores[Number(maximumOnly)];
     for(const trial of trials){
       const range=[];
       for(const timeline of trial){
         const {active,special,seconds,curve,outfit,base}=timeline;
         // Parameters and song bonuses scale the same Active/Special windows.
         // Reuse the GPU multiplier when only these values change.
-        const key=multiplierKey(timeline,maximumOnly);
+        const key=timeline.schedule??multiplierKey(timeline,maximumOnly);
         range.push({key,base});
-        if(cache.has(key)){retained.set(key,cache.get(key));continue;}
+        const cached=timeline.schedule?schedules.get(key):cache.get(key);
+        if(cached){retained.set(key,cached);continue;}
         if(pending.has(key))continue;
         pending.set(key,offsets.length);
         const edges=new Set([0,seconds]);
@@ -260,7 +265,8 @@ export function createGpuTradeScorer(kernels){
       }
       for(const [key,index] of pending){
         const row=[scores[index*2],scores[index*2+1]];
-        cache.set(key,row);
+        if(typeof key==='string')cache.set(key,row);
+        else schedules.set(key,row);
         retained.set(key,row);
       }
     }

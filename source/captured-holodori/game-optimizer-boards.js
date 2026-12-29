@@ -42,10 +42,19 @@ function nodeVariant(kind,record,raw){
   return null;
 }
 
+export function boardEffectKind(effect){
+  return effect?lookup(effectKinds,effect.type.replace(effectPrefix,''),'a Board effect'):null;
+}
+
+export function boardSongTrigger(condition){
+  return condition?{type:lookup(triggers,condition.kind,'a Board song condition'),
+    characterIds:condition.characterIds,grouping:condition.groupId,singerType:condition.singerType?.toUpperCase()??null}:null;
+}
+
 function projectNode(member,position,variant,previous,account){
   const {effect}=variant;
   const branch=lookup(branches,variant.type,'a Board branch');
-  const kind=effect?lookup(effectKinds,effect.type.replace(effectPrefix,''),'a Board effect'):null;
+  const kind=boardEffectKind(effect);
   const target=effect?.target, condition=effect?.passiveCondition;
   const charTrigger=effect?.characterTriggerType.replace(triggerPrefix,'')??'ALWAYS';
   if(!['ALWAYS','SET_LIVE_LEADER','WORK'].includes(charTrigger))unhandled('a Board activation condition',charTrigger);
@@ -56,8 +65,7 @@ function projectNode(member,position,variant,previous,account){
     targetType:target?lookup(targets,target.kind,'a Board target'):'',
     targetAttr:target?.attribute?lookup(attributes,target.attribute,'a Board attribute'):null,
     targetGrouping:target?.groupId??null,targetCharacter:target?.characterId??null,
-    songTrigger:condition?{type:lookup(triggers,condition.kind,'a Board song condition'),
-      characterIds:condition.characterIds,grouping:condition.groupId,singerType:condition.singerType?.toUpperCase()??null}:null,
+    songTrigger:boardSongTrigger(condition),
     hide:variant.viewPlayerLevel,lock:variant.unlockPlayerLevel,pts:variant.boardPointCost,
     items:variant.costs.map(({resource,quantity})=>({id:lookup(boardResourceIds,resource,'a Board material'),qty:quantity})),
     description:renderDescription(previous?.description,variant.description.replaceAll('this holomem',member.name))};

@@ -11,6 +11,7 @@ import { compileExpectedScoreDistribution } from '../hololive/vendor/shared/scor
 import { simulateScoreRuns } from '../hololive/vendor/shared/score-distribution';
 import { loadOptimizerResources, type MobileScoringSource } from './team-optimizer-resources';
 import { formationActivationRates } from './formation-activation-rates';
+import { withCatalogConnects, type ConnectLinks, type SearchConnects } from './optimizer-connect-catalog';
 
 type Entry = { level: number; bloom: number; sp?: number };
 type CardRarity = Pick<CardCatalogEntry, 'id' | 'rarity'>;
@@ -36,14 +37,17 @@ const decimal = ({ numerator, denominator }: { numerator: string; denominator: s
   Number(BigInt(numerator) * 1000n / BigInt(denominator)) / 1000;
 
 /** Score each exact order, outfit and Board scenario using the recovered Mobile routines. */
-export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil: number | undefined, selectedCharts: SelectedChart[], source?: MobileScoringSource, cards: CardRarity[] = progressionManifest.cards) {
+export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil: number | undefined,
+  selectedCharts: SelectedChart[], source?: MobileScoringSource, cards: CardRarity[] = progressionManifest.cards,
+  connectCards?: ConnectLinks, connects?: SearchConnects) {
   const { pack, data, denominators, account: reviewedAccount } = await loadOptimizerResources(source);
   const connectLevel2BloomByGroup = Object.fromEntries(Object.entries(data.bloomEffects).map(([id, rows]) => {
     const upgrades = rows.filter(row => row.type === 'SKILL_TREE_CONNECT_EFFECT_LEVEL_UP');
     if (upgrades.length > 1 || upgrades.some(row => row.value !== 2)) throw Error(`Unsupported Connect upgrade in ${id}`);
     return [id, upgrades[0]?.bloomStage ?? null];
   }));
-  const scoped = createScoringAccountScope(reviewedAccount && { ...reviewedAccount, connectLevel2BloomByGroup });
+  const scoped = createScoringAccountScope(reviewedAccount && withCatalogConnects(
+    { ...reviewedAccount, connectLevel2BloomByGroup }, connectCards, connects));
   const withAccount = <Args extends unknown[], Result>(run: (...args: Args) => Result) =>
     (...args: Args) => scoped(() => run(...args));
   const { account, options } = scenario;

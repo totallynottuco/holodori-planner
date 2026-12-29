@@ -237,6 +237,7 @@ function mm(e, a, o, n, r, l = "always", decoded) {
       if (m.songTrigger) {
         l === "song" &&
           d.songEffects.push({
+            nodeId: m.id,
             kind: m.kind,
             value: u,
             ...(mobileSongPercent === undefined ? {} : {mobileSongPercent}),
@@ -319,6 +320,19 @@ function gu(e, a) {
   }
   return o / a;
 }
+// A personal unlock or singer change usually leaves the shared stat totals
+// untouched. Reuse them only on exact equality, never subtract rounded buffs.
+function sameGlobalEffects(a,b) {
+  if(a===b)return true;
+  if(!a||a.targeted.length||b.targeted.length||a.paramAll!==b.paramAll||
+    a.performanceAll!==b.performanceAll||a.senseAll!==b.senseAll||a.techniqueAll!==b.techniqueAll||
+    a.paramPermilAll!==b.paramPermilAll||a.performancePermilAll!==b.performancePermilAll||
+    a.sensePermilAll!==b.sensePermilAll||a.techniquePermilAll!==b.techniquePermilAll||
+    a.activeEffectAll!==b.activeEffectAll||a.activeChanceAll!==b.activeChanceAll||a.activeFreqAll!==b.activeFreqAll)return false;
+  for(const id in a.paramGroup)if(a.paramGroup[id]!==b.paramGroup[id])return false;
+  for(const id in b.paramGroup)if(a.paramGroup[id]!==b.paramGroup[id])return false;
+  return true;
+}
 function Rc(e, a, o, n, r, l, prepared) {
   var I, te, q;
   const prior = e.boardEffects && prepared?.perOwnerSongs && prepared.owned === a &&
@@ -335,6 +349,7 @@ function Rc(e, a, o, n, r, l, prepared) {
       (m.set(H.id, Z), d.set(H.id, e.cardStats ? e.cardStats(H, Z.level, Z.bloom) : Sm(H, Z.level, Z.bloom)));
     }
   const g = [];
+  let sameGlobal=!!prior;
   const perOwnerSongs = e.boardEffects ? new Map(prior?.perOwnerSongs) : null;
   const connectRoster = prior?.connectRoster ?? (r.boardConnectEntries ? {...r.boardConnectEntries,...a} : a);
   for (const H of e.boardOwners ?? Object.keys(e.boards)) {
@@ -347,6 +362,7 @@ function Rc(e, a, o, n, r, l, prepared) {
     const [always, leader, song] = e.boardEffects
       ? e.boardEffects(H, o[H], connectRoster, l, read)
       : [read("always"), read("leader"), read("song")];
+    if(sameGlobal&&!sameGlobalEffects(u.get(H),always))sameGlobal=false;
     u.set(H, always);
     p.set(H, leader);
     g.push(...song.songEffects);
@@ -435,7 +451,7 @@ function Rc(e, a, o, n, r, l, prepared) {
           (k = b));
     }
   }
-  const S = {
+  const S = sameGlobal ? prior.globalBoard : {
     flat: 0,
     flatAll: 0,
     flatPerf: 0,
@@ -451,7 +467,7 @@ function Rc(e, a, o, n, r, l, prepared) {
     freq: 0,
     targeted: [],
   };
-  for (const H of u.values()) {
+  if(!sameGlobal)for (const H of u.values()) {
     ((S.flat += H.paramAll * Uy + H.performanceAll + H.senseAll + H.techniqueAll),
       (S.flatAll += H.paramAll),
       (S.flatPerf += H.performanceAll),
@@ -543,7 +559,8 @@ function Rc(e, a, o, n, r, l, prepared) {
         ? (((q = e.eventBonus) == null ? void 0 : q.songs[r.songId]) ?? [])
         : [],
   };
-  return ((P.songEffects = g.filter((H) => Db(H.trigger, H.owner, P))), P);
+  if(v)P.songEffects = g.filter((H) => Db(H.trigger, H.owner, P));
+  return P;
 }
 function tN(e, a) {
   if (!e.length) return 0;
@@ -652,7 +669,7 @@ function hm(context, song, chart, matching) {
 // selected charts, retaining Board traversal order for Mobile float arithmetic.
 export function referenceChartMatcher(data,charts) {
   const destinations = new WeakMap();
-  return context => {
+  function matching(context) {
     const effects = charts.map(()=>[]);
     for (const effect of context.allSongEffects) {
       let indices = destinations.get(effect);
@@ -662,8 +679,21 @@ export function referenceChartMatcher(data,charts) {
       }
       for (const index of indices) effects[index].push(effect);
     }
+    return effects;
+  }
+  const match=context=>{
+    const effects=matching(context);
     return charts.map(({song,chart},i)=>hm(context,song,chart,effects[i]));
   };
+  // Timing and event metadata are properties of the chart. Board trials
+  // share them, but always rebuild matching effects and formation stats.
+  const templates=[];
+  match.batch=context=>{
+    const platform=Number(!!context.options.pc)+2*Number(!!context.options.eventBonus);
+    const views=templates[platform]??=charts.map(({song,chart})=>hm({data,options:context.options},song,chart,[]));
+    return referenceChartBatch(views,context,matching(context));
+  };
+  return match;
 }
 
 const scoringLineups = new WeakMap();
@@ -799,7 +829,7 @@ function preparedLineup(e, a, o) {
   byOutfit.set(o, row);
   return row;
 }
-function referenceSongBonus(context, effects, leader) {
+export function referenceSongBonus(context, effects, leader) {
   let value = 0;
   for (const effect of effects) {
     if (effect.kind !== 'songBonus' || effect.charTrigger === 'SET_LIVE_LEADER' &&
@@ -978,32 +1008,38 @@ function referenceFormation(e, a, o, n, memo, conditionalEffects) {
 
 // A Board layout can change song bonuses on dozens of charts while only a few
 // distinct sets of conditional stat or skill effects change the formation.
-export function referenceChartBatch(contexts) {
+export function referenceChartBatch(contexts,layout,effects) {
   const effectIds = new Map(), groups = new Map();
-  const charts = contexts.map(context => {
-    const modifiers = context.songEffects.filter(effect => effect.kind !== 'songBonus');
-    const key = modifiers.map(effect => {
+  const charts = contexts.map((view,index) => {
+    const matching=effects?.[index]??view.songEffects;
+    let key='';
+    const modifiers=[];
+    for(const effect of matching){
+      if(effect.kind==='songBonus')continue;
+      modifiers.push(effect);
       if (!effectIds.has(effect)) effectIds.set(effect,effectIds.size);
-      return effectIds.get(effect);
-    }).join(',');
+      key+=effectIds.get(effect)+',';
+    }
     if (!groups.has(key)) groups.set(key,{index:groups.size, modifiers});
-    return {context, group:groups.get(key), bonuses:new Map()};
+    return {view,context:layout??view,matching,group:groups.get(key),leader:null,bonus:undefined};
   });
   return (indices,order,outfit,leader,capture,memo=true) => {
     const formations = [], rows = [];
     for (const index of indices) {
-      const {context,group,bonuses} = charts[index];
+      const chart=charts[index],{context,group}=chart;
       const formation = formations[group.index] ??=
         referenceFormation(context,order,outfit,leader,memo,group.modifiers);
-      if (!bonuses.has(formation.leader))
-        bonuses.set(formation.leader,referenceSongBonus(context,context.songEffects,formation.leader));
-      rows[index] = Ci(context,order,outfit,leader,false,null,capture,memo,formation,bonuses.get(formation.leader));
+      if(chart.leader!==formation.leader){
+        chart.leader=formation.leader;
+        chart.bonus=referenceSongBonus(context,chart.matching,formation.leader);
+      }
+      rows[index] = Ci(context,order,outfit,leader,false,null,capture,memo,formation,chart.bonus,chart.view);
     }
     return rows;
   };
 }
 
-function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus) {
+function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, view=e) {
   const d = e.data;
   const {effect:p,chance:g,frequency:b,passiveSupport:q,outfitSupport:u,cardPower:m,leader:M,
     outfitPower:F,boardPower:G,passivePower:oe,memoryPower:O,upgradePower:L,deckPower:X,timeline} =
@@ -1055,18 +1091,23 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus) 
         },
         re = [];
       let se = 0;
+      // The same formation is replayed on many charts. Only cooldowns,
+      // check times and probabilities at a given support rate are invariant.
+      // Combo gates and Special overlaps still belong to each chart.
+      const checks=formation?(formation.checks??=[]):null;
       a.forEach((mt, Ct) => {
-        const Qt = e.entry.get(mt.id),
-          Mt = Yl(mt.active, Qt.bloom);
+        const cached=checks?.[Ct];
+        const Mt = cached?.skill??Yl(mt.active,e.entry.get(mt.id).bloom);
         if (!Mt || Mt.duration <= 0 || Mt.cooldown <= 0) return;
-        const $t = e.options.pc ? Mt.cooldown / (1 + b[Ct] / 1e3) :
-          clientActiveCooldown(Math.round(Mt.cooldown*1000),b[Ct]).seconds,
+        const $t = cached?.cooldown??(e.options.pc ? Mt.cooldown / (1 + b[Ct] / 1e3) :
+          clientActiveCooldown(Math.round(Mt.cooldown*1000),b[Ct]).seconds),
           Ht =
             Mt.upType && Mt.upType !== "COMBO" && Mt.upScoreUp > 0
               ? !Mt.upThreshold || Fe(Mt.upType, Mt.upThreshold, Mt.upAttr, Mt.upGrouping)
               : !1;
-        let previousRate, probability;
-        for (let it = $t; $.notesBefore?it<=U:it<U; it=e.options.pc?it+$t:advanceClientSkillCheck(it,$t)) {
+        const schedule=checks&&(checks[Ct]??={skill:Mt,cooldown:$t,times:[$t],rates:new Map()});
+        let previousRate,probability,index=0;
+        for (let it = $t; $.notesBefore?it<=U:it<U;) {
           let Pa = Mt.scoreUp;
           if (Mt.upType && Mt.upScoreUp > 0) {
             const ua = Math.max(Mt.scoreUp, Mt.upScoreUp);
@@ -1074,8 +1115,12 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus) 
           }
           const specialRate=Be(it);
           if (specialRate !== previousRate) {
-            probability = e.options.pc ? Math.min(1, (Mt.prob / 100) * (1 + g[Ct] / 1e3 + specialRate)) :
-              clientActivationProbability(Math.round(Mt.prob*10),g[Ct],[],[Math.round(specialRate*1000)]).bernoulliProbability;
+            probability=schedule?.rates.get(specialRate);
+            if(probability===undefined){
+              probability = e.options.pc ? Math.min(1, (Mt.prob / 100) * (1 + g[Ct] / 1e3 + specialRate)) :
+                clientActivationProbability(Math.round(Mt.prob*10),g[Ct],[],[Math.round(specialRate*1000)]).bernoulliProbability;
+              schedule?.rates.set(specialRate,probability);
+            }
             previousRate = specialRate;
           }
           re.push({
@@ -1087,34 +1132,45 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus) 
             hit: l ? (e.options.pc ? l() < probability : l() <= probability) : !1,
             ...(capture ? { slot: Ct } : {}),
           });
+          index++;
+          if(schedule&&index<schedule.times.length)it=schedule.times[index];
+          else{
+            it=e.options.pc?it+$t:advanceClientSkillCheck(it,$t);
+            schedule?.times.push(it);
+          }
         }
         const Ha = Math.floor(U / $t);
         se += Math.min(1, (Ha * Mt.duration) / U) * Math.min(1, Mt.prob / 100);
       });
       if (capture || $.notesBefore) return { active: re, special: qe, seconds: U, curve: $.curve, outfit: u, uptime: se };
-      const Te = new Set([0, U]);
-      for (const mt of re) (Te.add(mt.s), Te.add(mt.e));
-      for (const mt of qe) (mt.s < U && Te.add(Math.max(0, mt.s)), mt.e < U && Te.add(mt.e));
-      const st = [...Te].sort((mt, Ct) => mt - Ct);
-      let Ae = 0;
+      // Both endpoints are already needed in chronological order. Merge
+      // those streams with the handful of Special edges, preserving the
+      // start-before-end handling and stable order of simultaneous checks.
       const Je = [...re].sort((mt, Ct) => mt.s - Ct.s),
-        he = [...re].sort((mt, Ct) => mt.e - Ct.e);
-      let ge = 0,
-        we = 0;
-      const at = [];
+        he = re.sort((mt, Ct) => mt.e - Ct.e);
+      const specials = [];
+      for(const window of qe){
+        if(window.s>0&&window.s<U)specials.push(window.s);
+        if(window.e>0&&window.e<U)specials.push(window.e);
+      }
+      specials.sort((a,b)=>a-b);
+      let Ae=0,ge=0,we=0,nextSpecial=0;
+      const at=[],sorted=[];
       const strength = (window,temporary) => e.options.pc
         ? window.raw * (1 + u / 1e3 + window.eff + temporary)
         : 100 * clientSupportedSkillRatio(Math.round(window.raw*10),u+window.eff*1000,Math.fround(temporary));
       let Tt = 0,
         Ut = 0;
-      for (let mt = 0; mt < st.length - 1; mt++) {
-        const Ct = st[mt],
-          Qt = st[mt + 1];
+      let Qt=0;
+      while(Qt<U){
+        const Ct=Qt;
+        while(nextSpecial<specials.length&&specials[nextSpecial]<=Ct)nextSpecial++;
         for (; ge < Je.length && Je[ge].s <= Ct;) at.push(Je[ge++]);
         for (; we < he.length && he[we].e <= Ct;) {
           const ua = at.indexOf(he[we++]);
           ua >= 0 && ((at[ua] = at[at.length - 1]), at.pop());
         }
+        Qt=Math.min(Je[ge]?.s??U,he[we]?.e??U,specials[nextSpecial]??U,U);
         if (!at.length) continue;
         const Mt = ue(Qt) - ue(Ct);
         if (Mt <= 0) continue;
@@ -1128,12 +1184,17 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus) 
           Ae += full * Mt;
           continue;
         }
-        const Ha = at
-            .map(window => {
-              const plain = window.plain ??= strength(window,0);
-              return {plain,full:Ht ? strength(window,Ht) : plain,p:window.p,hit:window.hit};
-            })
-            .sort((ua, zo) => zo.full - ua.full);
+        // The overlapping set is usually two or three windows. Reuse it
+        // without disturbing the insertion order of equal-strength skills.
+        sorted.length=0;
+        for(const window of at){
+          const plain=window.plain??=strength(window,0);
+          window.full=Ht?strength(window,Ht):plain;
+          let i=sorted.length;
+          while(i>0&&sorted[i-1].full<window.full){sorted[i]=sorted[i-1];i--;}
+          sorted[i]=window;
+        }
+        const Ha=sorted;
         if (l) {
           const ua = Ha.find((zo) => zo.hit);
           (ua && ((Tt += ua.plain * Mt), (Ut += (ua.full - ua.plain) * Mt)), (Ae += Ha[0].full * Mt));
@@ -1153,7 +1214,7 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus) 
     ce = 0,
     de = 0,
     Le = 0;
-  for (const $ of r ? e.screenScenarios : e.scenarios) {
+  for (const $ of r ? view.screenScenarios : view.scenarios) {
     if ($.notesBefore && !capture && !l) {
       // Slots matter for Specials. Active lotteries depend on the owner's
       // modifiers, including any targeting changes caused by this order.
@@ -1181,10 +1242,13 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus) 
       (de += $.weight * U.specialPermil),
       (Le += $.weight * U.uptime));
   }
+  // A Board capture consumes only the skill windows and their chart weights.
+  // Single-song callers still use the event fields below.
+  if(capture&&view!==e)return;
   let Oe = 0;
-  if (e.eventBonusEntries.length) {
+  if (view.eventBonusEntries.length) {
     const $ = hf(a);
-    for (const U of e.eventBonusEntries) {
+    for (const U of view.eventBonusEntries) {
       const ue =
           !!(U.cardId || U.characterId) ||
           U.rarity !== void 0 ||
@@ -1549,6 +1613,7 @@ export function referenceRangeCharts(data, { anyDiffMin, anyDiffMax, anyDiffType
   );
 }
 export {
+  mobileBoardSongPercent,
   oD as referenceBoardNodeValues,
   um as referenceBoardTargetMatches,
   Rc as createReferenceScoreContext,

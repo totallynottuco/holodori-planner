@@ -3,6 +3,27 @@ import {cardStats,statNames} from './card-stats';
 import {createCardPreview} from './card-preview';
 import {currentOwnership,hasLocalBoards} from './current-account';
 
+/** Shared read-only stat rows for the Planner and optimizer's result snapshot. */
+export function cardStatRows(h,values,{totalLabel='Card total',padded=true}={}){
+  const row=(key,label,value)=>{
+    const text=value==null?'—':formatNumber(value);
+    const digits=()=>{
+      const digit=(n,zero=false)=>h('span',{class:zero?'holo-stat-digit holo-stat-zero':'holo-stat-digit'},n);
+      return [...Array.from({length:Math.max(0,6-String(value).length)},()=>digit('0',true)),...numberParts(value).flatMap(part=>
+        part.type==='group'?h('span',{class:'holo-stat-separator'},part.value):Array.from(part.value,n=>digit(n)))];
+    };
+    return h('div',{class:'holo-stat-row'+(key==='total'?' holo-stat-total border-b border-gray-600':''),'data-stat':key},[
+      key==='total'?h('span',{class:'holo-stat-note text-gray-400','aria-hidden':'true'},'♫'):h('span',{class:`holo-stat-badge holo-stat-${key}`,'aria-hidden':'true'},[h('img',{src:`/assets/ui/stat-${key}.webp`,alt:'',width:20,height:20,decoding:'async'})]),
+      h('span',{class:'holo-stat-label font-semibold'},label),
+      h('span',{class:'holo-stat-number','aria-hidden':'true'},padded&&value!=null?digits():text),
+      h('span',{class:'sr-only'},text),
+    ]);
+  };
+  const stats=Object.entries(statNames);
+  const total=values?stats.reduce((sum,[key])=>sum+values[key],0):null;
+  return [row('total',totalLabel,total),...stats.map(([key,label])=>row(key,label,values?.[key]))];
+}
+
 /** Approved Seelie Fusion presentation inside the captured card Dialog. */
 export function createCardStats({h,vnode,resolve,withDirectives,vShow}){
   const Preview=createCardPreview(h);
@@ -23,29 +44,14 @@ export function createCardStats({h,vnode,resolve,withDirectives,vShow}){
       const source=stats.reason==='no-import'?'Record Holomem Boards in Progress to include Board bonuses.':stats.reason==='boards-unavailable'?'Board bonuses are unavailable for the current layout.':
         hasLocalBoards(this.profile)?'Uses your current Holomem Boards.':stats.importedAt?
           `Boards from last import · ${formatDateTime(stats.importedAt)}.`:'Uses your current Holomem Boards.';
-      const digits=value=>{
-        if(value==null)return [h('span',{},'—')];
-        const text=String(value),padding=Math.max(0,6-text.length);
-        const digit=(value,zero=false)=>h('span',{class:zero?'holo-stat-digit holo-stat-zero':'holo-stat-digit'},value);
-        return [...Array.from({length:padding},()=>digit('0',true)),...numberParts(value).flatMap(part=>
-          part.type==='group'?h('span',{class:'holo-stat-separator'},part.value):Array.from(part.value,value=>digit(value)))];
-      };
-      const row=(label,value,key)=>h('div',{class:'holo-stat-row'+(key==='total'?' holo-stat-total border-b border-gray-600':''),'data-stat':key},[
-        key==='total'?h('span',{class:'holo-stat-note text-gray-400','aria-hidden':'true'},'♫'):h('span',{class:`holo-stat-badge holo-stat-${key}`,'aria-hidden':'true'},[h('img',{src:`/assets/ui/stat-${key}.webp`,alt:'',width:20,height:20,decoding:'async'})]),
-        h('span',{class:'holo-stat-label font-semibold'},label),
-        h('span',{class:'holo-stat-number','aria-hidden':'true'},digits(value)),
-        h('span',{class:'sr-only'},number(value)),
-      ]);
       const bonus=value=>value==null?'—':`${value>=0?'+':''}${number(value)}`;
       const cell=(tag,value,classes='')=>h(tag,{class:'py-1 px-2 '+classes,...(tag==='th'?{scope:'col'}:{})},value);
       const Chevron=resolve('chevron-right-icon'),breakdownId=`holo-card-breakdown-${this.$.uid}`;
       return h('section',{class:'holo-card-stats mt-3 text-xs','data-card-stats':'','aria-label':'Card stats'},[
         h('div',{class:'holo-card-stats-grid'},[
           vnode(Preview,{cardId:this.cardId,account:this.account,goals:this.goals,active:this.active}),
-          h('div',{class:'holo-card-stats-panel bg-gray-600/50 border border-gray-600 rounded text-gray-200',title:source},[
-            row(stats.total?'Total':'Card total',stats.totalPower??stats.cardTotal,'total'),
-            ...Object.entries(statNames).map(([key,label])=>row(label,(stats.total||stats.card)[key],key)),
-          ]),
+          h('div',{class:'holo-card-stats-panel bg-gray-600/50 border border-gray-600 rounded text-gray-200',title:source},
+            cardStatRows(h,stats.total||stats.card,{totalLabel:stats.total?'Total':'Card total'})),
         ]),
         h('div',{class:'holo-card-stats-breakdown'},[
           h('div',{class:'holo-card-stats-actions'},[

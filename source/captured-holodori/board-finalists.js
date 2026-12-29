@@ -2,15 +2,28 @@ import {boardPlanningBaseline,preservesBoardProtection} from './board-protection
 import {compareEffort} from './board-refinement-budget';
 import {refineSingerBoards} from './singer-board-refinement';
 import {refineResources} from './board-resource-trades';
+import {completeBoardPlan,trimBoardPurchases} from './board-completion';
+import {consolidateResetBoards} from './reset-board-consolidation';
+import {finalLineupBoardPlan} from './final-lineup-board-plan';
 import {finalistRoster} from './finalist-context';
 import {compareSongResults,compareRatingTotals,ratingFor,ratingTotals} from './optimizer-score-order';
-import {createReferenceScoreContext,evaluateReferenceTeam,referenceChartBatch,referenceChartMatcher,
-  referenceMobileEffectWarnings} from './reference-rating-math';
+import {createReferenceScoreContext,evaluateReferenceTeam,referenceChartMatcher,
+  referenceMobileEffectWarnings,referenceRangeCharts,referenceBoardSongMatches,referenceSongBonus} from './reference-rating-math';
 import {averageChartRows,boardRangeCharts} from './mobile-chart-average';
 import {evaluateUnitScore} from './unit-score-search';
 
 const noChanges={changes:[],resetCount:0};
 const primary=options=>options.sortBy==='max'?'maxScore':'score';
+
+// Per formation only. Two layouts can differ in purchases and still give
+// every order exactly the same input, including every song outside the sample.
+export function rangeBoardKey(ctx,order,leader,songs){
+  const conditions=songs.map(song=>{
+    const effects=ctx.allSongEffects.filter(e=>referenceBoardSongMatches(e.trigger,e.owner,{song,data:ctx.data}));
+    return [referenceSongBonus(ctx,effects,leader),effects.filter(e=>e.kind!=='songBonus')];
+  });
+  return JSON.stringify([ctx.globalBoard,ctx.boardLeader.get(leader),order.map(c=>ctx.board.get(c.characterId)),conditions]);
+}
 
 // Share decoded, unchanged Boards between trials, never between different
 // rosters. A projected Bloom can change the same card's Connect footprint.
@@ -64,7 +77,7 @@ export function compareFinalBoards(a,b,payload,merged=false,payout){
 
 // Search only the funded formation. Specialized scorers (per-note, merged,
 // reviewed and stage) must accept the replacement on their own full objective.
-export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout}={}){
+export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,rangeTrials}={}){
   const {account,boardOpt:opt}=payload;
   if(!opt?.branches?.length||!rows.length||!data.boardPointLadder)return rows;
   const unit=opt.objective==='unitScore',merged=!!mergedCharts;
@@ -75,7 +88,7 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout}={
   const generic=options.scoringMode==='generic'&&!merged;
   // Only screen the range here. Its winner must still pass the full chart
   // evaluation in verify, including any charts absent from the sample.
-  let charts=mergedCharts??(generic&&verify?boardRangeCharts(data,payload):null);
+  let charts=mergedCharts??(generic&&(verify||rangeTrials)?boardRangeCharts(data,payload):null);
   if(generic&&charts?.length>8){
     const sorted=charts.slice().sort((a,b)=>a.chart.seconds-b.chart.seconds);
     let index=0,weight=sorted[0].weight;
@@ -88,6 +101,7 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout}={
   const indices=charts?.map((_,i)=>i);
   const key=primary(options),other=key==='score'?'maxScore':'score';
   const songs=charts?.length?[...new Set(charts.map(c=>c.song))]:data.songs.filter(s=>s.id===options.songId);
+  const eligibleSongs=generic?(match?[...new Set(referenceRangeCharts(data,options).map(c=>c.song))]:[]):songs;
   const weights=generic?charts?.map(c=>c.weight):null;
   const baseline=boardPlanningBaseline(account.boards,opt);
   return rows.map(row=>{
@@ -107,7 +121,7 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout}={
       let result;
       if(unit)result=evaluateUnitScore(ctx,order,outfitId,leaderChar);
       else if(match){
-        const scores=referenceChartBatch(match(ctx))(indices,order,outfitId,leaderChar);
+        const scores=match.batch(ctx)(indices,order,outfitId,leaderChar);
         if(merged){
           const ordered=scores.map((score,i)=>({i,score})).sort((a,b)=>compareSongResults(a.score,b.score,options));
           const ratingSongs=ordered.map(({i,score})=>({songId:charts[i].song.id,difficulty:charts[i].chart.type,
@@ -118,6 +132,14 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout}={
       return {...result,plan};
     };
     const candidates=[],initial=evaluate(original);
+    // The sample is only for timing and trade proposals. A song outside it
+    // can still benefit from an affordable unlock in the full range.
+    const targets=trial=>merged?trial.ratingSongs.slice(0,3).map(entry=>songs.find(s=>s.id===entry.songId)).filter(Boolean):eligibleSongs;
+    const complete=trial=>{
+      const plan=completeBoardPlan(data,payload,trial.plan,order,leaderChar,roster,targets(trial),
+        trial.plan===original?base:context(trial.plan));
+      return plan===trial.plan?trial:evaluate(plan);
+    };
     let current=initial;
     const accept=trial=>{
       if(compare(trial,current)>=0)return;
@@ -132,20 +154,52 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout}={
         accept(refineSingerBoards(data,payload,current,song,order,roster,evaluate,compare));
       }
     }
-    const exchanged=current;
-    accept(refineResources(data,payload,exchanged,order,roster,songs,evaluate,compare));
+    const exchanged=current,singerTrials=new Set(candidates);
+    const finish=start=>{
+      const result=refineResources(data,payload,start,order,roster,songs,evaluate,compare,{complete});
+      if(result===start)return;
+      if(generic&&match&&compare(result,current)>=0)candidates.push(result);
+      else accept(result);
+    };
+    finish(exchanged);
     // Different cooldowns can reverse which skill windows benefit from a
     // frequency change. Keep the unexchanged route in contention too.
-    if(exchanged!==initial)accept(refineResources(data,payload,initial,order,roster,songs,evaluate,compare));
+    if(exchanged!==initial)finish(initial);
     let best=row;
+    const verified=generic&&match?new Map():null;
+    let pending=rangeTrials?.primary;
     function check(candidate){
+      const trimmed=trimBoardPurchases(data,payload,candidate.plan,order,leaderChar,roster,
+        targets(candidate),context(candidate.plan));
+      if(trimmed!==candidate.plan){
+        candidate=evaluate(trimmed);
+        if(!opt.infiniteMaterials||!opt.maxBoardPoints)candidate=complete(candidate);
+      }
+      if(candidate===initial)return;
       const {plan,...scored}=candidate;
       if(!preservesBoardProtection(opt,baseline,plan.saves))return;
       const assignments=Object.values({...baseline,...plan.saves}).flatMap(board=>Object.values(board.cards));
       if(new Set(assignments).size!==assignments.length)return;
       const updated={...row,plan};
       let trial;
-      if(verify)trial=verify(updated,context(plan));
+      if(verified){
+        const ctx=context(plan),key=rangeBoardKey(ctx,order,leaderChar,eligibleSongs);
+        if(pending){
+          const primary=rangeTrials.primary.get(key);
+          if(primary&&compareEffort(plan,primary.plan,opt)>=0)return;
+          const previous=pending.get(key);
+          if(!previous||compareEffort(plan,previous.plan,opt)<0)pending.set(key,updated);
+          return;
+        }
+        const prior=verified.get(key);
+        if(prior){
+          trial={...prior,plan:{...plan,orderExhaustive:prior.plan.orderExhaustive,
+            before:prior.plan.before,after:prior.plan.after}};
+        }else{
+          trial=verify(updated,ctx);
+          if(trial?.plan)verified.set(key,trial);
+        }
+      }else if(verify)trial=verify(updated,context(plan));
       else{
         const result={...scored,value:unit?scored.displayUnitScore:scored[key],otherScore:scored[other]};
         trial={...updated,...result,...(options.ratingSearch?{rating:ratingFor(result.value)}:{}),
@@ -154,16 +208,34 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout}={
       if(trial&&finalCompare(trial,best)<0)best=trial;
     }
     for(const candidate of candidates.reverse()){
-      check(candidate);
+      check(singerTrials.has(candidate)?complete(candidate):candidate);
       if(!verify&&best!==row)break;
     }
+    pending=rangeTrials?.reserve;
     // A timing change that helps the sample can lose across the complete
     // range. Give stat trades and Connect returns a separate chance, without
     // adding a reset or overriding either the per-note or payout comparison.
     if(best===row&&candidates.length&&(generic||options.eventPoints)){
       const stable={...payload,boardOpt:{...opt,maxResets:original.resetCount}};
-      const alternative=refineResources(data,stable,initial,order,roster,songs,evaluate,compare,{statsOnly:true});
+      const alternative=refineResources(data,stable,initial,order,roster,songs,evaluate,compare,{statsOnly:true,complete});
       if(alternative!==initial)check(alternative);
+    }
+    // A sampled trade can lose on the full objective. Never let that
+    // discard independently affordable additions to the untouched winner.
+    if(best===row){
+      const funded=complete(initial);
+      check(funded);
+    }
+    // A different refund donor can return more than the original bill.
+    // Reinvest that surplus before the UI receives a final score.
+    if(best.plan?.resetCount&&opt.preferFewerResetBoards&&!opt.infiniteMaterials){
+      const members=order.map(c=>c.characterId);
+      const kept=finalLineupBoardPlan(data,payload,best.plan,members,leaderChar);
+      const settled=consolidateResetBoards(data,payload,kept,members,leaderChar);
+      if(settled!==best.plan){
+        const funded=complete(evaluate(settled));
+        if(funded.plan!==settled)check(funded);
+      }
     }
     if(best===row)return row;
     if(unit||verify)return best;

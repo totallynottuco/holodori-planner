@@ -21,7 +21,7 @@ import {boardChanges,boardPlanUpdates,checkSavedBoardAssignments,mergeSavedBoard
 import {preservesBoardProtection} from './board-protection';
 import {boardProgressPatch,currentBoards,currentBoardPoints,currentMembers,currentOwnedCards,currentDreamRank,savedPlanBases} from './current-account';
 import {resolveBoardNodes,resolveBoardConnectEffect} from '../hololive/vendor/shared/account-data';
-import {getCard} from './game';
+import {getCard,newCatalogConnects} from './game';
 (() => {
   'use strict';
   const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
@@ -92,7 +92,7 @@ import {getCard} from './game';
       if(entry)artwork[card.id]=window.__TAURI__.core.convertFileSrc(`${boot.assetDir.replace(/[\\/]+$/u,'')}/${entry.path}`);
     }
     optimizerGameCatalog={id:overlay.candidateId,cards:overlay.cards.map(card=>({...card,levelLimits:caps[card.rarity]})),
-      costumes:overlay.costumes,artwork};
+      costumes:overlay.costumes,connectCards:newCatalogConnects(overlay),artwork};
     window.dispatchEvent(new CustomEvent('holodori-optimizer-catalog-updated',{detail:overlay.candidateId}));
   }
   const catalogUpdater=createCatalogUpdater({invoke,onState:state=>{ui.catalog=state;},

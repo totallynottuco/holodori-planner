@@ -85,11 +85,13 @@ export function capturedCharacterPatches(source,ast) {
     Literal(node){
       if(node.value==='mx-1 mb-3 relative w-20 sm:w-24')patch(node.start,node.end,'"mx-1 mb-3 relative w-36"','Horizontal144px cards in the original650px picker layout');
       if(node.value==='w-20 sm:w-24 h-20 sm:h-24 rounded-xl overflow-hidden relative bg-gradient-to-br')
-        patch(node.start,node.end,'"w-36 rounded-xl overflow-hidden relative bg-gradient-to-br"','Use the verified artwork ratio inside the original rounded picker frame');
+        patch(node.start,node.end,'"card-picker-art w-36 rounded-xl overflow-hidden relative bg-gradient-to-br"','Use the verified artwork ratio inside the original rounded picker frame');
     },
     CallExpression(node){
-      if(['i','l'].includes(node.callee.name)&&node.arguments[0]?.value==='img'&&node.arguments[1]?.type==='ObjectExpression'&&code(prop(node.arguments[1],'src')?.value||node).includes('/characters/'))
+      if(['i','l'].includes(node.callee.name)&&node.arguments[0]?.value==='img'&&node.arguments[1]?.type==='ObjectExpression'&&code(prop(node.arguments[1],'src')?.value||node).includes('/characters/')){
         landscapeImage(node,'u.key');
+        patch(node.end,node.end,',cardPickerRarity(i,color=>g(M("star-icon"),{class:color}),u.tier)','Show rarity over the opaque Add Card artwork');
+      }
     },
     ConditionalExpression(node){
       if(code(node.test)==='s.replacing'&&code(node).includes('"update:selected", "custom"'))

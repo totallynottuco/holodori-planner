@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory=$true)][string]$Compiler,
     [Parameter(Mandatory=$true)][string]$WebView2Installer,
     [string]$PayloadUrl,
-    [string]$HostedSplitPlan
+    [string]$HostedSplitPlan,
+    [switch]$ReuseMediaPacks
 )
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -102,16 +103,32 @@ if(Test-Path -LiteralPath $output){
         throw 'The existing local-setup folder is not a generated package.'
     }
 }
+if($ReuseMediaPacks){
+    $prior=Get-Content -LiteralPath (Join-Path $output 'payload/media-packs.json') -Raw | ConvertFrom-Json
+    if(!$PayloadUrl -or $prior.baseUrl -cne $PayloadUrl.TrimEnd('/')){throw 'Reusing media requires the same hosted feed.'}
+}
 [void](New-Item -ItemType Directory -Path $payload -Force)
 try {
     $packRows=[Collections.Generic.List[object]]::new()
     $definitions=@(foreach($key in $libraries.Keys){
         $source,$name,$pattern=$libraries[$key]
         $media=Join-Path $payload $name
-        Write-MediaArchive (Join-Path $root $source) $media $pattern
+        if($ReuseMediaPacks){
+            # A core-only update keeps the verified, immutable offline archives.
+            # Link inside release/ so staging doesn't duplicate several GB.
+            $id=[IO.Path]::GetFileNameWithoutExtension($name)
+            $pack=@($prior.packs | Where-Object id -ceq $id)
+            if($pack.Count -ne 1 -or $pack[0].sha256 -cnotmatch '^[a-f0-9]{64}$'){throw "Missing pack: $id"}
+            $archive=Get-Item -LiteralPath (Join-Path $output "payload/$id-$($pack[0].sha256).zip")
+            if($archive.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Unexpected linked pack: $id"}
+            [void](New-Item -ItemType HardLink -Path $media -Target $archive.FullName)
+        }else{
+            Write-MediaArchive (Join-Path $root $source) $media $pattern
+        }
         $bytes=(Get-Item -LiteralPath $media).Length
         if($bytes -ge 2GB){throw "The optional pack exceeds the release asset size limit: $name"}
         $hash=(Get-FileHash -LiteralPath $media).Hash.ToLowerInvariant()
+        if($ReuseMediaPacks -and ($hash -cne $pack[0].sha256 -or $bytes -ne $pack[0].size)){throw "Unverified media pack: $id"}
         $packRows.Add([ordered]@{id=[IO.Path]::GetFileNameWithoutExtension($name);size=$bytes;sha256=$hash})
         if($PayloadUrl){Rename-Item -LiteralPath $media -NewName ($name -replace '\.zip$',"-$hash.zip")}
         '#define {0}Bytes {1}' -f $key,$bytes

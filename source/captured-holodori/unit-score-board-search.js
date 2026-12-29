@@ -111,13 +111,14 @@ export function boardPointsAtRank(ladder,rank) {
 
 // Return legal frontier paths without scoring them. The GPU planner and
 // existing Unit Score planner share the same topology interpretation.
-export function boardFrontierPaths(nodes,save,dreamRank,branches,maxDepth=3){
+export function boardFrontierPaths(nodes,save,dreamRank,branches,maxDepth=3,canEnter){
   const state=boardState(nodes,save,dreamRank);
   if(!state)return null;
   const {queue:connected,active,spent,neighbors}=state;
   const paths=[],sockets=[],seen=new Set(active),queue=[];
   function expand(node,previous){
-    if(seen.has(node.id)||node.lock!=null&&node.lock>dreamRank||node.branch&&!branches.has(node.branch))return;
+    if(seen.has(node.id)||node.lock!=null&&node.lock>dreamRank||node.branch&&!branches.has(node.branch)||
+      canEnter&&!canEnter(node))return;
     seen.add(node.id);
     queue.push(previous?[...previous,node]:[node]);
   }

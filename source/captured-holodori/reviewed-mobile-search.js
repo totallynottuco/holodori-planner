@@ -93,6 +93,7 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     return layoutIds.get(layout);
   }
   const unverified=new Set();
+  const complete=!scenarioKey&&!options.pc?boundedMobileSetups(roster,memberOf,options,outfits,chartCount):[];
   let firstUnverified;
   let scored=0;
   function skippable(error){
@@ -122,7 +123,7 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     }catch(error){
       // Automatic outfit selection can propose an unverified combination
       // of otherwise verified effects. The other outfits can still compete.
-      if(!deepen||!skippable(error))throw error;
+      if((!deepen&&!complete.length)||!skippable(error))throw error;
       firstUnverified??=error;
       unverified.add(key);
       onUnverified?.(error);
@@ -141,7 +142,6 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
       if(evaluated.size>=seedLimit)break;
     }
   }
-  const complete=!scenarioKey&&!options.pc?boundedMobileSetups(roster,memberOf,options,outfits,chartCount):[];
   if(!evaluated.size&&!complete.length){
     if(firstUnverified)throw firstUnverified;
     return null;

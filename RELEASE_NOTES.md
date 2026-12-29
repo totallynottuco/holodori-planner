@@ -1,11 +1,10 @@
 ## New and improved
 
-- **Team Optimizer** runs faster on CPU and GPU by reusing calculations across teams, songs, and Board plans.
-- **Prefer fewer reset Boards** lets you take materials from fewer Holomems when scores and tiebreakers match. Check the member count, total resets, and Hologold cost before saving.
-- **Search progress** shows the current step, elapsed time, and estimated time remaining.
+- **Teams per leader** lets you show each leader’s best 1, 2, or 3 teams, or keep results unlimited.
+- **Holomem leveling** adds Board level targets and Next build to Progress. Click a member’s +Lv badge to see their leveling path.
+- **Team Fit** shows how each card’s skills work with your lineup. Click a card and use the arrow keys to browse all five.
+- **Board optimization** checks for more scoring upgrades within your materials and Board Points on both CPU and GPU.
 
 ## Fixes
 
-- **Board planning** checks whether moving materials or Connect cards to another member can improve the score when a song bonus hits its cap.
-- **Search progress** no longer jumps backward between stages or shows 100% while results are still being calculated.
-- **Smaller windows** keep reset options together and align the Board material fields.
+- Various bug fixes.

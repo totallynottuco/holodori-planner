@@ -41,13 +41,26 @@ export function boardRangeCharts(data,{options,account,boardOpt}){
   return representatives;
 }
 
-const averagedFields=['score','maxScore','unitScore','deckPower','scoreUpPermil','activeUptime'];
+// All chart rows come from the same reference scorer. Accumulate the fields
+// together, preserving chart order and division after the final sum.
 export function averageChartRows(rows,weights){
-  const first=rows[0],result={...first,breakdown:{...first.breakdown}};
-  const mean=(read)=>rows.reduce((total,row,i)=>total+read(row)*(weights?.[i]??1),0)/(weights?1:rows.length);
-  for(const field of averagedFields)result[field]=mean(row=>row[field]);
-  for(const field of Object.keys(first.breakdown))result.breakdown[field]=mean(row=>row.breakdown[field]);
-  return result;
+  let score=0,maxScore=0,unitScore=0,deckPower=0,scoreUpPermil=0,activeUptime=0;
+  let parameters=0,board=0,passive=0,memory=0,powerUp=0,leader=0,active=0,special=0,songBonus=0,eventBonus=0;
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i],b=row.breakdown,w=weights?.[i]??1;
+    score+=row.score*w; maxScore+=row.maxScore*w;
+    unitScore+=row.unitScore*w; deckPower+=row.deckPower*w;
+    scoreUpPermil+=row.scoreUpPermil*w; activeUptime+=row.activeUptime*w;
+    parameters+=b.parameters*w; board+=b.board*w;
+    passive+=b.passive*w; memory+=b.memory*w; powerUp+=b.powerUp*w;
+    leader+=b.leader*w; active+=b.active*w; special+=b.special*w;
+    songBonus+=b.songBonus*w; eventBonus+=b.eventBonus*w;
+  }
+  const n=weights?1:rows.length;
+  return {...rows[0],score:score/n,maxScore:maxScore/n,unitScore:unitScore/n,deckPower:deckPower/n,
+    scoreUpPermil:scoreUpPermil/n,activeUptime:activeUptime/n,
+    breakdown:{parameters:parameters/n,board:board/n,passive:passive/n,memory:memory/n,powerUp:powerUp/n,
+      leader:leader/n,active:active/n,special:special/n,songBonus:songBonus/n,eventBonus:eventBonus/n}};
 }
 
 function noteScenario(context,table){

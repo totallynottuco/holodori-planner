@@ -8,6 +8,7 @@ import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
 import {challengeBonusPermil} from './challenge-score';
 import {refineBoardRows} from './board-finalists';
 import {referenceMobileEffectWarnings} from './reference-rating-math';
+import {searchLeaderTeams} from './leader-team-search';
 
 export function challengeChartChoices(data,stage,difficulties,resources){
   const filters=difficulties&&new Set(difficulties);
@@ -88,39 +89,44 @@ function scoreStageSetup(data,query,seed,entry,resources,byId){
 
 export async function searchChallengeSong(data,payload,songId,difficulties,resources,solver,progress,useGpu){
   const song=data.songs.find(row=>row.id===songId),byId=new Map(data.cards.map(card=>[card.id,card]));
-  const outputs=[],small=smallStageSetups(data,payload);
+  const outputs=[],initialSetups=smallStageSetups(data,payload);
   for(const difficulty of difficulties){
     const chart=song.difficulties.find(row=>row.type===difficulty);
     const options={...payload.options,scoringMode:'chart',songId,difficulty};
-    const field=options.sortBy==='max'?'maxScore':'score';
     const query={...payload,options,reviewedFinals:true};
-    const report=part=>progress(outputs.length+part,difficulties.length);
-    const seedShare=query.boardOpt ? (useGpu ? .26 : .38) : .83;
-    const seeds=small??(await solver.solve(query,(_,part)=>report(seedShare*part))).results;
-    report(seedShare);
-    const limit=Math.max(6,options.topN);
-    const initial=small??finalistSetups(seeds.slice().sort((a,b)=>compareSongResults(a,b,options)),limit);
-    // A lineup projected to gain from affordable nodes can be weaker on the
-    // equipped Boards. Carry both rankings through real Board planning.
-    if(!small&&query.boardOpt){
-      const projected=finalistSetups(seeds.slice().sort((a,b)=>(b.potential??b[field])-(a.potential??a[field])||compareSongResults(a,b,options)),limit);
-      for(const seed of projected)if(!initial.includes(seed))initial.push(seed);
-    }
-    const entry={song,chart};
-    let rows=initial.map(seed=>scoreStageSetup(data,query,seed,entry,resources,byId));
-    if(query.boardOpt){
-      const choices=rows.slice();
-      for(const [index,row] of choices.entries()){
-        const {plan}=await solver.plan({account:query.account,options:{...options,leaderMode:'fixed',outfitId:row.outfitId,
-          leaderChar:row.leaderChar},team:row.order,leaderChar:row.leaderChar,outfitId:row.outfitId,boardOpt:query.boardOpt});
-        if(plan)rows.push(scoreStageSetup(data,query,{...row,plan},entry,resources,byId));
-        report(seedShare+(.93-seedShare)*(index+1)/choices.length);
+    const {results}=await searchLeaderTeams(data,query,(_,__,part)=>progress(outputs.length+part,difficulties.length),async(query,update)=>{
+      const {options}=query;
+      const field=options.sortBy==='max'?'maxScore':'score';
+      const report=part=>update(0,1,part);
+      const small=options.leaderChar!==payload.options.leaderChar?smallStageSetups(data,query):initialSetups;
+      const seedShare=query.boardOpt ? (useGpu ? .26 : .38) : .83;
+      const seeds=small??(await solver.solve(query,(_,part)=>report(seedShare*part))).results;
+      report(seedShare);
+      const limit=Math.max(6,options.topN);
+      const initial=small??finalistSetups(seeds.slice().sort((a,b)=>compareSongResults(a,b,options)),limit);
+      // A lineup projected to gain from affordable nodes can be weaker on the
+      // equipped Boards. Carry both rankings through real Board planning.
+      if(!small&&query.boardOpt){
+        const projected=finalistSetups(seeds.slice().sort((a,b)=>(b.potential??b[field])-(a.potential??a[field])||compareSongResults(a,b,options)),limit);
+        for(const seed of projected)if(!initial.includes(seed))initial.push(seed);
       }
-    }
-    rows=mergeReferenceResults([{results:rows}],options).results;
-    rows=refineBoardRows(data,query,rows,{verify:seed=>scoreStageSetup(data,query,seed,entry,resources,byId)});
-    if(!rows.length)throw Error('No eligible five-member team fits the Challenge Live lineup settings.');
-    outputs.push({songId,difficulty,rows});
+      const entry={song,chart};
+      let rows=initial.map(seed=>scoreStageSetup(data,query,seed,entry,resources,byId));
+      if(query.boardOpt){
+        const choices=rows.slice();
+        for(const [index,row] of choices.entries()){
+          const {plan}=await solver.plan({account:query.account,options:{...options,leaderMode:'fixed',outfitId:row.outfitId,
+            leaderChar:row.leaderChar},team:row.order,leaderChar:row.leaderChar,outfitId:row.outfitId,boardOpt:query.boardOpt});
+          if(plan)rows.push(scoreStageSetup(data,query,{...row,plan},entry,resources,byId));
+          report(seedShare+(.93-seedShare)*(index+1)/choices.length);
+        }
+      }
+      rows=mergeReferenceResults([{results:rows}],options).results;
+      rows=refineBoardRows(data,query,rows,{verify:seed=>scoreStageSetup(data,query,seed,entry,resources,byId)});
+      if(!rows.length)throw Error('No eligible five-member team fits the Challenge Live lineup settings.');
+      return {results:rows};
+    });
+    outputs.push({songId,difficulty,rows:results});
     progress(outputs.length,difficulties.length);
   }
   return outputs;

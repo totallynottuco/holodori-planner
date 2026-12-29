@@ -66,7 +66,8 @@ function prepareNoteTable(chart,evidence,songCoefficient){
     return strength=>{
       let values=cache.get(strength);
       if(!values){
-        values=Float64Array.from({length:11*stride},(_,i)=>award(Math.floor(i/stride)/100,strength,kinds[i%stride]));
+        values=new Float64Array(11*stride);
+        for(let i=0;i<values.length;i++)values[i]=award(Math.floor(i/stride)/100,strength,kinds[i%stride]);
         cache.set(strength,values);
       }
       return values;
@@ -76,60 +77,93 @@ function prepareNoteTable(chart,evidence,songCoefficient){
     count:times.length,classes,stride};
 }
 
+// Lease one sweep buffer per worker. Only a successful, cleaned-up sweep
+// returns it, so a failed run or nested preview cannot leak windows.
+function sweepBuffer(){
+  return {edges:[],indices:[],rows:[],open:[],outcomes:[]};
+}
+let scratch;
+function expectedAward(id,survival,base,outcomes){
+  let total=survival*base[id];
+  for(let j=0;j<outcomes.length;j++)total+=outcomes[j].mass*outcomes[j].points[id];
+  return total;
+}
+
 // Inputs may contain projected formation modifiers. Notes, half-open windows,
 // float32 awards and strongest-successful-Active probabilities use Mobile rules.
 export function scoreMobileWindows(table,windows,awards,collectSegment){
-  const edges=new Map(),base=awards(0);
+  const buffer=scratch??sweepBuffer();
+  scratch=null;
+  const {edges,indices,rows,open,outcomes}=buffer;
+  const base=awards(0);
+  let used=0;
   function edge(index){
-    let row=edges.get(index);
-    if(!row)edges.set(index,row={open:[],close:[]});
-    return row;
+    let list=edges[index];
+    if(!list)edges[index]=list=[];
+    if(!list.marked){
+      indices.push(index);
+      list.marked=true;
+    }
+    return list;
   }
   function add(window){
     const start=table.notesBefore(window.s),end=table.notesBefore(window.e);
-    if(start===end)return;
-    edge(start).open.push(window);
-    edge(end).close.push(window);
+    if(start>=end)return;
+    const row=rows[used++]??={window:null,end:0,support:-1,strength:0,points:null,plain:null,mass:0};
+    row.window=window;
+    row.end=end;
+    row.support=-1;
+    if(window.raw!==undefined){
+      const plain=window.plain??=clientSupportedSkillRatio(Math.round(window.raw*10),windows.outfit+window.eff*1000,0);
+      row.plain=awards(plain);
+    }
+    edge(start).push(row);
+    if(end<table.count)edge(end);
   }
+  edge(0);
   for(const window of windows.active)if(window.p>0&&window.raw>0)add(window);
   for(const window of windows.special)if(window.sup>0)add(window);
-  edge(0);
-  const indices=[...edges.keys()].filter(i=>i<table.count).sort((a,b)=>a-b),open=new Set();
+  indices.sort((a,b)=>a-b);
   let score=0,maxScore=0,unskilled=0,plainScore=0,lowerAdjustment=0,upperAdjustment=0;
   for(let i=0;i<indices.length;i++){
-    const start=indices[i],end=indices[i+1]??table.count,updates=edges.get(start);
-    for(const window of updates.close)open.delete(window);
-    for(const window of updates.open)open.add(window);
-    let support=0;
-    for(const window of open)if(window.sup>support)support=window.sup;
-    const outcomes=[];
-    for(const window of open){
+    const start=indices[i],end=indices[i+1]??table.count,updates=edges[start];
+    let live=0,support=0;
+    for(let j=0;j<open.length;j++)if(open[j].end>start)open[live++]=open[j];
+    open.length=live;
+    for(let j=0;j<updates.length;j++)open.push(updates[j]);
+    for(const row of open)if(row.window.sup>support)support=row.window.sup;
+    outcomes.length=0;
+    for(const row of open){
+      const window=row.window;
       if(window.raw===undefined)continue;
-      const plain=window.plain??=clientSupportedSkillRatio(Math.round(window.raw*10),windows.outfit+window.eff*1000,0);
-      const strength=support?clientSupportedSkillRatio(Math.round(window.raw*10),windows.outfit+window.eff*1000,Math.fround(support)):plain;
-      outcomes.push({window,strength,probability:window.p,points:awards(strength),plain:awards(plain)});
+      if(row.support!==support){
+        row.support=support;
+        row.strength=support?clientSupportedSkillRatio(Math.round(window.raw*10),windows.outfit+window.eff*1000,Math.fround(support)):window.plain;
+        row.points=support?awards(row.strength):row.plain;
+      }
+      // Stable strongest-first ordering, including equal-strength lotteries.
+      let j=outcomes.length;
+      while(j&&outcomes[j-1].strength<row.strength){outcomes[j]=outcomes[j-1];j--;}
+      outcomes[j]=row;
     }
-    outcomes.sort((a,b)=>b.strength-a.strength);
     let survival=1;
     for(const row of outcomes){
-      row.mass=survival*row.probability;
-      survival*=1-row.probability;
+      row.mass=survival*row.window.p;
+      survival*=1-row.window.p;
     }
     const strongest=outcomes[0]?.points??base;
-    const expected=id=>{
-      let total=survival*base[id];
-      for(const row of outcomes)total+=row.mass*row.points[id];
-      return total;
-    };
     const span=table.span(start,end);
     if(collectSegment){
       const total=points=>span.counts.reduce((sum,[id,count])=>sum+count*points[id],0);
       collectSegment(total(base),outcomes.map(row=>({window:row.window,score:total(row.points)})));
     }
     for(const [id,count] of span.counts){
-      let plain=survival*base[id];
-      for(const row of outcomes)plain+=row.mass*row.plain[id];
-      score+=count*expected(id);
+      let plain=survival*base[id],expected=plain;
+      for(const row of outcomes){
+        plain+=row.mass*row.plain[id];
+        expected+=row.mass*row.points[id];
+      }
+      score+=count*expected;
       plainScore+=count*plain;
       maxScore+=count*strongest[id];
       unskilled+=count*base[id];
@@ -141,7 +175,7 @@ export function scoreMobileWindows(table,windows,awards,collectSegment){
       let recorded=0;
       for(let j=tie.start;j<tie.end;j++){
         const low=tie.first+table.classes[j]%table.stride;
-        const delta=expected(low+table.stride)-expected(low);
+        const delta=expectedAward(low+table.stride,survival,base,outcomes)-expectedAward(low,survival,base,outcomes);
         deltas.push(delta);
         if(table.classes[j]!==low)recorded+=delta;
       }
@@ -154,6 +188,13 @@ export function scoreMobileWindows(table,windows,awards,collectSegment){
       }
     }
   }
+  for(const index of indices){
+    edges[index].marked=false;
+    edges[index].length=0;
+  }
+  for(let j=0;j<used;j++)rows[j].window=rows[j].points=rows[j].plain=null;
+  indices.length=open.length=outcomes.length=0;
+  scratch=buffer;
   const specialPoints=score-plainScore;
   score=(Math.floor((score+lowerAdjustment)*1000)+Math.floor((score+upperAdjustment)*1000))/2000;
   return {score,maxScore,activePermil:unskilled?(plainScore/unskilled-1)*1000:0,

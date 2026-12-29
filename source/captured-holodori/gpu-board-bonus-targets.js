@@ -54,7 +54,8 @@ export async function improveGpuBoardBonuses({owners,topology,nodeMaps,budgets,o
     const nodes=nodeMaps.get(owner),seen=new Set();
     const canRemove=id=>{
       const node=nodes.get(id);
-      return node?.pts&&branches.has(node.branch)&&!Object.hasOwn(save.cards,id)&&!protectedNode(node);
+      return node?.pts&&branches.has(node.branch)&&!Object.hasOwn(save.cards,id)&&!protectedNode(node)&&
+        (canReset(owner)||!originalNodes.get(owner).has(id));
     };
     return save.nodes.flatMap(id=>{
       if(!canRemove(id))return [];
@@ -87,7 +88,7 @@ export async function improveGpuBoardBonuses({owners,topology,nodeMaps,budgets,o
         if(save!==emptyBoard)frontierCache.set(save,options);
         additions.push(...options);
       }else additions.push(...frontierCache.get(save)??[]);
-      if(!canReset(owner)||!save.nodes.length)continue;
+      if(!save.nodes.length)continue;
       if(!cutCache.has(save))cutCache.set(save,cuts(owner,save).sort((a,b)=>a.loss-b.loss));
       const removable=cutCache.get(save).filter(cut=>cut.resetCost<=resetBudget);
       donors.push(...removable);

@@ -89,22 +89,34 @@ export function serveRatingLane(port,engine){
 export function createGpuRatingPool(selection,catalog,leaderConcurrency,host){
   const count=Math.min(4,Math.max(1,(navigator.hardwareConcurrency||4)-1));
   const workers=[],clients=[],free=[],scores=[],lineups=[],boards=[];
+  const starting=new Set();
   const accountIds=new WeakMap(),accountsByLane=[];
   let nextAccount=0;
   let ready,closed;
   function close(error=new OptimizerGpuError('The shared GPU queue closed.')){
     if(closed)return;
     closed=error;
+    // A worker can fail after its own ready signal while the other lanes
+    // are still starting. Terminating those lanes cancels their signals.
+    for(const reject of starting)reject(error);
+    starting.clear();
     for(const worker of workers)worker.terminate();
     for(const client of clients)client.close(error);
     for(const job of [...lineups,...boards])job.reject(error);
     lineups.length=boards.length=0;
   }
   const spawn=(message,ports)=>new Promise((resolve,reject)=>{
-    const fail=error=>{reject(error);close(error);};
-    const stopped=()=>fail(new OptimizerGpuError('A shared GPU worker stopped.'));
-    const receive=({data})=>data.type==='gpu-ready'?resolve():
-      fail(new OptimizerGpuError(data.message??'The shared GPU queue could not start.'));
+    if(closed){reject(closed);return;}
+    starting.add(reject);
+    const stopped=()=>close(new OptimizerGpuError('A shared GPU worker stopped.'));
+    const receive=({data})=>{
+      if(data?.type!=='gpu-ready'){
+        close(new OptimizerGpuError(data?.message??'The shared GPU queue could not start.'));
+        return;
+      }
+      starting.delete(reject);
+      resolve();
+    };
     if(host){
       const {port1,port2}=new MessageChannel();
       workers.push({terminate(){port1.postMessage(null);port1.close();}});
@@ -132,8 +144,12 @@ export function createGpuRatingPool(selection,catalog,leaderConcurrency,host){
       jobs.port1.postMessage(bytes,[bytes.buffer]);
       lanes.push([device.port2,jobs.port2]);
     }
-    await Promise.all([spawn({type:'gpu-rating-device'},devicePorts),
-      ...lanes.map(ports=>spawn({type:'gpu-rating-lane',selection},ports))]);
+    // Only bound worker startup. A full leader or Board search has no time limit.
+    const timeout=setTimeout(()=>close(new OptimizerGpuError('GPU workers did not start in time. Try again.')),30000);
+    try{
+      await Promise.all([spawn({type:'gpu-rating-device'},devicePorts),
+        ...lanes.map(ports=>spawn({type:'gpu-rating-lane',selection},ports))]);
+    }finally{clearTimeout(timeout);}
     free.push(...clients.keys());
   }
   function pump(){
