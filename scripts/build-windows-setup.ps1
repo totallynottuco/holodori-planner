@@ -160,7 +160,8 @@ try {
         $chunkArguments+=@('-',$partitions,(Join-Path $staging 'hosted-core'))
         node (Join-Path $PSScriptRoot 'chunk-media-feed.mjs') @chunkArguments
         if($LASTEXITCODE -ne 0){throw 'Hosted media index generation failed.'}
-        $patchMetadata=python (Join-Path $PSScriptRoot 'prepare-core-patch.py') $coreArchive $release $build.version (Join-Path $staging 'hosted-core')
+        $maps=Join-Path $staging 'patch-maps'
+        $patchMetadata=python (Join-Path $PSScriptRoot 'prepare-core-patch.py') $coreArchive $release $build.version (Join-Path $staging 'hosted-core') --maps $maps
         if($LASTEXITCODE -ne 0){throw 'Differential update generation or round-trip verification failed.'}
         $patches=@($patchMetadata | ConvertFrom-Json | ForEach-Object {$_} | Where-Object {$_.patch} | Sort-Object base -Unique)
         foreach($patch in $patches){
@@ -181,12 +182,17 @@ try {
             ('#define InstalledCoreIndex "{0}"' -f $installedIndex)
         )
         if($patches.Count){
+            Add-Content -LiteralPath $metadata -Encoding Ascii -Value ('#define PatchMaps "{0}"' -f $maps)
             $targets=@($patches.target | Sort-Object -Unique)
             if($targets.Count -ne 1){throw 'Differential updates must reconstruct the same verified core.'}
             Add-Content -LiteralPath $metadata -Encoding Ascii -Value ('#define PatchedCoreHash "{0}"' -f $targets[0])
         }
         & $compilerPath '/Q' "/O$download" "/DProjectRoot=$root" "/DAppVersion=$($build.version)" "/DPayloadMetadata=$metadata" (Join-Path $PSScriptRoot 'holodori-setup.iss')
         if($LASTEXITCODE -ne 0){throw 'Download Setup compilation failed.'}
+        foreach($patch in $patches){
+            Remove-Item -LiteralPath (Join-Path $maps "core-$($patch.base).patch.map")
+        }
+        [IO.Directory]::Delete($maps)
         if((Get-Item -LiteralPath (Join-Path $download $setupName)).Length -gt 32MB){
             throw 'The download Setup exceeds the installed updater size limit.'
         }

@@ -12,7 +12,7 @@ export function nextGameOptimizerSongRelease(resources, now = Date.now()) {
 }
 
 /** Project a verified chart into the coarse scoring representation used to rank proposals. */
-function compactChart(pack, summary, song, pcDenominator) {
+function compactChart(pack, summary, song, pcDenominator, fallbackChart) {
   const mobile = decodeOptimizerChart(pack, summary.key, 'mobile');
   const pc = decodeOptimizerChart(pack, summary.key, 'pc');
   const {duration:seconds, difficultyLevel:level, total_notes:notes, eventTimesMicroseconds:times} = mobile;
@@ -32,11 +32,13 @@ function compactChart(pack, summary, song, pcDenominator) {
     countCurve.push(count);
   }
   return {type:summary.difficulty, level, notes, seconds, slots:mobile.special_points, curve, countCurve,
-    coefficient:1+song.scoreCoefficientPermil*(level-5)/1000, scoreMult, gameOnly:true,
+    coefficient:1+song.scoreCoefficientPermil*(level-5)/1000, scoreMult,
+    ...(fallbackChart?{fallbackChart}:{gameOnly:true}),
     ...(pcDenominator?{scoreMultPc:pcCombo.at(-1)/(1000*(pcAwardedWeight+pcDenominator.inactiveHoldRelayCount*100)),pcCurve}:{})};
 }
 
-/** Keep captured website rows for fallback and add released, verified Mobile chart proposals. */
+/** Reconcile released charts before either solver selects candidates. Preserve the
+ * original curves separately for a whole-run fallback, including in worker shards. */
 export function overlayGameOptimizerSongs(reference, resources, now = Date.now()) {
   if (!resources?.revision) return reference;
   const songs = new Map(reference.songs.filter(song=>
@@ -51,14 +53,21 @@ export function overlayGameOptimizerSongs(reference, resources, now = Date.now()
     if (group?.length !== comboCurve.length || !group.every(({comboCountFrom,scoreUpPermil},index)=>
       comboCountFrom===comboCurve[index][0]&&scoreUpPermil===comboCurve[index][1])) continue;
     const existing = songs.get(row.id);
-    const occupied = new Set(existing?.difficulties.filter(chart=>chart.seconds>0).map(chart=>chart.type));
-    const additions = row.charts.filter(chart=>!occupied.has(chart.difficulty))
-      .map(chart=>compactChart(resources.pack,chart,song,pcSupported?resources.denominators.get(chart.key):null)).filter(Boolean);
+    const current = new Map(existing?.difficulties.filter(chart=>chart.seconds>0).map(chart=>[chart.type,chart]));
+    const additions = [];
     const chartCoefficients=new Map();
     for(const summary of row.charts){
       const entry=resources.denominators.get(summary.key);
-      if(entry?.chartScoreCoefficientPermyriad!=null)
-        chartCoefficients.set(summary.difficulty,{level:entry.difficultyLevel,notes:entry.scoringEvents,
+      if(!entry)continue;
+      const prior=current.get(summary.difficulty);
+      // Replace the entire projection, not just the fields checked for coverage.
+      if(!prior||prior.level!==summary.difficultyLevel||prior.notes!==summary.totalNotes){
+        const fallback=prior?.gameOnly?undefined:prior?.fallbackChart??prior;
+        const projected=compactChart(resources.pack,summary,song,pcSupported?entry:null,fallback);
+        if(projected)additions.push(projected);
+      }
+      if(entry.chartScoreCoefficientPermyriad!=null)
+        chartCoefficients.set(summary.difficulty,{level:summary.difficultyLevel,notes:summary.totalNotes,
           value:(1+song.scoreCoefficientPermil*(entry.difficultyLevel-5)/1000)*entry.chartScoreCoefficientPermyriad/10000});
     }
     const addedKinds = new Set(additions.map(chart=>chart.type));

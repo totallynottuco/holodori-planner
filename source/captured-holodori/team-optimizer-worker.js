@@ -3,7 +3,8 @@ import {cardFitIndex} from './optimizer-card-fit';
 import {collectBoardFinalists,hasBoardBonusTargets,loadReferenceData,measuredMemoryEffect,mergeReferenceResults,prepareReferenceSearch,referenceEventPointBase,referenceEventPoints,runReferenceJob,unresolvedBoardEntries} from './reference-team-solver';
 import {optimizeReferenceBoards} from './reference-board-search';
 import {finishRatingRow,forecastRating,referenceRatingCandidates,searchReferenceRating,shortlistRatingLeaders} from './reference-holomem-rating';
-import {createReferenceScoreContext,evaluateReferenceTeam,referenceMobileEffectWarnings,referencePowerUpBonus,referenceRangeCharts,referenceTeamScoreBonus,referenceUnitScore,updateReferenceCardEntry,withReferenceChart} from './reference-rating-math';
+import {createReferenceScoreContext,evaluateReferenceTeam,referenceMobileEffectWarnings,referencePowerUpBonus,referenceRangeCharts,referenceTeamScoreBonus,referenceUnitScore,referenceUnitSkillInputs,updateReferenceCardEntry,withReferenceChart} from './reference-rating-math';
+import {activationRateTable} from './activation-rate-table';
 import {compareUnitScore,evaluateUnitScore,finalizeUnitScoreOrders,resultFormationReader,searchUnitScore,unitScoreContext} from './unit-score-search';
 import {boardPointsAtRank,boardReachability,improveUnitScoreBoards} from './unit-score-board-search';
 import {optimizerPack,verifyOptimizerPack} from './optimizer-catalog-data';
@@ -129,20 +130,23 @@ const pcData=new WeakMap();
 function withPcCharts(data){
   if(!pcData.has(data)){
     const songs=data.songs.flatMap(song=>{
-      if(!song.difficulties.some(chart=>chart.gameOnly||chart.pcCoefficient!=null))return [song];
-      const difficulties=song.difficulties.filter(chart=>!chart.gameOnly||chart.pcCurve).map(chart=>({
-        ...chart,coefficient:chart.pcCoefficient??chart.coefficient,...(chart.gameOnly?{curve:chart.pcCurve}:{})}));
+      if(!song.difficulties.some(chart=>chart.gameOnly||chart.fallbackChart||chart.pcCoefficient!=null))return [song];
+      const difficulties=song.difficulties.filter(chart=>!chart.gameOnly||chart.pcCurve).map(chart=>{
+        if(chart.fallbackChart&&!chart.pcCurve)chart=chart.fallbackChart;
+        return {...chart,coefficient:chart.pcCoefficient??chart.coefficient,...(chart.pcCurve?{curve:chart.pcCurve}:{})};
+      });
       return difficulties.length?[{...song,difficulties}]:[];
     });
     pcData.set(data,{...data,songs});
   }
   return pcData.get(data);
 }
-function withoutGameOnlyCharts(data){
+function withReferenceCharts(data){
   if(!websiteData.has(data)){
     const available=data.songs.flatMap(song=>{
-      const difficulties=song.difficulties.filter(chart=>!chart.gameOnly);
-      return difficulties.length===song.difficulties.length?[song]:difficulties.length?[{...song,difficulties}]:[];
+      if(!song.difficulties.some(chart=>chart.gameOnly||chart.fallbackChart))return [song];
+      const difficulties=song.difficulties.filter(chart=>!chart.gameOnly).map(chart=>chart.fallbackChart??chart);
+      return difficulties.length?[{...song,difficulties}]:[];
     });
     websiteData.set(data,available.length===data.songs.length&&available.every((song,index)=>song===data.songs[index])?
       data:{...data,songs:available});
@@ -197,9 +201,9 @@ async function loadEvents() {
 }
 let selectionKey,selectionData;
 async function dataFor({eventId,eventChapter,eventPoints,memoryEffect,websiteSongsOnly,pcGameCharts}) {
-  if(shardCatalog)return websiteSongsOnly?withoutGameOnlyCharts(shardCatalog):pcGameCharts?withPcCharts(shardCatalog):shardCatalog;
+  if(shardCatalog)return websiteSongsOnly?withReferenceCharts(shardCatalog):pcGameCharts?withPcCharts(shardCatalog):shardCatalog;
   const active=await activeData();
-  const data=websiteSongsOnly?withoutGameOnlyCharts(active):pcGameCharts?withPcCharts(active):active;
+  const data=websiteSongsOnly?withReferenceCharts(active):pcGameCharts?withPcCharts(active):active;
   if(!eventId&&memoryEffect===undefined)return data;
   const key=JSON.stringify([sourceKey(source),eventId,eventChapter,eventPoints,memoryEffect,websiteSongsOnly,pcGameCharts]);
   if(selectionKey===key)return selectionData;
@@ -268,7 +272,13 @@ async function runJobs(jobs,selection,onProgress,ports,completionOrder=false) {
         onProgress(++done,jobs.length,done/jobs.length);
       }
     }
-    await Promise.all([runLane(),...lanes.map(port=>runLane(port))]);
+    // Keep one more independent Board job in flight while this worker
+    // waits for GPU readback. Each dispatch owns its buffers until unmap.
+    // Keep the original job index for stable score and effort tiebreaks.
+    const overlap=jobs.length>lanes.length+1&&jobs.every(job=>job.operation==='_hd_plan');
+    const pending=[runLane(),...lanes.map(port=>runLane(port))];
+    if(overlap)pending.push(runLane());
+    await Promise.all(pending);
     return results;
   }
   const count=jobs.length,responses=new Array(count),fractions=new Array(count).fill(0);
@@ -576,6 +586,15 @@ function missingSteamCoverage(error){
 }
 const pcEstimateNotice='PC estimate used because verified scoring is incomplete for this setup.';
 
+// Only describe the final lineup. A proposal from a previous pass says
+// nothing about which bonuses are present in the displayed result.
+function modifierNotes(...scores){
+  const effects=new Set(scores.flatMap(score=>score?.estimatedModifiers??[]));
+  const notes=effects.delete('Board song bonus')?['Board song bonus uses the in-game display. Server rounding may differ.']:[];
+  if(effects.size)notes.push('Estimated by adding permanent bonuses for '+[...effects].join(', ')+'.');
+  return notes;
+}
+
 function mobileCoverageMessage(error){
   const reasons=(error.message??String(error)).split('; ');
   const effects=new Set();
@@ -601,7 +620,7 @@ async function replanChartNeighbors(data,payload,rows,selection,ports,progress=(
   const {options,boardOpt,account}=payload;
   if(!rows.length||!boardOpt?.branches?.length||options.goal==='next'||options.scoringMode!=='chart'||
     options.lbCharts?.length)return [];
-  const trials=chartNeighbors(data,payload,rows[0]);
+  const trials=chartNeighbors(data,payload,rows[0],rows);
   if(!trials.length)return [];
   const gpu=gpuSearches.get(selection);
   let ranked;
@@ -628,8 +647,11 @@ async function resetFreeRatingPlans(data,payload,rows,selection,ports){
   const paid=rows.filter(row=>row.plan?.resetCount>0);
   if(!paid.length||payload.boardOpt?.ignoreExisting||hasBoardBonusTargets(payload.boardOpt))return [];
   const cards=new Map(data.cards.map(card=>[card.id,card]));
-  const jobs=paid.map(row=>fixedBoardJob({...payload,account:{...payload.account,owned:finalistRoster(payload,row,cards)},
-    boardOpt:{...payload.boardOpt,maxResets:0}},row,false));
+  const jobs=paid.map(row=>{
+    const owned=finalistRoster(payload,row,cards);
+    const account=owned===payload.account.owned?payload.account:{...payload.account,owned};
+    return fixedBoardJob({...payload,account,boardOpt:{...payload.boardOpt,maxResets:0}},row,false);
+  });
   const responses=await runJobs(jobs,selection,()=>{},ports);
   return paid.flatMap((row,index)=>{
     const current={...row,plan:undefined,boards:undefined};
@@ -658,14 +680,24 @@ function mobileSearchRows(data,payload,cards,baseAccount) {
   const {options}=payload;
   const next=options.goal==='next';
   const context=createReferenceScoreContext(data,baseAccount.owned,baseAccount.boards,baseAccount.ranks,options,baseAccount.dreamRank);
+  // Consecutive slot permutations share the same roster and funded layout.
+  let last;
   const evaluate=(row,plan,chartOptions=options)=>{
     const activePlan=plan??row.plan;
-    const scores=next||activePlan||row.boards||chartOptions!==options?createFinalistContext(data,payload,row,cards,chartOptions,
-      activePlan?.saves??row.boards??baseAccount.boards,activePlan?.ranks??baseAccount.ranks):context;
+    const boards=activePlan?.saves??row.boards??baseAccount.boards;
+    const ranks=activePlan?.ranks??baseAccount.ranks;
+    let scores=context;
+    if(next||boards!==baseAccount.boards||ranks!==baseAccount.ranks||chartOptions!==options){
+      const upgrade=next?nextScenarioKey(row):null;
+      if(!last||last.boards!==boards||last.ranks!==ranks||last.options!==chartOptions||last.upgrade!==upgrade){
+        last={boards,ranks,options:chartOptions,upgrade,scores:createFinalistContext(data,payload,row,cards,chartOptions,boards,ranks)};
+      }
+      scores=last.scores;
+    }
     return evaluateReferenceTeam(scores,row.order.map(id=>cards.get(id)),row.outfitId,row.leaderChar);
   };
   return {evaluate,roster:next?[]:mobileRoster(data,baseAccount,context,options),
-    outfits:next||options.pc?[]:eligibleTeamOutfits(data,{account:baseAccount,options}),scenarioKey:next?nextScenarioKey:undefined};
+    outfits:next?[]:eligibleTeamOutfits(data,{account:baseAccount,options}),scenarioKey:next?nextScenarioKey:undefined};
 }
 
 const rangeResources=async()=> (await import('./team-optimizer-resources')).loadOptimizerResources(source?.mobile);
@@ -733,10 +765,13 @@ async function runChallengeSearch(data,payload,input,selection,ports,progress){
     compute:{backend:useGpu?'gpu':'cpu'},evaluated:choices.length};
 }
 
-function finalizeMobileSetup(data,payload,seed,resources){
+// The proposal engines need not agree on intermediate skill rounding. Replay
+// every finalist with one timeline before ranking, previewing or saving it.
+function finalizeReferenceSetup(data,payload,seed,resources){
   const {options,account}=payload;
   const cards=new Map(data.cards.map(card=>[card.id,card]));
-  const charts=options.scoringMode==='generic'?referenceRangeCharts(data,options):null;
+  // PC range estimates use the same aggregate scenarios as saved PC lineups.
+  const charts=!options.pc&&options.scoringMode==='generic'?referenceRangeCharts(data,options):null;
   const context=createFinalistContext(data,payload,seed,cards);
   const evaluate=mobileChartEvaluator(context,charts,resources);
   let best;
@@ -769,7 +804,7 @@ async function finishBoardTask(data,{query,row,kind}){
     verify=(trial,ctx)=>finishRatingRow(data,query,cards,trial,ctx);
   }else if(kind==='chart'||kind==='range'){
     const resources=kind==='range'?await rangeResources():null;
-    verify=trial=>finalizeMobileSetup(data,query,trial,resources);
+    verify=trial=>finalizeReferenceSetup(data,query,trial,resources);
   }
   return refineBoardRows(data,query,[row],{verify})[0];
 }
@@ -815,16 +850,21 @@ async function finishBoardGroups(data,selection,ports,groups,kind,report){
   if(split)kind='range-plans';
   const tasks=groups.flatMap(({query,rows},group)=>rows.map((row,index)=>({query,row,kind,group,index})));
   const output=groups.map(()=>[]);
+  const shared=kind==='rating'&&gpuSearches.get(selection)?.finishRating;
   let next=0,done=0;
   async function lane(port){
     while(next<tasks.length){
       const task=tasks[next++];
-      const row=port?await sendJob(port,{type:'finish-board',selection,task},()=>{}):await finishBoardTask(data,task);
+      const row=shared?await shared(task.query,task.row):
+        port?await sendJob(port,{type:'finish-board',selection,task},()=>{}):await finishBoardTask(data,task);
       output[task.group][task.index]=row;
       report?.(++done,tasks.length,split ? .2*done/tasks.length : undefined);
     }
   }
-  const pool=ports.slice(0,tasks.length);
+  // A shared GPU search has no dedicated shard ports. Send independent
+  // finalist checks through its bounded pool so one leader's trades cannot
+  // stall the device requests of every other leader.
+  const pool=shared?Array(tasks.length).fill(null):ports.slice(0,tasks.length);
   // Keep the coordinator free to report live progress on larger CPU pools.
   if(pool.length<=2&&pool.length<tasks.length)pool.push(null);
   await Promise.all(pool.map(lane));
@@ -842,8 +882,8 @@ async function finalizeReferenceOrders(data,payload,ranked,progress,ports,select
     while(next<finalists.length){
       const i=next++,seed=finalists[i];
       results[i]=port?await sendJob(port,{type:'range-finalist',selection,payload,seed},()=>{}):
-        finalizeMobileSetup(data,payload,seed,resources);
-      progress(++done,finalists.length,done/finalists.length,'Checking all 120 Mobile slot orders');
+        finalizeReferenceSetup(data,payload,seed,resources);
+      progress(++done,finalists.length,done/finalists.length,options.pc?'Checking PC slot orders':'Checking all 120 Mobile slot orders');
       if(!port&&perNote&&ports.length&&next<finalists.length)await new Promise(resolve=>setTimeout(resolve,0));
     }
   }
@@ -890,23 +930,26 @@ function mobileFinalists(payload,selection,ports,cards,evaluate){
   };
 }
 
-async function prepareMobileRating(data,payload,input,charts,selection,ports,onUnverified) {
+async function prepareMobileRating(data,payload,input,charts,selection,ports) {
   const {boardOpt}=payload;
   const account={...payload.account,boards:boardPlanningBaseline(payload.account.boards,boardOpt)};
   if(unresolvedBoardEntries(data,account.boards))throw new MobileCoverageError('Some Board entries are unavailable.');
   const engine=await reviewedEngine(data,{...payload,account,options:{...payload.options,scoringMode:'chart'}},
     input,charts,'Some eligible Holomem Rating charts are outside the reviewed Mobile chart pack.');
   const cards=new Map(data.cards.map(card=>[card.id,card]));
-  const score=(row,keys,averageOnly)=>{
-    try {
-      return engine.scoreCharts(mobileTeam(row,payload,cards),keys,averageOnly);
-    }catch(error){throw new MobileCoverageError(error.message,{cause:error});}
+  const covered=fn=>(...args)=>{
+    try{return fn(...args);}
+    catch(error){throw new MobileCoverageError(error.message,{cause:error});}
   };
+  const score=covered((row,keys,averageOnly)=>engine.scoreCharts(mobileTeam(row,payload,cards),keys,averageOnly));
+  const orders=covered((seed,keys)=>covered(engine.orderScorer(mobileTeam(seed,payload,cards),keys)));
   return {
-    engine,score,team:row=>mobileTeam(row,payload,cards),
+    engine,score,orders,team:row=>mobileTeam(row,payload,cards),
     async search(query,progress,keys,{optimize,summarize,compareScores}){
       const {options}=query;
       const next=options.goal==='next';
+      const issue=!next&&engine.startingBoardIssue(keys);
+      if(issue)throw new MobileCoverageError(issue);
       const seed={...query,reviewedFinals:true,account:next?query.account:account,boardOpt:next?query.boardOpt:null,limits:{...query.limits,jointBoards:false},
         options:{...options,topN:Math.max(12,options.topN*2)}};
       const boundary=next ? .78 : optimize ? .32 : .57;
@@ -915,16 +958,18 @@ async function prepareMobileRating(data,payload,input,charts,selection,ports,onU
       const gpuSearch=gpuSearches.get(selection);
       if(gpuSearch)responses[0].results=await gpuSearch.rankResults(seed,responses[0].results??[]);
       const {evaluate,roster,outfits,scenarioKey}=mobileSearchRows(data,query,cards,account);
+      const summarizeScores=scores=>summarize?summarize(scores):{...scores[0],chartKey:keys[0]};
       const result=await searchReviewedMobile(responses,{
-        options,roster,outfits,chartCount:keys.length,memberOf:id=>cards.get(id)?.characterId,progress,scenarioKey,onUnverified,
+        options,roster,outfits,chartCount:keys.length,memberOf:id=>cards.get(id)?.characterId,progress,scenarioKey,
         planRows:optimize&&!next?mobileBoardPlans(query,selection,progress,ports):null,
         replanNeighbors:rows=>replanChartNeighbors(data,query,rows,selection,ports),
         deepen:mobileFinalists({...query,boardOpt:optimize||next?query.boardOpt:null},selection,ports,cards,evaluate),
         keepBoardBonuses:hasBoardBonusTargets(query.boardOpt),compareScores,
         resetFreePlans:optimize?rows=>resetFreeRatingPlans(data,query,rows,selection,ports):undefined,
-        score:row=>{
-          const scores=score(row,keys);
-          return summarize?summarize(scores):{...scores[0],chartKey:keys[0]};
+        score:row=>summarizeScores(score(row,keys)),
+        scoreOrders:seed=>{
+          const scoreOrder=orders(seed,keys);
+          return row=>summarizeScores(scoreOrder(row.order));
         },
         buildRow:evaluate,
       });
@@ -942,6 +987,17 @@ async function prepareMobileRating(data,payload,input,charts,selection,ports,onU
   };
 }
 
+function reviewedOrders(engine,payload,cards,event){
+  return (seed,orders)=>{
+    const team=mobileTeam(seed,payload,cards);
+    const scores=engine.scoreOrders(team,orders);
+    return row=>{
+      const modeled=scores.get(row.order);
+      return event?event.score(row,modeled,team.entries):modeled;
+    };
+  };
+}
+
 async function reviewedNextBaseline(data,payload,account,cards,engine,selection,progress,ports,chartCount) {
   const focusCardIds=payload.extras.nextDeck??[];
   const options={...payload.options,goal:focusCardIds.length?'holomem':'best',focusCardIds,topN:1};
@@ -952,7 +1008,7 @@ async function reviewedNextBaseline(data,payload,account,cards,engine,selection,
   const {evaluate,roster,outfits}=mobileSearchRows(data,query,cards,account);
   const result=await searchReviewedMobile(responses,{
     options,roster,outfits,chartCount,memberOf:id=>cards.get(id)?.characterId,progress:baselineProgress,
-    score:row=>engine.score(mobileTeam(row,query,cards)),buildRow:evaluate,
+    score:row=>engine.score(mobileTeam(row,query,cards)),scoreOrders:reviewedOrders(engine,query,cards),buildRow:evaluate,
     replanNeighbors:rows=>replanChartNeighbors(data,query,rows,selection,ports),
     planRows:payload.boardOpt?mobileBoardPlans(query,selection,baselineProgress,ports):null,
     deepen:mobileFinalists(query,selection,ports,cards,evaluate),
@@ -976,14 +1032,16 @@ function reviewedResultScores(row){
 function reviewBoardLayout(payload,cards,engine,event){
   return (row,context)=>{
     const team=mobileTeam(row,payload,cards);
-    const modeled=engine.score(team);
+    let modeled;
+    try{modeled=engine.score(team);}
+    catch(error){throw new MobileCoverageError(error.message,{cause:error});}
     const reviewedScore=event?event.score(row,modeled,team.entries):modeled;
     const score=evaluateReferenceTeam(context,row.order.map(id=>cards.get(id)),row.outfitId,row.leaderChar);
     return {...row,...score,reviewedScore,plan:{...row.plan,after:{...row.plan.after,...score,reviewedScore}}};
   };
 }
 
-async function runReviewedMobile(data,payload,input,selection,progress,ports,onUnverified) {
+async function runReviewedMobile(data,payload,input,selection,progress,ports) {
   const {options,boardOpt}=payload;
   const account={...payload.account,boards:boardPlanningBaseline(payload.account.boards,boardOpt)};
   if(unresolvedBoardEntries(data,account.boards))throw new MobileCoverageError('Some Board entries are unavailable.');
@@ -996,6 +1054,8 @@ async function runReviewedMobile(data,payload,input,selection,progress,ports,onU
     'This chart is outside the reviewed Mobile chart pack.');
   const cards=new Map(data.cards.map(card=>[card.id,card]));
   const event=await reviewedEventScoring(data,payload,input,cards,selection);
+  const issue=options.goal!=='next'&&engine.startingBoardIssue();
+  if(issue)throw new MobileCoverageError(issue);
   const result=await searchLeaderTeams(data,payload,progress,search);
   if(result&&!anySong){
     result.results=result.results.map((team,reviewIndex)=>({...team,reviewIndex}));
@@ -1018,7 +1078,8 @@ async function runReviewedMobile(data,payload,input,selection,progress,ports,onU
     const planRows=boardOpt&&!next?mobileBoardPlans(payload,selection,progress,ports):null;
     const result=await searchReviewedMobile(responses,{
       options,roster,outfits,chartCount:charts.length,memberOf:id=>cards.get(id)?.characterId,progress,planRows,
-      rankScore:event?.rankScore,scenarioKey,onUnverified,
+      rankScore:event?.rankScore,scenarioKey,
+      scoreOrders:reviewedOrders(engine,payload,cards,event),
       replanNeighbors:rows=>replanChartNeighbors(data,payload,rows,selection,ports),
       deepen:mobileFinalists(payload,selection,ports,cards,evaluate),
       keepBoardBonuses:hasBoardBonusTargets(boardOpt),
@@ -1149,8 +1210,8 @@ function teamsForUi(data,rows,payload,charts) {
     ...(row.plan&&data.boardLimits?.songBonus>0&&(charts?.length===1||
       !charts&&!row.ratingSongs&&payload.options.scoringMode==='chart'&&payload.boardOpt?.objective!=='unitScore')?
       {boardSongCap:data.boardLimits.songBonus}:{}),
-    ...(row.reviewedScore&&!payload.options.pc?{effectWarnings:referenceMobileEffectWarnings(
-      createFinalistContext(data,payload,row,cards),row.order.map(id=>cards.get(id)),row.outfitId,row.leaderChar,{reviewed:true})}:{}),
+    ...(row.reviewedScore?{effectWarnings:[...modifierNotes(row.reviewedScore),...referenceMobileEffectWarnings(
+      createFinalistContext(data,payload,row,cards),row.order.map(id=>cards.get(id)),row.outfitId,row.leaderChar,{reviewed:true})]}:{}),
     outfitName:data.costumes[row.outfitId]?.name??row.outfitId,
     outfitDescription:data.costumes[row.outfitId]?.description,
     lineup:row.order.map(id=>{
@@ -1200,6 +1261,25 @@ async function loadPreviewChartData(key, pc) {
     slots:row[14].map(time=>time==null?null:time/1e6),countCurve:[],weightCurve:[],active:[],special:[]};
 }
 
+// Read the same formation and recipient order as the compact scorer. These
+// inputs omit conditional song effects, so don't project them as zero.
+function compactActivationRates(context,order,outfit,leader){
+  if(context.songEffects?.some(effect=>effect.kind==='activeChance'))return null;
+  const {members}=referenceUnitSkillInputs(context,order,outfit,leader);
+  const passiveIds=order.filter(card=>{
+    const skill=card.passive;
+    const level=skill?.levels?.[skill.bloomUnlock&&context.entry.get(card.id)?.bloom>=skill.bloomUnlock?skill.levels.length-1:0];
+    return level&&[level,...(level.additionalEffects??[])].some(effect=>effect.stat==='activeChance');
+  }).map(card=>card.id);
+  const nodes=context.data.boards[leader]?.filter(node=>node.kind==='activeChance'&&node.targetType==='ALL'&&
+    node.charTrigger==='SET_LIVE_LEADER'&&!node.songTrigger);
+  const equipped=context.ranks[leader]!==undefined&&context.boardLeader.get(leader)?.activeChanceAll;
+  const board=passiveIds.length&&nodes?.length===1?{id:nodes[0].id,value:equipped||nodes[0].value,equipped:!!equipped}:undefined;
+  return activationRateTable(!context.options.pc,members.map((member,i)=>({
+    id:order[i].id,base:member.cooldown>0?Math.round(member.prob):null,passive:member.passiveChance,permanent:member.probUp,
+  })),passiveIds,board);
+}
+
 async function resultPreview({data,payload,input,previewData},team,chartKey,pc=payload.options.pc,stream=false) {
   const stage=team.challengeStageId?await requireChallengeStage(team.challengeStageId,await rangeResources()):null;
   if(stage){
@@ -1207,7 +1287,12 @@ async function resultPreview({data,payload,input,previewData},team,chartKey,pc=p
     chartKey||=primary.songId+'_'+primary.difficulty;
     if(pc||!stage.songIds.includes(chartKey.split('_')[0]))throw Error('Choose a Mobile chart from this Challenge Live stage.');
   }
-  if(chartKey&&previewData)data=previewData;
+  // A fallback result must replay its original projection. Still allow preview
+  // of a game-only song or switching to the other platform from that result.
+  if(chartKey&&previewData){
+    const [songId,difficulty]=chartKey.split('_');
+    if(pc||payload.options.pc||!selectedChart(data,{songId,difficulty}))data=previewData;
+  }
   if(pc)data=withPcCharts(data);
   const {account,options}=payload;
   const order=team.cardIds.map(id=>data.cards.find(card=>card.id===id));
@@ -1226,6 +1311,13 @@ async function resultPreview({data,payload,input,previewData},team,chartKey,pc=p
         unit:rankFor(data.deckRanks,unitScore)}};
   };
   const overall=summarize(context);
+  if(input.objective==='unitScore'&&!chartKey){
+    // A formation has no song or temporary SP windows. Keep the isolated
+    // passive comparison without running an unrelated Any Song projection.
+    const rates=compactActivationRates(context,order,outfit,leader);
+    const report={overall,...(rates?.passiveIds.length?{activationComparison:rates}:{})};
+    return stream?{report}:report;
+  }
   const [songId,difficulty]=chartKey?.split('_')??[];
   const song=data.songs.find(row=>row.id===songId);
   const chart=song?.difficulties.find(row=>row.type===difficulty&&row.seconds>0);
@@ -1245,10 +1337,10 @@ async function resultPreview({data,payload,input,previewData},team,chartKey,pc=p
           input,charts,'The selected range is outside reviewed Mobile coverage.');
         const score=engine.score({...team,order:team.cardIds});
         return {report:{overall,score:score.average,maxScore:score.maximum,backend:'reviewed-mobile',
-          effectWarnings:referenceMobileEffectWarnings(generic,order,outfit,leader,{reviewed:true})}};
+          effectWarnings:[...modifierNotes(score),...referenceMobileEffectWarnings(generic,order,outfit,leader,{reviewed:true})]}};
       }catch(error){
         effectWarnings.push(mobileCoverageMessage(error));
-        if(!team.rangeCoverage)range=range.filter(({chart})=>!chart.gameOnly);
+        if(!team.rangeCoverage)range=referenceRangeCharts(withReferenceCharts(data),options);
       }
     }
     const {score,maxScore,rangeCoverage}=mobileChartEvaluator(generic,range,team.rangeCoverage?await rangeResources():null)(order,outfit,leader);
@@ -1277,11 +1369,6 @@ async function resultPreview({data,payload,input,previewData},team,chartKey,pc=p
       coverageMessage=pc?pcEstimateNotice:mobileCoverageMessage(error);
       activationComparison=error.activationComparison;
     }
-  }else if(!stage&&!pc&&input?.reviewedMobile!==false){
-    // A whole-search fallback can still have signed formation data for this song.
-    const engine=await reviewedEngine(data,{...payload,options:{...options,pc},account:{...account,owned,boards,ranks}},input,
-      [{key:chartKey,level:chart.level,notes:chart.notes}],'Chart unavailable').catch(()=>null);
-    if(engine)try{activationComparison=engine.activationRates({...team,order:team.cardIds},chartKey);}catch(error){coverageMessage=mobileCoverageMessage(error);}
   }
   let score,maxScore,backend,sampler;
   const projected=!model&&!pc&&team.rangeCoverage&&
@@ -1328,8 +1415,9 @@ async function resultPreview({data,payload,input,previewData},team,chartKey,pc=p
   }
   const report={overall,thisSong,chart:{...chartInfo,averageScore:score,maxScore},score,maxScore,backend,
     ...(stage?{challengeBonusPermil:challengeBonusPermil(stage,order),challengeUnitBonus:overall.challengeUnitBonus}:{}),
-    activationComparison:model?.activationComparison??activationComparison,
-    effectWarnings:pc?[]:[...new Set([coverageMessage,...referenceMobileEffectWarnings(chartContext,order,outfit,leader,{reviewed:!!model})].filter(Boolean))],...event};
+    activationComparison:model?.activationComparison??compactActivationRates(chartContext,order,outfit,leader),
+    effectWarnings:[...new Set([coverageMessage,...modifierNotes(model),...referenceMobileEffectWarnings(
+      chartContext,order,outfit,leader,{reviewed:!!model})].filter(Boolean))],...event};
   return stream?{report,sampler}:report;
 }
 
@@ -1475,8 +1563,9 @@ async function prepareFixedLineup(saved,input) {
   const gameOnly=selected.some(({chart})=>chart.gameOnly);
   const noteResources=!saved.pc&&!saved.charts.length&&saved.objective==='score'&&input.reviewedMobile!==false&&
     !input.preferWebsiteMobile?await rangeResources():null;
-  const referenceData=saved.pc||noteResources?jobData:withoutGameOnlyCharts(jobData);
-  const referenceCharts=saved.pc||noteResources?selected:selected.filter(({chart})=>!chart.gameOnly);
+  const referenceData=saved.pc||noteResources?jobData:withReferenceCharts(jobData);
+  const referenceCharts=referenceData===jobData?selected:selected.filter(({chart})=>!chart.gameOnly)
+    .map(({song,chart})=>({song,chart:chart.fallbackChart??chart}));
   const seconds=options.eventPoints?await eventSongSeconds(jobData,options):0;
   const contexts=new Map();
   const ratingContexts=new WeakMap();
@@ -1524,15 +1613,21 @@ async function prepareFixedLineup(saved,input) {
   const unitScore=lineup=>evaluateUnitScore(contextFor(lineup,true),order,saved.outfitId,saved.leaderChar).displayUnitScore;
   function reference(lineup,includeUnit=false){
     const unit=unitMode||includeUnit?{displayUnitScore:unitScore(lineup)}:{};
-    if(unitMode)return {...unit,effectWarnings:referenceMobileEffectWarnings(contextFor(lineup,true),order,saved.outfitId,saved.leaderChar)};
+    if(unitMode){
+      const context=contextFor(lineup,true);
+      const rates=includeUnit&&compactActivationRates(context,order,saved.outfitId,saved.leaderChar);
+      return {...unit,...(rates&&rates.passiveIds.length?{activationComparison:rates}:{}),
+        effectWarnings:referenceMobileEffectWarnings(context,order,saved.outfitId,saved.leaderChar)};
+    }
     if(saved.charts.length&&gameOnly&&!saved.pc)throw Error(gameChartCoverageError);
     if(!referenceCharts.length)throw Error(gameChartCoverageError);
     const context=contextFor(lineup,false,true);
+    if(includeUnit&&saved.charts.length===1)unit.activationComparison=compactActivationRates(context,order,saved.outfitId,saved.leaderChar);
     const effectWarnings=saved.pc?[]:referenceMobileEffectWarnings(context,order,saved.outfitId,saved.leaderChar);
     if(ratingMode){
       let charts=ratingContexts.get(context);
       if(!charts){
-        charts=selected.map(({song,chart})=>withReferenceChart(context,song,chart));
+        charts=referenceCharts.map(({song,chart})=>withReferenceChart(context,song,chart));
         ratingContexts.set(context,charts);
       }
       const scores=charts.map(chart=>{
@@ -1557,10 +1652,11 @@ async function prepareFixedLineup(saved,input) {
         const displayUnitScore=unitScore(lineup);
         return {score:row.score,maxScore:row.maxScore,songScore:ordinary.score,songMaxScore:ordinary.maxScore,
           challengeBonusPermil:bonus,displayUnitScore,challengeUnitBonus:challengeUnitBonus(displayUnitScore,bonus),
+          activationComparison:includeUnit?compactActivationRates(context,order,saved.outfitId,saved.leaderChar):null,
           effectWarnings:referenceMobileEffectWarnings(context,order,saved.outfitId,saved.leaderChar)};
       });
     }
-    if(unitMode||(!saved.pc&&(input.reviewedMobile===false||input.preferWebsiteMobile&&!gameOnly)))return null;
+    if(unitMode||input.reviewedMobile===false||(!saved.pc&&input.preferWebsiteMobile&&!gameOnly))return null;
     try{
       const engine=await reviewedEngine(jobData,{...payload,account},input,charts,'The saved charts are outside reviewed Mobile coverage.');
       const event=await reviewedEventScoring(jobData,{...payload,account},input,cards,selection);
@@ -1573,9 +1669,11 @@ async function prepareFixedLineup(saved,input) {
         const unit=includeUnit?{displayUnitScore:unitScore(lineup)}:{};
         if(ratingMode){
           const scores=engine.scoreCharts(team,charts.map(chart=>chart.key),saved.sortBy!=='max',includeUnit&&charts.length===1);
+          effectWarnings.push(...modifierNotes(...scores));
           return {...unit,...ratingResult(scores),activationComparison:scores.length===1?scores[0].activationComparison:null,effectWarnings};
         }
         const modeled=engine.score(team,includeUnit),score=event?event.score(row,modeled,entries):modeled;
+        effectWarnings.push(...modifierNotes(modeled));
         return {...unit,score:score.average,maxScore:score.maximum,eventPointsAvg:score.eventPoints?.eventPointsAvg,
           eventPointsMax:score.eventPoints?.eventPointsMax,activationComparison:modeled.activationComparison,effectWarnings};
       });
@@ -1585,7 +1683,7 @@ async function prepareFixedLineup(saved,input) {
         {activationComparison:error.activationComparison});
       return lineups.map(lineup=>{
         const fallback=reference(lineup,includeUnit);
-        return {...fallback,...(includeUnit?{activationComparison:error.activationComparison}:{}),
+        return {...fallback,
           effectWarnings:[...new Set([saved.pc?pcEstimateNotice:mobileCoverageMessage(error),...fallback.effectWarnings])]};
       });
     }
@@ -1618,6 +1716,11 @@ self.addEventListener('message',async function handleMessage({data:message,ports
         const catalog=JSON.parse(new TextDecoder().decode(bytes));
         const {createGpuTeamOptimizer}=await import('./gpu-team-optimizer');
         const engine=await createGpuTeamOptimizer(catalog,message.selection.objective,queue.ratingDeviceClient(ports[0]));
+        engine.finishRating=async(query,row)=>{
+          const updated=await finishBoardTask(catalog,{query,row,kind:'rating'});
+          // A no-op keeps the original row and its checked difficulties.
+          return updated===row?null:updated;
+        };
         queue.serveRatingLane(ports[1],engine);
       }
       notify('gpu-ready',{});
@@ -1715,7 +1818,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
       notify('shard-result',{response:await finishBoardTask(await dataFor(message.selection),message.task)});
     }else if(message.type==='range-finalist'){
       const data=await dataFor(message.selection);
-      notify('shard-result',{response:finalizeMobileSetup(data,message.payload,message.seed,await rangeResources())});
+      notify('shard-result',{response:finalizeReferenceSetup(data,message.payload,message.seed,await rangeResources())});
     }else if(message.type==='gpu-board-shard'){
       const data=await dataFor(message.selection);
       if(shardGpuData!==data){
@@ -1783,10 +1886,6 @@ self.addEventListener('message',async function handleMessage({data:message,ports
         if(!notices.includes(message))notices.push(message);
         if(!notes.includes(message))notes.push(message);
       };
-      const onUnverified=error=>{
-        const message='Some proposed lineups were omitted. '+(options.pc?steamCoverageMessage(error):mobileCoverageMessage(error));
-        searchNotice(message);
-      };
       if(payload.boardOpt&&!payload.boardOpt.maxBoardPoints&&!payload.boardOpt.ignoreExisting){
         const mismatches=boardBudgetMessages(data,payload.account,input);
         if(mismatches.length)boardWarnings.push(`Board Points do not reconcile for ${mismatches.join(', ')}. Check current ranks and Boards in Progress, and catalog updates in Settings.`);
@@ -1840,13 +1939,13 @@ self.addEventListener('message',async function handleMessage({data:message,ports
           const fastHost=(navigator.hardwareConcurrency||4)>=6&&input.ratingLeaderIds.length>=4;
           const lanes=[1,2,4].includes(input.gpuRatingLanes)?input.gpuRatingLanes:fastHost?4:2;
           return createGpuRatingPool(selection,jobData,lanes,message.gpuHost?(request,ports)=>
-            postMessage({type:'gpu-worker',request},ports):undefined);
+            postMessage({type:'gpu-worker',request},ports):undefined,!!payload.boardOpt);
         }
         const {createGpuTeamOptimizer}=await import('./gpu-team-optimizer');
         return createGpuTeamOptimizer(jobData,input.objective);
       };
       const websiteOnly=async()=>{
-        if(withoutGameOnlyCharts(jobData)===jobData)return;
+        if(withReferenceCharts(jobData)===jobData)return;
         if(!options.pc&&input.objective!=='unitScore'){
           const omitted=input.objective==='holomemLb'
             ?new Set((input.ratingLeaderIds??[options.leaderChar]).flatMap(leader=>referenceRatingCandidates(jobData,input,leader)
@@ -2018,7 +2117,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
           const limit=Math.min(total,requested);
           const batchPayload={...payload,options:{...options,leaderMode:'auto',outfitId:null}};
           const runBatch=async mobile=>{
-            lastPreview={data:jobData,payload:batchPayload,input,previewData};
+            lastPreview={data:jobData,payload:batchPayload,input:mobile?input:{...input,preferWebsiteMobile:true,mobileChartRange:false},previewData};
             lastReview=mobile?{engine:mobile.engine,rows:[]}:null;
             const ratingLeaders=[];
             const concurrency=gpuSearch?.leaderConcurrency??1;
@@ -2036,7 +2135,9 @@ self.addEventListener('message',async function handleMessage({data:message,ports
               };
               let scanned=0;
               progress(0,total,0,'Screening leaders');
-              await eachLeader(finalists,concurrency,async(row,index)=>{
+              // Each scout starts with just one job. Let idle Board lanes
+              // help here without increasing simultaneous full searches.
+              await eachLeader(finalists,gpuSearch?.scoutConcurrency??concurrency,async(row,index)=>{
                 if(row.candidateCharts.length)screened[index]={...row,
                   forecast:await forecastRating(jobData,queryFor(row.leaderId),ratingInput,row.candidateCharts,scout)};
                 progress(++scanned,total,.2*scanned/total,`Screening leaders · ${scanned} of ${total}`);
@@ -2090,7 +2191,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
                 }
               }
               if(charts.size){
-                const mobile=await prepareMobileRating(jobData,batchPayload,input,[...charts.values()],selection,ports,onUnverified);
+                const mobile=await prepareMobileRating(jobData,batchPayload,input,[...charts.values()],selection,ports);
                 await runBatch(mobile);
                 return;
               }
@@ -2109,7 +2210,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
         if(wantsMobileRating){
           try {
             rating=await searchReferenceRating(jobData,payload,ratingInput,{...driver,prepareMobile:async charts=>{
-              mobile=await prepareMobileRating(jobData,payload,input,charts,selection,ports,onUnverified);
+              mobile=await prepareMobileRating(jobData,payload,input,charts,selection,ports);
               return mobile;
             }});
           }catch(error){
@@ -2122,7 +2223,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
         }
         if(!rating){
           await websiteOnly();
-          lastPreview={data:jobData,payload,input,previewData};
+          lastPreview={data:jobData,payload,input:{...input,preferWebsiteMobile:true,mobileChartRange:false},previewData};
           const key=referenceRatingKey(payload,input);
           rating=!gpuSearch&&lastReferenceRating?.key===key?lastReferenceRating.result:
             await searchReferenceRating(jobData,payload,ratingInput,driver);
@@ -2136,7 +2237,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
       }
       if(wantsReviewed){
         try{
-          const mobile=await runReviewedMobile(jobData,payload,input,selection,progress,ports,onUnverified);
+          const mobile=await runReviewedMobile(jobData,payload,input,selection,progress,ports);
           if(mobile){
             if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
             notify('result',{...mobile,scoringModel:options.pc?'steam':'mobile',unresolved,excluded,notes,notices,boardWarnings,compute});
@@ -2159,7 +2260,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
       lastPreview={data:jobData,payload,input:{...input,pcEstimate:options.pc,preferWebsiteMobile:true,mobileChartRange:false},previewData};
       const seconds=options.eventPoints?await eventSongSeconds(jobData,options):null;
       async function referenceFinalists(request,report){
-        const query=options.pc?request:{...request,options:{...request.options,topN:Math.max(6,request.options.topN)}};
+        const query={...request,options:{...request.options,topN:Math.max(6,request.options.topN)}};
         const planning=query.boardOpt&&query.options.goal!=='next';
         const split=planning ? .27 : .72;
         const responses=await solveShards(query,selection,searchStage(report,0,split,query.options.goal==='next'?'Checking upgrades':'Finding teams'),ports);
@@ -2175,13 +2276,12 @@ self.addEventListener('message',async function handleMessage({data:message,ports
           }
         }else if(query.limits.jointBoards)seeds=await runBoard(responses,query,boards);
         else seeds=responses.flatMap(response=>response.results??[]);
-        const rows=options.pc?mergeReferenceResults([{results:seeds}],request.options).results:
-          await finalizeReferenceOrders(jobData,request,seeds,searchStage(report,.73,planning ? .78 : .96,'Checking slot orders'),ports,selection,perNote);
+        const rows=await finalizeReferenceOrders(jobData,request,seeds,searchStage(report,.73,planning ? .78 : .96,'Checking slot orders'),ports,selection,perNote);
         const resources=perNote&&request.boardOpt?await rangeResources():null;
         if(planning)report(0,1,.78,'Testing alternative lineups');
         const alternatives=options.eventPoints||options.pc?[]:await replanChartNeighbors(jobData,request,rows,selection,ports,
           searchStage(report,.78,.87,'Testing alternative lineups'));
-        const checked=alternatives.map(row=>finalizeMobileSetup(jobData,request,row,resources));
+        const checked=alternatives.map(row=>finalizeReferenceSetup(jobData,request,row,resources));
         const combined=rows.concat(checked);
         const trades=searchStage(report,planning ? .87 : .96,.995,'Checking final Boards');
         if(request.boardOpt)trades(0,combined.length,0);
@@ -2189,16 +2289,16 @@ self.addEventListener('message',async function handleMessage({data:message,ports
           (await finishBoardGroups(jobData,selection,ports,[{query:request,rows:combined}],perNote?'range':'chart',trades))[0]:
           refineBoardRows(jobData,request,combined,{
           payout:options.eventPoints?row=>referenceEventPoints(row,seconds,input.liveBoost,input.holoPassport):undefined,
-          verify:options.pc?undefined:row=>finalizeMobileSetup(jobData,request,row,resources),
+          verify:row=>finalizeReferenceSetup(jobData,request,row,resources),
         });
         const winners=checked.length?mergeReferenceResults([{results:refined}],request.options).results:refined;
         return {rows:winners,baseline:merged.baseline,evaluated:responses.length};
       }
       const output=await searchLeaderTeams(jobData,payload,progress,async(payload,progress)=>{
         const {options}=payload;
-        const compareCurrent=!options.pc&&options.goal==='next'&&input.objective==='score';
+        const compareCurrent=options.goal==='next'&&input.objective==='score';
         let {rows,baseline,evaluated}=await referenceFinalists(payload,searchStage(progress,0,compareCurrent ? .66 : 1));
-        if(!options.pc&&options.goal==='next'&&input.objective==='score'&&baseline>0){
+        if(compareCurrent&&baseline>0){
           const focusCardIds=payload.extras.nextDeck??[];
           const current=await referenceFinalists({...payload,limits:{...payload.limits,jointBoards:!!payload.boardOpt},
             options:{...options,cardPool:'owned',goal:focusCardIds.length?'holomem':'best',focusCardIds,topN:1}},

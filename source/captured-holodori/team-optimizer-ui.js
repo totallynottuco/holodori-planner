@@ -2562,16 +2562,22 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       const activationTable=(comparison,team)=>{
         if(!comparison)return null;
         const chance=value=>value==null?'Unverified':formatNumber(value/10,{maximumFractionDigits:1})+'%';
-        const isolated=!comparison.mobile||comparison.isolated;
+        const {isolated,boardId,boardEquipped,passiveIds}=comparison;
+        const passiveNames=passiveIds.map(id=>this.catalog?.cardDetails?.[id]?.member??this.cardName(id));
+        const showBoth=isolated&&(!boardEquipped||comparison.rows.some(row=>row.permanent!==row.both));
         const columns=[
-          ...(comparison.mobile?[['Base','base'],['Equipped lineup','permanent']]:[]),
-          ...(isolated?[['Luna only','lunaOnly'],['R-064 only','boardOnly'],['Both','both']]:[]),
+          ['Base','base'],
+          ...(isolated?[[passiveIds.length>1?'Passives':'Passive','passiveOnly'],[boardId,'boardOnly']]:[]),
+          ...(showBoth?[['Both (est.)','both']]:[]),
+          [passiveIds.length?'Equipped (est.)':'Equipped','permanent'],
         ];
-        return previewNode('table',{class:'holo-team-plan-table'},[
+        return previewNode('div',{style:{overflowX:'auto'}},[previewNode('table',{class:'holo-team-plan-table'},[
           previewNode('caption',{},[
             previewNode('strong',{},'Active skill activation rates'),
-            previewNode('div',{class:'text-sm text-gray-300'},'Rates before temporary skills activate.'+(isolated?(comparison.boardEquipped
-              ?' R-064 uses its equipped value, including Connect.':' R-064 is shown at its base value on the selected leader.') :'')),
+            previewNode('div',{class:'text-sm text-gray-300'},[
+              'Before temporary skills',passiveNames.length?'Estimated recipients for '+passiveNames.join(', '):null,
+              isolated?boardId+(boardEquipped?' equipped':' at base value'):null,
+            ].filter(Boolean).join(' · ')),
           ]),
           previewNode('thead',{},[previewNode('tr',{},['Card in slot order',...columns.map(([label])=>label)]
             .map(label=>previewNode('th',{scope:'col',key:label},label)))]),
@@ -2580,7 +2586,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
               fitButton(team,index,this.cardName(row.id),'holo-fit-name'):this.cardName(row.id)]),
             ...columns.map(([,key])=>previewNode('td',{key},chance(row[key]))),
           ]))),
-        ]);
+        ])]);
       };
       const effectWarnings=warnings=>warnings?.length?details('Score estimate details',[
         h('ul',{class:'holo-team-board-warnings text-sm','aria-label':'Mobile score estimates'},

@@ -3,9 +3,11 @@ import {boardPlanningBaseline,boardProtection} from './board-protection';
 import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
 import {compareSongResults} from './optimizer-score-order';
 
+const neighborKey=row=>JSON.stringify([row.leaderChar,row.outfitId,row.order.slice().sort()]);
+
 // A substitution can turn on an outfit that was weak for the original
 // lineup. Test both moves together, without carrying over its Board spend.
-export function chartNeighbors(data,payload,seed){
+export function chartNeighbors(data,payload,seed,existing=[]){
   const {options,account}=payload;
   const {order,leaderChar}=seed;
   const locked=new Set(options.focusCardIds);
@@ -13,6 +15,7 @@ export function chartNeighbors(data,payload,seed){
   const members=new Map(pool.map(c=>[c.id,c.characterId]));
   if(order.some(id=>!members.has(id))||locked.size===5)return [];
   const outfits=eligibleTeamOutfits(data,payload,leaderChar);
+  const known=new Set(existing.map(neighborKey));
   const trials=[];
   for(const [slot,id] of order.entries()){
     if(locked.has(id))continue;
@@ -21,9 +24,13 @@ export function chartNeighbors(data,payload,seed){
       if(card.id===id||occupied.has(card.characterId)||options.leaderNoOverlap&&card.characterId===leaderChar)continue;
       const team=order.slice();
       team[slot]=card.id;
+      // Five rotations of each already-funded team can crowd new teams out
+      // of the GPU shortlist before the final distinct-team check.
+      const eligible=known.size?outfits.filter(([outfitId])=>!known.has(neighborKey({order:team,leaderChar,outfitId}))):outfits;
+      if(!eligible.length)continue;
       for(let i=0;i<team.length;i++){
         const rotated=team.slice(i).concat(team.slice(0,i));
-        for(const [outfitId] of outfits)trials.push({order:rotated,leaderChar,outfitId});
+        for(const [outfitId] of eligible)trials.push({order:rotated,leaderChar,outfitId});
       }
     }
   }
@@ -31,10 +38,9 @@ export function chartNeighbors(data,payload,seed){
 }
 
 export function distinctChartNeighbors(ranked,existing,options,limit=2){
-  const key=row=>JSON.stringify([row.leaderChar,row.outfitId,row.order.slice().sort()]);
-  const seen=new Set(existing.map(key)),picks=[];
+  const seen=new Set(existing.map(neighborKey)),picks=[];
   for(const row of ranked.slice().sort((a,b)=>compareSongResults(a,b,options))){
-    const id=key(row);
+    const id=neighborKey(row);
     if(seen.has(id))continue;
     seen.add(id);
     picks.push({order:row.order,outfitId:row.outfitId,leaderChar:row.leaderChar});

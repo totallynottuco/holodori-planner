@@ -1,10 +1,65 @@
 import {afterEach,expect,it,vi} from 'vitest';
-import {createGpuRatingPool} from './gpu-rating-queue';
+import {createGpuRatingPool,ratingDeviceClient,serveRatingLane} from './gpu-rating-queue';
 
 const ports:MessagePort[]=[];
 afterEach(()=>{
   for(const port of ports.splice(0))port.close();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it('keeps overlapping Board requests isolated when another account finishes first',async()=>{
+  vi.stubGlobal('navigator',{hardwareConcurrency:2});
+  let resume!:()=>void;
+  const pending=new Promise<void>(resolve=>{resume=resolve;});
+  const calls:string[]=[];
+  const pool=createGpuRatingPool({}, {},2,({type}:{type:string},links:MessagePort[])=>{
+    ports.push(...links);
+    if(type==='gpu-rating-device'){links[0].postMessage({type:'gpu-ready'});return;}
+    const jobs=links[2];
+    jobs.onmessage=()=>{
+      serveRatingLane(jobs,{
+        metrics:()=>({}),
+        async plan({account,seedBoards}:{account:{name:string,boards:object},seedBoards:object}){
+          calls.push(account.name);
+          if(account.name==='A')await pending;
+          const saves={...account.boards,...seedBoards} as Record<string,unknown>;
+          if(account.name==='A')delete saves.retired;
+          return {plan:{saves}};
+        },
+      });
+      links[0].postMessage({type:'gpu-ready'});
+    };
+  });
+  const board=(id:string)=>({nodes:[id],cards:{}});
+  const a={name:'A',boards:{first:board('1'),second:board('2'),retired:board('0')}};
+  const b={name:'B',boards:{first:board('3'),second:board('4')}};
+  const clear={nodes:[],cards:{}};
+  try{
+    const first=pool.plan({account:a,seedBoards:{first:a.boards.first,second:clear}});
+    const second=await pool.plan({account:b});
+    expect(calls).toEqual(['A','B']);
+    expect(second.plan.saves).toEqual(b.boards);
+    resume();
+    expect((await first).plan.saves).toEqual({first:a.boards.first,second:clear});
+  }finally{resume();pool.close();}
+},2000);
+
+it('transfers whole dispatch buffers without detaching later timeline chunks',async()=>{
+  const {port1,port2}=new MessageChannel();
+  ports.push(port1,port2);
+  const device=ratingDeviceClient(port1);
+  port2.onmessage=({data})=>port2.postMessage({id:data.id,value:data.args[1][0]});
+  const packed=new Uint32Array([1,2,3,4]);
+  try{
+    for(const offset of [0,2]){
+      const part=packed.subarray(offset,offset+2);
+      expect(await device.dispatch(0,[part],2,[1])).toEqual(part);
+    }
+    expect(packed.byteLength).toBe(16);
+    expect(await device.dispatch(0,[packed],4,[1])).toEqual(new Uint32Array([1,2,3,4]));
+    expect(packed.byteLength).toBe(0);
+  }finally{device.close();}
 });
 
 it('releases waiting searches if the device stops after ready but before the lanes start',async()=>{

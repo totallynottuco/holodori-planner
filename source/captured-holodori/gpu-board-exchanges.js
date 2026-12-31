@@ -12,6 +12,54 @@ export function remainingBoardResets(limit,used){
   return limit==null||limit<0?0xffffffff:Math.min(0xffffffff,Math.max(0,limit-used));
 }
 
+// A Board can offer dozens of overlapping cuts. Keep the preferred
+// low-loss sources if they can pay the bill. If none can, continue down
+// the list to a usable refund instead of treating the path as impossible.
+export function tradeDonors(byMaterial,blocked,receiver,remaining,expand=false){
+  const possible=byMaterial.get(blocked[0].id)??[];
+  const groups=[],seeds=[],owners=new Set();
+  let best;
+  for(const [index,row] of possible.entries()){
+    if(index>=16&&groups.length)break;
+    const {donor,loss}=row;
+    if(donor.owner===receiver||donor.resetCost>remaining)continue;
+    if(blocked.every(({id,shortfall})=>(donor.refund[id]??0)>=shortfall)){
+      if(groups.length<16)groups.push({donors:[donor],loss});
+      if(!best||loss<best.loss||loss===best.loss&&donor.resetCost<best.donor.resetCost)best=row;
+    }else if(seeds.length<3||seeds.length<6&&!owners.has(donor.owner)){
+      owners.add(donor.owner);
+      seeds.push(row);
+    }
+  }
+  if(best&&!groups.some(g=>g.donors[0]===best.donor))groups.push({donors:[best.donor],loss:best.loss});
+  for(const [index,seed] of seeds.entries()){
+    // Retain the inexpensive search route as an incumbent. Widen to
+    // distinct sources during refinement, or when the first routes fail.
+    if(index>=3&&groups.length&&!expand)break;
+    const donors=[seed.donor],used=new Set([receiver,seed.donor.owner]);
+    const refund={...seed.donor.refund};
+    let loss=seed.loss,left=remaining-seed.donor.resetCost;
+    for(;;){
+      const missing=blocked.find(({id,shortfall})=>(refund[id]??0)<shortfall);
+      if(!missing){
+        if(!groups.some(g=>g.donors.length===donors.length&&g.donors.every(d=>donors.includes(d))))
+          groups.push({donors,loss});
+        break;
+      }
+      if(donors.length===7)break;
+      const next=byMaterial.get(missing.id)?.find(({donor})=>donor.resetCost<=left&&!used.has(donor.owner));
+      if(!next)break;
+      const {donor}=next;
+      left-=donor.resetCost;
+      donors.push(donor);
+      used.add(donor.owner);
+      loss+=next.loss;
+      for(const [id,qty] of Object.entries(donor.refund))refund[id]=(refund[id]??0)+qty;
+    }
+  }
+  return groups;
+}
+
 export async function refineBoardExchanges({boards,owners,topology,allowed,dreamRank,budgets,order,leader,
   materials,stock,maxResets,resetCount,original,protectedNode,canReset,rankLayouts,checkTrades,score,includeSong,pinnedSlot,
   rematchSockets=false,infinite=false,explore=false}){
@@ -58,7 +106,8 @@ export async function refineBoardExchanges({boards,owners,topology,allowed,dream
     return count*node.value*(node.kind.endsWith('Permil')?4:node.kind==='param'||node.kind==='paramGroup'?0.3:0.1);
   }
   function layoutVariants(owner,board){
-    if(cached.has(board))return cached.get(board);
+    const previous=cached.get(board);
+    if(previous?.owner===owner)return previous.out;
     const byId=indices.get(owner),pointCap=budgets.get(owner),out=[];
     const preserve=new Set(board.nodes.filter(id=>{
       const node=byId.get(id);
@@ -93,7 +142,11 @@ export async function refineBoardExchanges({boards,owners,topology,allowed,dream
       out.push(...new Set([...blue.slice(0,limit),...green.slice(0,limit),...timing.slice(0,2),...others.slice(0,limit)]));
     };
     addPaths(board,graph,[],0,12);
-    if(!canReset(owner))for(const id of original.get(owner))preserve.add(id);
+    if(maxResets===0||!canReset(owner))for(const id of original.get(owner))preserve.add(id);
+    if(board.nodes.every(id=>preserve.has(id))){
+      cached.set(board,{owner,out});
+      return out;
+    }
     const cuts=new Set();
     const removals=boardResetCuts(topology[owner],board,dreamRank);
     for(const id of board.nodes){
@@ -111,7 +164,7 @@ export async function refineBoardExchanges({boards,owners,topology,allowed,dream
       if(cut)out.push(cut);
       if(members.has(owner)||owner===leader||graph.spent+2>pointCap)addPaths(clean,frontier(owner,clean),removed,loss,3);
     }
-    cached.set(board,out);
+    cached.set(board,{owner,out});
     return out;
   }
   let widened=false;

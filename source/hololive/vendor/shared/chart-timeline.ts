@@ -3,6 +3,7 @@ import { officialComboMultiplierPermil, type OptimizerDecodedChart } from './opt
 import { resolveTeamParameters, type ObservedFormationBonuses, type Resolution, type SkillReport, type TeamSelection, type UnresolvedRule } from './team-parameters'
 import { activeEffectTypes, type ScoringData } from './scoring-data'
 import type { AppProfileV2 } from './types'
+import type { FormationOptions } from './team-parameters'
 
 export const CHART_TIMELINE_MODEL_VERSION = 'chart-timeline-v1'
 export const activeActivationSchema = z.object({
@@ -98,6 +99,21 @@ export function prepareTimelineNotes(chart: OptimizerDecodedChart) {
   return { times, lower, upper, ambiguousTieTimes }
 }
 type TimelineNotes = ReturnType<typeof prepareTimelineNotes>
+
+/** For one optimizer engine's private, immutable decoded charts. Other
+ * callers still validate on every invocation, including mutable fixtures. */
+export class TimelineNoteCache {
+  private readonly charts = new WeakMap<OptimizerDecodedChart, TimelineNotes>()
+
+  get(chart: OptimizerDecodedChart) {
+    const prior = this.charts.get(chart)
+    if (prior) return prior
+    const notes = prepareTimelineNotes(chart)
+    this.charts.set(chart, notes)
+    return notes
+  }
+}
+
 function massBounds(low: bigint, high: bigint, denominator: bigint, reasons: string[]): BoundedMass {
   const lower = exactFraction(low, denominator), upper = exactFraction(high, denominator)
   return { lower, upper, exact: low === high ? resolved(lower) : missing(reasons) }
@@ -150,8 +166,8 @@ export function rawActiveExposure(notes: TimelineNotes, windows: TimelineWindow[
   return massBounds(low, high, 1_000_000_000n, ['active-conditions-or-boundary-order'])
 }
 
-export function resolveChartTimeline(profile: AppProfileV2, selection: TeamSelection, chart: OptimizerDecodedChart, data: ScoringData, recordedActivations: ActiveActivation[] | null = null, observed?:ObservedFormationBonuses) {
-  const team = resolveTeamParameters(profile, selection, data, observed, chart.platform)
+function validateTimeline(team: ReturnType<typeof resolveTeamParameters>, chart: OptimizerDecodedChart, data: ScoringData) {
+  const selection = team.selection
   if (chart.identity.schemaVersion !== 3 || chart.chartPackEventBlobSha256 !== chart.identity.eventBlobSha256) throw new Error('Unsupported chart identity')
   if (chart.music_id !== selection.songId || chart.identity.chartKey !== chart.key || chart.key !== `${chart.music_id}_${chart.difficulty}` || !['mobile', 'pc'].includes(chart.platform) || chart.identity.platform !== chart.platform) throw new Error('Chart, song or platform selection mismatch')
   if (chart.identity.sourceCommit !== data.metadata.sourceCommit || chart.identity.sourceRepository !== data.metadata.sourceRepository || chart.identity.catalogVersion !== data.metadata.catalogVersion || chart.identity.indexSha256 !== data.metadata.chartIndexSha256 || chart.identity.eventBlobSha256 !== data.metadata.chartBlobSha256) throw new Error('Chart/scoring provenance mismatch')
@@ -164,7 +180,33 @@ export function resolveChartTimeline(profile: AppProfileV2, selection: TeamSelec
     if (time < previousPoint || time > chart.durationMicroseconds) throw new Error('Invalid SP timing')
     previousPoint = time
   }
-  const notes = prepareTimelineNotes(chart)
+}
+
+function specialSchedule(team: ReturnType<typeof resolveTeamParameters>, chart: OptimizerDecodedChart, order: string[]) {
+  return order.map((ownerId, slot) => {
+    const skill = team.skills.find(row => row.ownerId === ownerId && row.kind === 'special')!
+    const timeMicroseconds = chart.specialPointsMicroseconds[slot]
+    return { slot: slot + 1, ownerId, skillId: skill.skillId, level: skill.level, timeMicroseconds, status: timeMicroseconds === null ? 'unavailable' as const : 'scheduled' as const }
+  })
+}
+
+/** Totals only require the validated formation and SP slots. The detailed
+ * report additionally computes coverage, exposure and unresolved window diagnostics. */
+export function resolveExpectedScoreTimeline(team: ReturnType<typeof resolveTeamParameters>, chart: OptimizerDecodedChart,
+  data: ScoringData, noteCache?: TimelineNoteCache, order: string[] = team.selection.memberCardIds) {
+  validateTimeline(team, chart, data)
+  noteCache?.get(chart)
+  if (order.length !== 5 || new Set(order).size !== 5 || order.some(id => !team.selection.memberCardIds.includes(id)))
+    throw Error('Expected a permutation of the five selected cards')
+  return { team, chart: { identity: chart.identity }, activeMode: 'unobserved' as const, activations: null,
+    specialSlots: specialSchedule(team, chart, order), noteCache }
+}
+export type ExpectedScoreTimeline = ReturnType<typeof resolveExpectedScoreTimeline>
+
+export function resolveChartTimeline(profile: AppProfileV2, selection: TeamSelection, chart: OptimizerDecodedChart, data: ScoringData, recordedActivations: ActiveActivation[] | null = null, observed?:ObservedFormationBonuses, options: FormationOptions & { noteCache?: TimelineNoteCache } = {}) {
+  const team = resolveTeamParameters(profile, selection, data, observed, chart.platform, options)
+  validateTimeline(team, chart, data)
+  const notes = options.noteCache?.get(chart) ?? prepareTimelineNotes(chart)
   const windows: TimelineWindow[] = []
   const issues: UnresolvedRule[] = []
   const activations = recordedActivations === null ? null : activeActivationsSchema.parse(recordedActivations).sort((a, b) => a.timeMicroseconds - b.timeMicroseconds || a.ownerId.localeCompare(b.ownerId) || a.skillId.localeCompare(b.skillId))
@@ -207,12 +249,12 @@ export function resolveChartTimeline(profile: AppProfileV2, selection: TeamSelec
       }
     }
   }
-  const specialSlots = selection.memberCardIds.map((ownerId, slot) => {
+  const specialSlots = specialSchedule(team, chart, selection.memberCardIds)
+  for (const { ownerId, slot, timeMicroseconds } of specialSlots) {
+    if (timeMicroseconds === null) continue
     const skill = team.skills.find(skill => skill.ownerId === ownerId && skill.kind === 'special')!
-    const timeMicroseconds = chart.specialPointsMicroseconds[slot]
-    if (timeMicroseconds !== null) addActivation(skill, timeMicroseconds, 'special', `sp:${slot + 1}`)
-    return { slot: slot + 1, ownerId, skillId: skill.skillId, level: skill.level, timeMicroseconds, status: timeMicroseconds === null ? 'unavailable' as const : 'scheduled' as const }
-  })
+    addActivation(skill, timeMicroseconds, 'special', `sp:${slot}`)
+  }
   for (const [index, activation] of (activations ?? []).entries()) {
     const skill = knownActiveSkills.find(skill => skill.ownerId === activation.ownerId && skill.skillId === activation.skillId)!
     addActivation(skill, activation.timeMicroseconds, 'active', `active:${index + 1}`)
@@ -245,7 +287,7 @@ export function resolveChartTimeline(profile: AppProfileV2, selection: TeamSelec
     chart: { identity: structuredClone(chart.identity), musicId: chart.music_id, difficulty: chart.difficulty, difficultyLevel: chart.difficultyLevel, durationMicroseconds: chart.durationMicroseconds, noteCount: chart.total_notes },
     team, activeMode: activations === null ? 'unobserved' as const : 'recorded' as const,
     activations, specialSlots, windows, activeChannels: channels,
-    noteMass: { comboWeighted: totalMass, ambiguousTieTimesMicroseconds: notes.ambiguousTieTimes },
+    noteMass: { comboWeighted: totalMass, ambiguousTieTimesMicroseconds: notes.ambiguousTieTimes.slice() },
     chartScore: missing<number>(limits.map(issue => issue.id)),
     unresolved: limits
   }

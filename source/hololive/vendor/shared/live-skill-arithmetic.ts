@@ -4,6 +4,13 @@
  * Inputs describe effects already admitted by the trigger/activation engine.
  */
 const F = Math.fround
+/** Android's Board dialog ceilings each Connect increment to three decimal
+ * places in percentage units, before adding the base and accumulating. */
+export function mobileBoardSongPercent(valuePermil: number, connectPermil: number) {
+  const base = F(F(valuePermil) / 10)
+  const increment = F(base * F(F(connectPermil) / 1000))
+  return F(base + F(Math.ceil(increment * 1000) / 1000))
+}
 const MAX = 2_147_483_647
 function integer(value: number, label: string, minimum = 0) {
   if (!Number.isSafeInteger(value) || value < minimum || value > MAX) throw new Error(`Invalid ${label}`)

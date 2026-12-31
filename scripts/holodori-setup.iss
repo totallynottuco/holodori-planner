@@ -44,6 +44,9 @@ Name: music; Description: "Soundtracks"; Types: full
 Source: "{#HostedPayloadIndex}"; DestName: "hosted-payload-index.txt"; Flags: dontcopy
 #endif
 #ifdef CoreHash
+#ifdef PatchMaps
+Source: "{#PatchMaps}\*.map"; Flags: dontcopy
+#endif
 Source: "{#InstalledCoreIndex}"; DestName: "installed-core-index.txt"; Flags: dontcopy
 Source: "{code:PayloadPath|core.zip}"; DestDir: "{app}"; ExternalSize: {#CoreBytes}; Flags: external extractarchive recursesubdirs ignoreversion; Check: CorePrepared
 #else
@@ -277,6 +280,82 @@ end;
 function ApplyCoreDelta(Flags: Int64; Source, Delta, Target: String): BOOL;
   external 'ApplyDeltaW@msdelta.dll stdcall delayload';
 
+#ifdef PatchMaps
+{ The embedded recipe selects unchanged ranges of the verified installed
+  executable. Windows Delta only processes the gaps. -1 consumes the next
+  bytes of the restored stream. The final archive must still match SHA-256. }
+procedure CopyRanges(const Rows: TArrayOfString; var I: Integer;
+  Original, Changes, Dest: TFileStream);
+var
+  Row: String;
+  Sep, Offset, Count: Integer;
+  Input: TFileStream;
+begin
+  while I < GetArrayLength(Rows) do begin
+    Row := Rows[I];
+    I := I + 1;
+    if (Row = 'target') and (Changes = nil) then Exit;
+    Sep := Pos(',', Row);
+    if Sep < 2 then RaiseException('Invalid patch range.');
+    Offset := StrToInt(Copy(Row, 1, Sep - 1));
+    Count := StrToInt(Copy(Row, Sep + 1, Length(Row)));
+    if (Offset = -1) and (Changes <> nil) then
+      Input := Changes
+    else begin
+      if (Offset < 0) or (Offset > Original.Size) then RaiseException('Invalid patch offset.');
+      Input := Original;
+      Input.Position := Offset;
+    end;
+    if (Count <= 0) or (Count > Input.Size - Input.Position) then
+      RaiseException('Invalid patch length.');
+    Dest.CopyFrom(Input, Count, 65536);
+  end;
+  if Changes = nil then RaiseException('Incomplete patch recipe.');
+end;
+
+function ApplyRangePatch(Source, PatchName, Target: String): Boolean;
+var
+  Base, Restored, Recipe: String;
+  Rows: TArrayOfString;
+  Original, Dest, Changes: TFileStream;
+  I: Integer;
+begin
+  Result := False;
+  Recipe := PatchName + '.map';
+  ExtractTemporaryFile(Recipe);
+  if not LoadStringsFromFile(ExpandConstant('{tmp}\') + Recipe, Rows) then Exit;
+  Base := ExpandConstant('{tmp}\core-base.dat');
+  Restored := ExpandConstant('{tmp}\core-changes.dat');
+  I := 0;
+  Original := TFileStream.Create(Source, fmOpenRead or fmShareDenyWrite);
+  try
+    Dest := TFileStream.Create(Base, fmCreate);
+    try
+      CopyRanges(Rows, I, Original, nil, Dest);
+    finally
+      Dest.Free;
+    end;
+    if not ApplyCoreDelta(0, Base, PayloadPath(PatchName), Restored) then Exit;
+    Changes := TFileStream.Create(Restored, fmOpenRead);
+    try
+      Dest := TFileStream.Create(Target, fmCreate);
+      try
+        CopyRanges(Rows, I, Original, Changes, Dest);
+        Result := Changes.Position = Changes.Size;
+      finally
+        Dest.Free;
+      end;
+    finally
+      Changes.Free;
+    end;
+  finally
+    Original.Free;
+    DeleteFile(Base);
+    DeleteFile(Restored);
+  end;
+end;
+#endif
+
 function FindPatchHash(Name: String): String;
 var
   Path, Row: String;
@@ -332,7 +411,11 @@ begin
       end;
       if FileExists(Target) then DeleteFile(Target);
       try
+#ifdef PatchMaps
+        Applied := ApplyRangePatch(Source, PatchName, Target);
+#else
         Applied := ApplyCoreDelta(0, Source, PayloadPath(PatchName), Target);
+#endif
       except
         Applied := False;
       end;

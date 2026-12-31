@@ -37,8 +37,10 @@ export function resolveFormationTotal(input: {
   inherentAndBoardStats: Parameters
   contributions: readonly ParameterContribution[]
   rosterPermyriad: Resolution<number>
+  estimatePassiveStack?: boolean
 }) {
   const issues: UnresolvedRule[] = []
+  let estimatedPassiveStack = false
   const sourceNotes = new Set<string>()
   for (const value of Object.values(input.inherentStats)) integer(value)
   if (input.rosterPermyriad.status === 'resolved' && integer(input.rosterPermyriad.value) > 5000n) throw new Error('Formation roster bonus exceeds the reviewed cap')
@@ -61,12 +63,17 @@ export function resolveFormationTotal(input: {
         const id = `stacking:${input.cardId}:${system}:${stat}`
         // The controlled Suisei swap establishes addition; Dreams Lab's guide
         // and published Un implementation specify summing rates before ceiling.
-        // Keep the established scope: two distinct member skills, known targets.
-        const independentPassives = system === 'passive' && rows.length === 2 &&
-          rows.every(row => row.ownerCharacterId !== null) && rows[0].ownerCharacterId !== rows[1].ownerCharacterId &&
-          rows[0].sourceId !== rows[1].sourceId
+        // Only extend the two-skill rule in projected teams. Each source must
+        // belong to a different member and have a resolved recipient.
+        const independentPassives = system === 'passive' && (rows.length === 2 || input.estimatePassiveStack) &&
+          rows.every(row => row.ownerCharacterId != null && row.sourceId) &&
+          new Set(rows.map(row => row.ownerCharacterId)).size === rows.length &&
+          new Set(rows.map(row => row.sourceId)).size === rows.length
         if (independentPassives) {
-          sourceNotes.add('Two-member passive percentages are summed before rounding per stat, following Dreams Lab. This is community-source evidence; the current-team rounding difference still needs an in-game check.')
+          if (rows.length > 2) {
+            estimatedPassiveStack = true
+            sourceNotes.add('Three or more independent passive rates are estimated by adding them before rounding once per stat.')
+          } else sourceNotes.add('Two-member passive percentages are summed before rounding per stat, following Dreams Lab. This is community-source evidence; the current-team rounding difference still needs an in-game check.')
           const base = integer(input.inherentStats[stat])
           const combined = ceilRatio(base * rows.reduce((total, row) => total + integer(row.value), 0n), 1000n)
           return [stat, resolved(combined)]
@@ -101,5 +108,6 @@ export function resolveFormationTotal(input: {
     return [stat, input.rosterPermyriad.value === 0 ? value : missing([...reasonsOf([value]), allocationId])]
   })) as Parameters
   return { modelVersion: FORMATION_TOTAL_MODEL_VERSION, bonuses, beforeRosterParameters, beforeRosterTotal,
+    ...(estimatedPassiveStack ? { estimatedPassiveStack } : {}),
     rosterIncrease, afterRosterTotal, memoryTotal, parameterTotal, parameters, unresolved: issues, sourceNotes: [...sourceNotes] }
 }

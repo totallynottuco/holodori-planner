@@ -1,7 +1,9 @@
 import { accountCharactersById, accountCostumesById, createScoringAccountScope, resolveBoardNodes, resolveBoardConnectEffect } from '../hololive/vendor/shared/account-data';
-import { resolveChartTimeline } from '../hololive/vendor/shared/chart-timeline';
+import { resolveChartTimeline, resolveExpectedScoreTimeline, TimelineNoteCache } from '../hololive/vendor/shared/chart-timeline';
+import { boardSongCondition, createFormationBoardCache, resolveRosterBonus, resolveTeamParameters, type TeamParameterReport } from '../hololive/vendor/shared/team-parameters';
+import { expectedBoardSongBonus } from '../hololive/vendor/shared/recorded-score-trace';
 import { resolveExpectedScoreTrace } from '../hololive/vendor/shared/expected-score-trace';
-import { calculateExpectedScoreTotals } from '../hololive/vendor/shared/expected-score-totals';
+import { calculateExpectedScoreTotals, createOrderScoreCache } from '../hololive/vendor/shared/expected-score-totals';
 import { decodeOptimizerChart, type OptimizerDecodedChart } from '../hololive/vendor/shared/optimizer-chart-pack';
 import { progressionManifest } from '../hololive/vendor/shared/manifest';
 import { minimumTrainingStage } from '../hololive/vendor/shared/planner';
@@ -11,6 +13,7 @@ import { compileExpectedScoreDistribution } from '../hololive/vendor/shared/scor
 import { simulateScoreRuns } from '../hololive/vendor/shared/score-distribution';
 import { loadOptimizerResources, type MobileScoringSource } from './team-optimizer-resources';
 import { formationActivationRates } from './formation-activation-rates';
+import { estimatedModifierTypes, OPTIMIZER_MODIFIERS } from '../hololive/vendor/shared/static-skill-modifiers';
 import { withCatalogConnects, type ConnectLinks, type SearchConnects } from './optimizer-connect-catalog';
 
 type Entry = { level: number; bloom: number; sp?: number };
@@ -57,6 +60,7 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
   })) return null;
   const charts = selectedCharts.map(({ key }) => decodeOptimizerChart(pack, key, options.pc ? 'pc' : 'mobile'));
   const chartsByKey = new Map(charts.map(chart => [chart.key, chart]));
+  const noteCache = new TimelineNoteCache();
   const cardRarities = new Map(cards.map(card => [card.id, card]));
   function cardState(id: string, entry: Entry) {
     const state = createDefaultCardState(id, id);
@@ -76,6 +80,14 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
   for (const [id, entry] of Object.entries({...options.boardConnectEntries,...account.owned})) {
     base.cards[id] = cardState(id, entry);
   }
+  const scoringOptions = { modifierPolicy: OPTIMIZER_MODIFIERS, boardEffects: createFormationBoardCache(), noteCache,
+    omitInactiveBoardEffects: true,
+    roster: {
+      cards: base.cards,
+      blooms: new Map(Object.values(base.cards).map(card => [card.cardId, card.bloomStage])),
+      bonus: options.powerUpOverride === undefined ? resolveRosterBonus(base, data) : undefined,
+    },
+  };
   const observed = { memoryPermil, upgradePermyriad: options.powerUpOverride };
   const reviewedBoards = new WeakSet<Scenario['account']['boards']>();
   const nodesByMember = new Map<string, Map<string, ReturnType<typeof resolveBoardNodes>[number]>>();
@@ -99,6 +111,36 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     if (!entries) reviewedBoards.add(boards);
   }
 
+  // Test only mandatory effects of the actual starting Boards. If one needs
+  // a server value regardless of the team, avoid running the entire team
+  // search twice. Leave all conditional and planned layouts to the scorer.
+  const startingCoverage = new Map<string, string | null>();
+  function startingBoardIssue(keys?: string[]) {
+    const selected = keys ? keys.map(requireChart) : charts;
+    for (const { music_id: songId } of selected) {
+      const song = data.songs[songId];
+      if (!song) continue;
+      if (!startingCoverage.has(songId)) {
+        const effects = [];
+        for (const [owner, board] of Object.entries(account.boards)) {
+          if (!board.nodes.length) continue;
+          const state = { characterId: owner, characterLevel: account.ranks[owner] ?? 1,
+            unlockedNodeIds: board.nodes, connectAssignments: board.cards };
+          for (const {node, effect, type, value, connectBonusPermil} of scoringOptions.boardEffects(state, scoringOptions.roster.blooms)) {
+            if (node.type === 'leader' || node.type === 'card' || !type.startsWith('LIVE_SCORE_BONUS_') ||
+              !effect.characterTriggerType.endsWith('_ALWAYS') || effect.target && effect.target.kind !== 'all') continue;
+            if (boardSongCondition(effect, owner, song, data) === true) effects.push({type,value,status:'active' as const,
+              system:'board' as const, originalValue:effect.value, connectBonusPermil});
+          }
+        }
+        const bonus = expectedBoardSongBonus(effects, options.pc ? 'pc' : 'mobile', OPTIMIZER_MODIFIERS);
+        startingCoverage.set(songId,bonus.status === 'unresolved' ? bonus.reasons.join('; ') : null);
+      }
+      if (startingCoverage.get(songId)) return startingCoverage.get(songId);
+    }
+    return null;
+  }
+
   function profileFor(team: Team) {
     const outfit = accountCostumesById.get(team.outfitId);
     if (!outfit || !accountCharactersById.has(team.leaderChar))
@@ -106,9 +148,19 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     const ranks = team.plan?.ranks ?? account.ranks;
     const boards = team.plan?.saves ?? team.boards ?? account.boards;
     verifyBoards(boards, team.entries);
+    // Most trials just reorder cards. Only copy the roster for an actual
+    // progression override, including changes to a Connect outside the team.
+    let cards = base.cards;
+    function apply(id: string, entry: Entry) {
+      if (entry && entry === account.owned[id] && cards === base.cards) return;
+      if (cards === base.cards) cards = { ...base.cards };
+      cards[id] = cardState(id, entry);
+    }
+    for (const [id, entry] of Object.entries(team.entries ?? {})) apply(id, entry);
+    for (const [index, id] of team.order.entries()) apply(id, team.lineup[index]);
     const profile = {
       ...base,
-      cards: { ...base.cards },
+      cards,
       account: {
         ...base.account,
         unlockedCharacterIds: [...new Set([...base.account.unlockedCharacterIds, team.leaderChar])],
@@ -118,8 +170,6 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
             unlockedNodeIds: board.nodes, connectAssignments: board.cards }])),
       },
     };
-    for (const [id, entry] of Object.entries(team.entries ?? {})) profile.cards[id] = cardState(id, entry);
-    for (const [index, id] of team.order.entries()) profile.cards[id] = cardState(id, team.lineup[index]);
     return profile;
   }
 
@@ -127,12 +177,12 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     const bonuses=team.powerUpOverride===undefined?observed:{...observed,upgradePermyriad:team.powerUpOverride};
     return resolveChartTimeline(profile, {
       memberCardIds: team.order, leaderCharacterId: team.leaderChar, outfitId: team.outfitId, songId: chart.music_id,
-    }, chart, data, null, bonuses);
+    }, chart, data, null, bonuses, scoringOptions);
   }
 
   function evaluate(team: Team, profile: ReturnType<typeof profileFor>, chart: OptimizerDecodedChart) {
     const timeline = timelineFor(team, profile, chart);
-    const trace = resolveExpectedScoreTrace(timeline, chart, data, denominators);
+    const trace = resolveExpectedScoreTrace(timeline, chart, data, denominators, OPTIMIZER_MODIFIERS, noteCache);
     const points = trace.expectedScenarioTotal;
     if (!points || trace.power.status !== 'resolved') {
       const error = Error(trace.reasons.join('; ') || 'Some score effects are outside the reviewed model.');
@@ -146,13 +196,22 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     return compileExpectedScoreDistribution(evaluation.trace, chart, evaluation.timeline.team.song.scoreCoefficientPermil);
   }
 
-  function scoreChart(team: Team, profile: ReturnType<typeof profileFor>, chart: OptimizerDecodedChart, averageOnly = false, compareRates = false) {
+  function formationFor(team: Team, profile: ReturnType<typeof profileFor>, chart: OptimizerDecodedChart,
+    onSlotCutoff?: (ids: string[], count: number) => void) {
+    const bonuses = team.powerUpOverride === undefined ? observed : { ...observed, upgradePermyriad: team.powerUpOverride };
+    return resolveTeamParameters(profile, {
+      memberCardIds: team.order, leaderCharacterId: team.leaderChar, outfitId: team.outfitId, songId: chart.music_id,
+    }, data, bonuses, chart.platform, onSlotCutoff ? { ...scoringOptions, onSlotCutoff } : scoringOptions);
+  }
+
+  function scoreChart(team: Team, profile: ReturnType<typeof profileFor>, chart: OptimizerDecodedChart, averageOnly = false, compareRates = false,
+    formation = formationFor(team, profile, chart), cache?: ReturnType<typeof createOrderScoreCache>) {
     // The decoded chart selects the platform's note arithmetic. Search only
     // needs the totals. Build the full trace on demand in details/preview.
-    const timeline = timelineFor(team, profile, chart);
+    const timeline = resolveExpectedScoreTimeline(formation, chart, data, noteCache, team.order);
     const activationComparison = compareRates ? formationActivationRates(timeline.team, !options.pc) : null;
     try {
-      const totals = calculateExpectedScoreTotals(timeline, chart, data, denominators);
+      const totals = calculateExpectedScoreTotals(timeline, chart, data, denominators, OPTIMIZER_MODIFIERS, noteCache, cache);
       return { ...totals, average: (totals.low + totals.high) / 2, maximum: averageOnly ? null : totals.maximum, activationComparison };
     } catch (error) {
       if (error instanceof Error && (activationComparison || options.pc))
@@ -167,9 +226,109 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     return chart;
   }
 
+  // The lifetime of this scorer is one finalist's 120 permutations. Never
+  // share it between different layouts, outfits, progression or acquisitions.
+  function orderScorer(seed: Team, keys: string[]) {
+    const profile = profileFor(seed);
+    const bits = new Map(seed.order.map((id, index) => [id, 1 << index]));
+    const perChart = keys.map(key => {
+      const chart = requireChart(key);
+      const cutoffs: { mask: number; take: number }[] = [];
+      const initial = formationFor(seed, profile, chart, (ids, take) => {
+        const mask = ids.reduce((m, id) => m | bits.get(id)!, 0);
+        if (!cutoffs.some(c => c.mask === mask && c.take === take)) cutoffs.push({ mask, take });
+      });
+      // A limited passive can select different recipients after a swap.
+      // Use a five-bit set per cutoff. Each set fits in one character.
+      function recipients(order: string[]) {
+        let key = '';
+        for (const cutoff of cutoffs) {
+          let chosen = 0, left = cutoff.take;
+          for (const id of order) {
+            const bit = bits.get(id)!;
+            if (!(cutoff.mask & bit)) continue;
+            chosen |= bit;
+            if (!--left) break;
+          }
+          key += String.fromCharCode(chosen);
+        }
+        return key;
+      }
+      const formations = new Map<string, TeamParameterReport>([[recipients(seed.order), initial]]);
+      const cache = createOrderScoreCache();
+      // Only SP timing changes within a recipient set. Identical SP effects
+      // in exchanged slots have identical windows, including conditional gates.
+      const groups = new Map<string, number>();
+      const special = new Map(initial.skills.filter(s => s.kind === 'special').map(skill => {
+        const key = JSON.stringify([skill.definition.durationMilliseconds, skill.branches.map(branch =>
+          [branch.status, branch.triggerGroupId, data.activeEffects[branch.effectGroupId].map(e => [e.type, e.value])])]);
+        if (!groups.has(key)) groups.set(key, groups.size + 1);
+        return [skill.ownerId, groups.get(key)!] as const;
+      }));
+      const results = new Map<string, ReturnType<typeof scoreChart>>();
+      return (order: string[]) => {
+        const selected = recipients(order);
+        let slots = 0;
+        for (let i = 0; i < 5; i++) if (chart.specialPointsMicroseconds[i] !== null)
+          slots = slots * 6 + special.get(order[i])!;
+        const signature = selected + String.fromCharCode(slots);
+        const cached = results.get(signature);
+        if (cached) return cached;
+        const team = { ...seed, order };
+        let formation = formations.get(selected);
+        if (!formation) {
+          formation = formationFor(team, profile, chart);
+          formations.set(selected, formation);
+        }
+        const score = scoreChart(team, profile, chart, false, false, formation, cache);
+        results.set(signature, score);
+        return score;
+      };
+    });
+    return withAccount((order: string[]) => {
+      if (order.length !== 5 || new Set(order).size !== 5 || order.some(id => !bits.has(id)))
+        throw Error('Invalid slot permutation for this lineup.');
+      return perChart.map(score => score(order));
+    });
+  }
+
+  type ChartScore = ReturnType<typeof scoreChart>;
+  function accumulator() {
+    let low = 0, high = 0, maximum = 0, overallPower = 0;
+    const estimates = new Set<string>();
+    let activationComparison: ChartScore['activationComparison'] = null;
+    return {
+      add(score: ChartScore) {
+        activationComparison = score.activationComparison;
+        score.estimatedModifiers?.forEach(type => estimates.add(type));
+        low += score.low;
+        high += score.high;
+        maximum += score.maximum!;
+        overallPower += score.overallPower;
+      },
+      result() {
+        const count = charts.length;
+        return { low: low / count, high: high / count, average: (low + high) / (2 * count), activationComparison,
+          ...(estimates.size ? { estimatedModifiers: [...estimates] } : {}),
+          maximum: maximum / count, overallPower: overallPower / count,
+          ...(options.scoringMode === 'generic' ? { chartCount: count } : {}) };
+      },
+    };
+  }
+
   return {
-    activationRates: withAccount((team: Team, key: string) => formationActivationRates(
-      timelineFor(team, profileFor(team), requireChart(key)).team, !options.pc)),
+    orderScorer: withAccount(orderScorer),
+    // Run Any Song chart-first so only one chart's compiled formations
+    // need to stay resident, even across a full catalog of difficulties.
+    scoreOrders: withAccount((seed: Team, orders: string[][]) => {
+      const totals = orders.map(accumulator);
+      for (const chart of charts) {
+        const score = orderScorer(seed, [chart.key]);
+        for (let i = 0; i < orders.length; i++) totals[i].add(score(orders[i])[0]);
+      }
+      return new Map(orders.map((order, i) => [order, totals[i].result()]));
+    }),
+    startingBoardIssue: withAccount(startingBoardIssue),
     previewSimulation: withAccount((team: Team, key: string) => {
       const chart = requireChart(key);
       const evaluation = evaluate(team, profileFor(team), chart);
@@ -199,6 +358,7 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
       }));
       return {
         low: evaluation.low, high: evaluation.high,
+        estimatedModifiers: estimatedModifierTypes(evaluation.trace.skills.modifierReports, evaluation.timeline.team, evaluation.trace.boardSongBonus.projected),
         average: (evaluation.low + evaluation.high) / 2,
         activationComparison: formationActivationRates(evaluation.timeline.team, !options.pc),
         minimum: plan.bounds.minimum.score,
@@ -214,20 +374,11 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     }),
     score: withAccount((team: Team, compareRates: boolean = false) => {
       const profile = profileFor(team);
-      let low = 0, high = 0, maximum = 0, overallPower = 0;
-      let activationComparison: ReturnType<typeof formationActivationRates> = null;
+      const total = accumulator();
       for (const chart of charts) {
-        const score = scoreChart(team, profile, chart, false, compareRates && charts.length === 1);
-        activationComparison = score.activationComparison;
-        low += score.low;
-        high += score.high;
-        maximum += score.maximum!;
-        overallPower += score.overallPower;
+        total.add(scoreChart(team, profile, chart, false, compareRates && charts.length === 1));
       }
-      const count = charts.length;
-      return { low: low / count, high: high / count, average: (low + high) / (2 * count), activationComparison,
-        maximum: maximum / count, overallPower: overallPower / count,
-        ...(options.scoringMode === 'generic' ? { chartCount: count } : {}) };
+      return total.result();
     }),
     details: withAccount((team: Team, key?: string) => {
       if (options.scoringMode !== 'chart') return null;

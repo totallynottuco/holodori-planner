@@ -83,6 +83,38 @@ it('can reach a scoring node around a blocked material even when the shortest ro
   expect(result.bought).toEqual({cube:40});
 });
 
+it('finds the six-point path to Sense on Sora’s Board when the first two-step route costs eight',()=>{
+  const owner='chr-00001',nodes=data.boards[owner];
+  const {payload,plan,ctx}=setup({[owner]:nodes},{branches:['green'],infiniteMaterials:true});
+  const green=nodes.filter(n=>n.branch==='green'&&n.id<='G-016'&&!['G-011','G-014'].includes(n.id));
+  plan.saves[owner].nodes=['B-001','B-002','B-003',...green.map(n=>n.id)];
+  plan.ranks[owner]=12;
+  const team=[data.cards.find(c=>!c.groupingIds.includes('grp-gen_0'))];
+  const result=completeBoardPlan(data,payload,plan,team,owner,{},[],ctx);
+  expect(result.changes).toMatchObject([{ptsBudget:36,ptsSpent:36,resets:[]}]);
+  expect(result.changes[0].buys).toEqual([expect.stringMatching(/^G-0(19|20)$/),'G-018']);
+});
+
+it('keeps a cheaper detour through the same junction when stock runs out at the last node',()=>{
+  const link={kind:'workReward',charTrigger:'WORK'};
+  const path=[root,node('direct',1,{...link,items:[{id:'cube',qty:35}]}),
+    node('junction',2,{...link,items:[]}),node('stat',3),
+    node('first',0,{...link,y:1}),node('second',1,{...link,y:1}),node('third',2,{...link,y:1})];
+  const result=setup({a:path},{materials:{cube:40}},5).finish();
+  expect(result.saves.a.nodes).toEqual(['first','second','third','junction','stat']);
+  expect(result.bought).toEqual({cube:40});
+  expect(setup({a:path},{materials:{cube:39}},5).finish().changes).toEqual([]);
+  expect(setup({a:path},{materials:{cube:40}},4).finish().changes).toEqual([]);
+});
+
+it('uses a new neighboring purchase as a shortcut instead of paying for a redundant link',()=>{
+  const path=[root,node('work',1,{kind:'workReward',charTrigger:'WORK'}),
+    node('last',1,{y:1}),node('high',0,{y:1,value:100})];
+  const result=setup({a:path},{materials:{cube:20}},2).finish();
+  expect(result.saves.a.nodes).toEqual(['high','last']);
+  expect(result.bought).toEqual({cube:20});
+});
+
 it('cancels a planned reset only when its refund is still available',()=>{
   const {finish,plan,payload}=setup({a:[root,node('G',1)]},{maxResets:1,materials:{cube:0}});
   plan.saves.a.nodes=['G'];

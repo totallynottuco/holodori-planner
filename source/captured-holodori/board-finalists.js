@@ -114,7 +114,17 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
     const local=layoutData(data);
     const {leaderChar,outfitId}=row;
     let base;
-    const context=plan=>createReferenceScoreContext(local,owned,plan.saves,plan.ranks,options,account.dreamRank,base);
+    // A funded layout can be evaluated, completed, trimmed and replayed.
+    // Reuse its decoded effects only within this formation and projection.
+    const contexts=new WeakMap();
+    const context=plan=>{
+      let ctx=contexts.get(plan);
+      if(!ctx){
+        ctx=createReferenceScoreContext(local,owned,plan.saves,plan.ranks,options,account.dreamRank,base);
+        contexts.set(plan,ctx);
+      }
+      return ctx;
+    };
     base=context(original);
     const evaluate=plan=>{
       const ctx=plan===original?base:context(plan);
@@ -155,8 +165,11 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
       }
     }
     const exchanged=current,singerTrials=new Set(candidates);
+    const beforeConnect=new Set();
+    const remember=verify||rangeTrials?
+      trial=>{if(trial!==initial&&!candidates.includes(trial))beforeConnect.add(trial);}:undefined;
     const finish=start=>{
-      const result=refineResources(data,payload,start,order,roster,songs,evaluate,compare,{complete});
+      const result=refineResources(data,payload,start,order,roster,songs,evaluate,compare,{complete,beforeConnect:remember});
       if(result===start)return;
       if(generic&&match&&compare(result,current)>=0)candidates.push(result);
       else accept(result);
@@ -212,6 +225,9 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
       if(!verify&&best!==row)break;
     }
     pending=rangeTrials?.reserve;
+    // A swap can favor the sampled skill windows and lose on the real
+    // range. Recover the funded layout if the rematch did not survive.
+    if(best===row)for(const trial of beforeConnect)check(trial);
     // A timing change that helps the sample can lose across the complete
     // range. Give stat trades and Connect returns a separate chance, without
     // adding a reset or overriding either the per-note or payout comparison.

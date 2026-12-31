@@ -48,7 +48,8 @@ export function resolveScoreNote(request: ScoreNoteRequest, timeline: ChartTimel
       const score = calculatePerfectScoreGroup({ platform: chart.platform, overallPower: trace.power.value!, evaluationCoefficientPermil: LIVE_SCORE_CLIENT.evaluationCoefficientPermil,
         chartScoreCoefficientPermyriad: trace.denominator.chartScoreCoefficientPermyriad,
         songCoefficientPermil: timeline.team.song.scoreCoefficientPermil, difficultyLevel: chart.difficultyLevel,
-        notesPerfectCoefficientSumPermil: trace.denominator.completePerfectSumPermil, skillScoreUpRatio: outcome.skillScoreUpRatio, boardSongBonusPermil: trace.boardSongBonus.value!
+        notesPerfectCoefficientSumPermil: trace.denominator.completePerfectSumPermil, skillScoreUpRatio: outcome.skillScoreUpRatio,
+        boardSongBonusPermil: trace.boardSongBonus.value!, projectedBoardSongBonus: trace.boardSongBonus.projected
       }, events, start).notes[noteIndex - start].points
       const possibleAwards = [...new Set([score.lower, score.upper])]
       const sourceAttemptIds = group.candidates.filter(row => row.supportedScoreUpPermil.status === 'resolved'

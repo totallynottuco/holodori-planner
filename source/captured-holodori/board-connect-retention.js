@@ -1,6 +1,146 @@
-import {boardReachability} from './unit-score-board-search';
+import {affectsTeam,boardReachability} from './unit-score-board-search';
+import {pinsBoardConnects} from './board-protection';
 import {retainFundedBoardNodes} from './board-reset-retention';
-import {createReferenceScoreContext,evaluateReferenceTeam,referenceBoardNodeValues,referenceBoardTargetMatches} from './reference-rating-math';
+import {createReferenceScoreContext,evaluateReferenceTeam,referenceBoardNodeValues,referenceBoardSongMatches,
+  referenceBoardTargetMatches} from './reference-rating-math';
+
+// Only orders challengers. A trade has to win the actual search objective,
+// with both ends funded and scored together, before we change either Board.
+const priorities={param:3,paramGroup:3,activeChance:100,activeFreq:90,activeEffect:32,songBonus:150};
+function priority(node,owner,order){
+  const count=node.kind==='songBonus'?1:order.filter(card=>referenceBoardTargetMatches(node,owner,card)).length;
+  return count*node.value*(node.kind.endsWith('Permil')?24:priorities[node.kind]??1);
+}
+
+export function refineFundedConnects(data,options,current,order,roster,songs,active,used,improve,beforeConnect){
+  // Share coverage calculations between physical copies, keeping Bloom and
+  // availability separate. Occupied cards can only move as part of a trade.
+  const profiles=new Map(),cards=new Map(),slots=[],offsets=new Map();
+  for(const [id,entry] of Object.entries(roster)){
+    const card=data.connects[id];
+    if(!entry.owned||!card?.extent)continue;
+    const power=card.levels[card.level2Bloom&&entry.bloom>=card.level2Bloom?1:0]?.permil;
+    if(!(power>0))continue;
+    const key=power+':'+card.extent.join('|');
+    if(!profiles.has(key)){
+      const profile={power,index:profiles.size,free:new Set()};
+      profiles.set(key,profile);
+      for(const [dx,dy] of card.extent){
+        const offset=dx+','+dy;
+        if(!offsets.has(offset))offsets.set(offset,[]);
+        offsets.get(offset).push(profile);
+      }
+    }
+    const profile=profiles.get(key);
+    cards.set(id,profile);
+    if(!used.has(id))profile.free.add(id);
+  }
+  if(!profiles.size)return current;
+  const board=info=>current.plan.saves[info.owner]??info.original;
+  const leader=current.leaderChar;
+  for(const info of active){
+    const {nodes,owner,dreamRank}=info;
+    const state=boardReachability(nodes,board(info),dreamRank);
+    const cells=[];
+    for(const node of nodes){
+      if(!state.active.has(node.id)||!node.kind)continue;
+      if(!affectsTeam(node,owner,order,leader)&&
+        !(node.songTrigger&&songs.some(song=>referenceBoardSongMatches(node.songTrigger,owner,{song,data}))))continue;
+      cells.push({node,weight:priority(node,owner,order)});
+    }
+    for(const slot of nodes){
+      if(!slot.socket||!state.active.has(slot.id))continue;
+      let id=board(info).cards[slot.id];
+      if(id&&(!cards.has(id)||info.original.cards[slot.id]&&pinsBoardConnects(options,owner)))continue;
+      if(!cells.length&&!id)continue;
+      const values=new Float64Array(profiles.size),hits=id?null:[];
+      // A Board usually has only a handful of useful cells in range. Look
+      // up the footprints hitting each once instead of scanning every card.
+      for(const {node,weight} of cells){
+        const covering=offsets.get((node.x-slot.x)+','+(node.y-slot.y));
+        if(!covering)continue;
+        for(const {index,power,free} of covering){
+          values[index]+=weight*power;
+          if(hits&&free.size)(hits[index]??=[]).push(node);
+        }
+      }
+      // Preserve the independent fill as a baseline. Later slots may need a
+      // card used here more than this one does, even if there are no spares.
+      if(!id){
+        let best=current;
+        const prior=board(info),choices=new Map();
+        for(const profile of profiles.values()){
+          const hit=hits[profile.index];
+          if(!hit)continue;
+          const key=hit.map(n=>n.id).join(',')+(hit.some(n=>n.kind==='activeFreq')?'/'+profile.power:'');
+          if(profile.power>(choices.get(key)?.power??0))choices.set(key,profile);
+        }
+        for(const {free} of choices.values()){
+          const next={...prior,cards:{...prior.cards,[slot.id]:free.values().next().value}};
+          best=improve(current,[{info,board:next}],best);
+        }
+        current=best;
+        id=board(info).cards[slot.id];
+        if(id)cards.get(id).free.delete(id);
+        else if(!values.some(Boolean))continue;
+      }
+      slots.push({info,socket:slot.id,id,values,filled:!!hits,value:id?values[cards.get(id).index]:0});
+    }
+  }
+
+  // Keep competing sources until a trade is actually accepted. If two
+  // destinations need the same donor, the runner-up can use another card.
+  // Only the best still-available challenge per socket needs a full replay.
+  const proposals=[];
+  const value=(slot,id)=>id?slot.values[cards.get(id).index]:0;
+  for(const slot of slots){
+    slot.spareValue=0;
+    for(const profile of profiles.values()){
+      if(!profile.free.size)continue;
+      const worth=slot.values[profile.index];
+      if(!slot.filled&&worth>slot.value)proposals.push({slot,gain:worth-slot.value,spare:profile});
+      if(worth>slot.spareValue){
+        slot.spareValue=worth;
+        slot.spare=profile;
+      }
+    }
+  }
+  for(const slot of slots){
+    for(const donor of slots){
+      if(!donor.id||donor===slot)continue;
+      const added=value(slot,donor.id)-slot.value;
+      if(added<=0)continue;
+      const swap=added+value(donor,slot.id)-donor.value;
+      const backfill=added+donor.spareValue-donor.value;
+      if(swap>0)proposals.push({slot,source:donor,gain:swap});
+      if(backfill>0&&backfill>swap)proposals.push({slot,source:donor,gain:backfill,spare:donor.spare});
+    }
+  }
+  const baseline=current,moved=new Set(),tried=new Set();
+  for(const {slot,source,spare} of proposals.sort((a,b)=>b.gain-a.gain)){
+    if(tried.has(slot)||moved.has(slot)||moved.has(source)||spare&&!spare.free.size)continue;
+    tried.add(slot);
+    const idle=spare?.free.values().next().value;
+    const updates=new Map();
+    const assign=({info,socket},id)=>{
+      const prior=board(info);
+      const update=updates.get(info)??{info,board:{...prior,cards:{...prior.cards}}};
+      if(id)update.board.cards[socket]=id;
+      else delete update.board.cards[socket];
+      updates.set(info,update);
+    };
+    assign(slot,source?.id??idle);
+    if(source)assign(source,idle??slot.id);
+    const trial=improve(current,[...updates.values()],current);
+    if(trial===current)continue;
+    current=trial;
+    moved.add(slot);
+    if(source)moved.add(source);
+    spare?.free.delete(idle);
+  }
+  if(current!==baseline)beforeConnect?.(baseline);
+  return current;
+}
 
 // Put an otherwise unused card back only in its own still-open slot. Place it
 // before the optimizer's assignments so their overlapping coverage wins.

@@ -1,12 +1,14 @@
 {
   "name": "holodori-desktop",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "private": true,
   "type": "module",
   "description": "Offline hololive Dreams card and material planner",
   "scripts": {
     "start": "node scripts/preview-hololive.mjs",
     "build": "node scripts/build-hololive.mjs",
+    "release": "python -B scripts/release_pipeline.py",
+    "test:release": "python -B scripts/test-release-pipeline.py",
     "test": "vitest run",
     "assets": "node scripts/import-hololive.mjs",
     "test:loading": "node scripts/verify-captured-base.mjs",

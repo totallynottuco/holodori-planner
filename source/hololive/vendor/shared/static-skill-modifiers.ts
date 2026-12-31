@@ -7,6 +7,10 @@ export const STATIC_SKILL_MODIFIER_TYPES = [
 ] as const
 export type StaticSkillModifierType = typeof STATIC_SKILL_MODIFIER_TYPES[number]
 export type StaticModifierPolicy = 'verified-only' | 'additive-assumption'
+// Formation controls support addition of permanent sources. The chart
+// client receives one coefficient per card, so keep this an explicit
+// projection policy. Evidence and recorded-play callers stay strict.
+export const OPTIMIZER_MODIFIERS: StaticModifierPolicy = 'additive-assumption'
 export function singleSourceModifier(values: readonly number[]): number | null {
   const nonzero = values.filter(value => value !== 0)
   return nonzero.length > 1 ? null : nonzero[0] ?? 0
@@ -25,16 +29,36 @@ export interface StaticSkillModifierReport {
   explanation: string
 }
 
+export function estimatedModifierTypes(reports: StaticSkillModifierReport[], team: TeamParameterReport, projectedBoardSongBonus = false) {
+  const estimates = new Set<string>()
+  if (projectedBoardSongBonus) estimates.add('Board song bonus')
+  if (team.members.some(member => member.formationStages.estimatedPassiveStack)) estimates.add('passive stats')
+  for (const report of reports) {
+    if (report.policy !== 'additive-assumption' || report.value.status !== 'resolved') continue
+    let count = 0
+    for (const source of report.sources) if (source.value.value && ++count > 1) {
+      estimates.add(report.type === STATIC_SKILL_MODIFIER_TYPES[0] ? 'score support'
+        : report.type === STATIC_SKILL_MODIFIER_TYPES[1] ? 'activation rate' : 'cooldown reduction')
+      break
+    }
+  }
+  return [...estimates]
+}
+
 /** Preserve the existing strict gate and additive diagnostic, exposing the
  * exact inputs used by the live engine instead of recalculating them in UI. */
 export function resolveStaticSkillModifier(team: TeamParameterReport, skill: SkillReport, type: StaticSkillModifierType, policy: StaticModifierPolicy): StaticSkillModifierReport {
   if (!STATIC_SKILL_MODIFIER_TYPES.includes(type) || !['verified-only', 'additive-assumption'].includes(policy)) throw new Error('Unknown static skill modifier or policy')
   const sources: StaticSkillModifierReport['sources'] = []
-  const finish = (additiveEstimate: Resolution<number>, value: Resolution<number>, explanation: string) => structuredClone({ ownerId: skill.ownerId, skillId: skill.skillId, type, policy, sources, additiveEstimate, value, explanation })
+  const finish = (additiveEstimate: Resolution<number>, value: Resolution<number>, explanation: string) => ({ ownerId: skill.ownerId, skillId: skill.skillId, type, policy, sources, additiveEstimate, value, explanation })
   if (skill.source === 'board') return finish(known(0), known(0), 'The reviewed client gives Board-granted Active skills no card modifiers.')
   const member = team.members.find(row => row.cardId === skill.ownerId)
   if (!member) return finish(missing([`board-active-modifiers:${skill.skillId}`]), missing([`board-active-modifiers:${skill.skillId}`]), 'Skill owner is absent from the selected members.')
-  const board = member.boardModifiers.find(row => row.type === type)?.value ?? known(0)
+  // All report rows are created here except the Board resolution. Copy that one
+  // value so a caller can edit diagnostics without mutating the formation.
+  const source = member.boardModifiers.find(row => row.type === type)?.value
+  const board: Resolution<number> = source?.status === 'unresolved'
+    ? { status: 'unresolved', value: null, reasons: source.reasons.slice() } : known(source?.value ?? 0)
   sources.push({ id: `board:${member.cardId}:${type}`, system: 'board', ownerCharacterId: null, description: 'Holomem Board, including Connect amplification and caps', value: board })
   for (const row of team.contributions) {
     if (row.system === 'board' || row.type !== type || row.status === 'inactive' || !row.recipientCardIds.includes(skill.ownerId)) continue

@@ -5,12 +5,14 @@ from hashlib import sha256
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 
 
@@ -43,9 +45,42 @@ def test(root, work, compiler):
     (reissued / f"core-{sha256(first_zip).hexdigest()}-000.bin").write_bytes(first_zip)
     patches = json.loads(subprocess.check_output([
         sys.executable, str(root / "scripts/prepare-core-patch.py"), str(feed / core_name),
-        str(work), "1.0.1", str(feed)
+        str(work), "1.0.1", str(feed), "--maps", str(work / "maps")
     ]))
     exercise(root, work, compiler, files, old, core, feed, core_name, patches, first_issue)
+
+
+def archived(root, work, compiler, previous, current):
+    """Benchmark two existing releases with no access to live publishing."""
+    def load(version):
+        paths = sorted((root / "release" / version / "hosted-core").glob("core-*.bin"))
+        data = b"".join(p.read_bytes() for p in paths)
+        digest = sha256(data).hexdigest()
+        if not paths or any(p.name != f"core-{digest}-{i:03}.bin" for i,p in enumerate(paths)):
+            raise ValueError("Invalid archived core")
+        return data, paths
+
+    prior, parts = load(previous)
+    core, _ = load(current)
+    feed = work / "hosted-core"
+    feed.mkdir()
+    base = work / previous / "hosted-core"
+    base.mkdir(parents=True)
+    for part in parts:
+        os.link(part, base / part.name)
+    with zipfile.ZipFile(io.BytesIO(prior)) as prior_zip, zipfile.ZipFile(io.BytesIO(core)) as new_zip:
+        old = prior_zip.read("holodori-desktop.exe")
+        files = {name: new_zip.read(name) for name in new_zip.namelist()}
+    core_name = f"core-{sha256(core).hexdigest()}-000.bin"
+    (feed / core_name).write_bytes(core)
+    start = time.monotonic()
+    patches = json.loads(subprocess.check_output([
+        sys.executable, str(root / "scripts/prepare-core-patch.py"), str(feed / core_name),
+        str(work), current, str(feed), "--maps", str(work / "maps")
+    ]))
+    size = next(feed.glob("patch*.bin")).stat().st_size
+    print(f"Patch created and verified in {time.monotonic()-start:.2f}s, {size:,} bytes", flush=True)
+    exercise(root, work, compiler, files, old, core, feed, core_name, patches, None)
 
 
 def exercise(root, work, compiler, files, old, core, feed, core_name, patches, first_issue):
@@ -67,7 +102,7 @@ def exercise(root, work, compiler, files, old, core, feed, core_name, patches, f
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Feed, directory=feed))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        definitions = dict(CoreHash=core_hash, InstalledCoreIndex=work/"installed.txt",
+        definitions = dict(CoreHash=core_hash, InstalledCoreIndex=work/"installed.txt", PatchMaps=work/"maps",
                            HostedPayloadIndex=work/"index.txt", PatchedCoreHash=patches[0]["target"],
                            PayloadUrl=f"http://127.0.0.1:{server.server_port}", MediaManifest=work/"media-packs.json",
                            WebView2Hash="0"*64)
@@ -106,6 +141,12 @@ def exercise(root, work, compiler, files, old, core, feed, core_name, patches, f
                 assert (installed/name).read_bytes() == data, (label, name)
             print(f"PASS {label}: {len(requests)} payload requests")
 
+        if first_issue is None:
+            installed.mkdir()
+            (installed/exe).write_bytes(old)
+            run(f"archived release, {len(files)} files identical", [patch_name])
+            run("repeat install after patch", [])
+            return
         run("fresh installation", [core_name])
         run("identical installed core", [])
         (installed/exe).write_bytes(old)
@@ -117,6 +158,9 @@ def exercise(root, work, compiler, files, old, core, feed, core_name, patches, f
         run("unknown or damaged executable", [core_name])
         (installed/reader).write_bytes(b"damaged")
         run("repair of same-version companion", [core_name])
+        (feed/patch_name).write_bytes(b"damaged patch")
+        (installed/exe).write_bytes(old)
+        run("damaged patch falls back to full core", [patch_name, core_name])
         (feed/patch_name).unlink()
         (installed/exe).write_bytes(old)
         run("unavailable patch falls back to full core", [patch_name, core_name])
@@ -132,4 +176,7 @@ def exercise(root, work, compiler, files, old, core, feed, core_name, patches, f
 if __name__ == "__main__":
     project = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(dir=project/".test-tmp") as folder:
-        test(project, Path(folder), sys.argv[1])
+        if len(sys.argv) == 5 and sys.argv[2] == "--benchmark":
+            archived(project, Path(folder), sys.argv[1], sys.argv[3], sys.argv[4])
+        else:
+            test(project, Path(folder), sys.argv[1])

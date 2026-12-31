@@ -18,7 +18,7 @@ function geometryFor(nodes,dreamRank) {
   const byPosition=new Map(visible.map(node=>[position(node.x,node.y),node]));
   const adjacency=new Map(visible.map(node=>[node,directions.map(([x,y])=>
     byPosition.get(position(node.x+x,node.y+y))).filter(Boolean)]));
-  const geometry={dreamRank,byId,byPosition,root:byPosition.get('0,0'),neighbors:node=>adjacency.get(node)};
+  const geometry={dreamRank,byId,byPosition,root:byPosition.get('0,0'),neighbors:node=>adjacency.get(node),states:new WeakMap()};
   boardGeometry.set(nodes,geometry);
   return geometry;
 }
@@ -38,8 +38,13 @@ function boardGraph(nodes,save,dreamRank) {
   return {...geometry,...walkBoard(geometry,new Set(save.nodes),dreamRank)};
 }
 
-function boardState(nodes,save,dreamRank) {
+export function boardState(nodes,save,dreamRank) {
   const geometry=geometryFor(nodes,dreamRank);
+  // Reachability depends on purchases, not socket assignments. Some editors
+  // reuse the array, so compare its contents before reusing a traversal.
+  const previous=geometry.states.get(save.nodes);
+  if(previous&&previous.ids.length===save.nodes.length&&previous.ids.every((id,i)=>save.nodes[i]===id))
+    return previous.state;
   const purchased=new Set();
   let spent=0;
   for(const id of save.nodes){
@@ -48,7 +53,9 @@ function boardState(nodes,save,dreamRank) {
     purchased.add(id);
     spent+=node.pts;
   }
-  return {...walkBoard(geometry,purchased,dreamRank),spent,neighbors:geometry.neighbors};
+  const state={...walkBoard(geometry,purchased,dreamRank),spent,neighbors:geometry.neighbors};
+  geometry.states.set(save.nodes,{ids:save.nodes.slice(),state});
+  return state;
 }
 
 export function boardReachability(nodes,save,dreamRank) {
@@ -115,20 +122,21 @@ export function boardFrontierPaths(nodes,save,dreamRank,branches,maxDepth=3,canE
   const state=boardState(nodes,save,dreamRank);
   if(!state)return null;
   const {queue:connected,active,spent,neighbors}=state;
-  const paths=[],sockets=[],seen=new Set(active),queue=[];
+  const paths=[],sockets=[],seen=new Set(active);
   function expand(node,previous){
     if(seen.has(node.id)||node.lock!=null&&node.lock>dreamRank||node.branch&&!branches.has(node.branch)||
       canEnter&&!canEnter(node))return;
     seen.add(node.id);
-    queue.push(previous?[...previous,node]:[node]);
+    const materials=previous?{...previous.materials}:{};
+    for(const {id,qty} of node.items)materials[id]=(materials[id]??0)+qty;
+    paths.push({path:previous?[...previous.path,node]:[node],points:(previous?.points??0)+node.pts,materials});
   }
   for(const node of connected){
     if(node.socket&&!save.cards[node.id])sockets.push(node);
     for(const next of neighbors(node))expand(next);
   }
-  for(const path of queue){
-    paths.push({path,...pathCosts(path)});
-    if(path.length<maxDepth)for(const next of neighbors(path.at(-1)))expand(next,path);
+  for(const move of paths){
+    if(move.path.length<maxDepth)for(const next of neighbors(move.path.at(-1)))expand(next,move);
   }
   return {paths,sockets,active,spent};
 }

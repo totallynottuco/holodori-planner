@@ -62,7 +62,10 @@ export function ratingDeviceClient(port){
   const client=channel(port);
   return {pipeline:(...args)=>client.call('pipeline',args),
     dispatch:(pipeline,inputs,words,groups)=>{
-      const data=inputs.map(input=>Uint32Array.from(input));
+      // Packed kernels hand off one-shot input buffers. A timeline can
+      // span multiple dispatches, so never detach a slice's backing array.
+      const data=inputs.map(input=>input instanceof Uint32Array&&input.buffer instanceof ArrayBuffer&&
+        input.byteOffset===0&&input.byteLength===input.buffer.byteLength?input:Uint32Array.from(input));
       return client.call('dispatch',[pipeline,data,words,groups],data.map(input=>input.buffer));
     },close:client.close};
 }
@@ -72,11 +75,13 @@ export function serveRatingLane(port,engine){
   serve(port,async(method,[id,payload,...args])=>{
     if(payload.account){account=payload.account;accountId=id;}
     if(id!==accountId)throw Error('The shared GPU worker lost the search account.');
-    const value=await engine[method]({...payload,account},...args);
+    // Another job may replace the lane's cached account during readback.
+    const jobAccount=account;
+    const value=await engine[method]({...payload,account:jobAccount},...args);
     const {examined,boardMoves,objectiveTrials,kernelTiming,timings,tradeTiming,timelineCache}=engine.metrics();
     const metrics={examined,boardMoves,objectiveTrials,kernelTiming,timings,tradeTiming,timelineCache};
     if(method==='plan'&&value.plan){
-      const base=boardPlanningBaseline(account.boards,payload.boardOpt);
+      const base=boardPlanningBaseline(jobAccount.boards,payload.boardOpt);
       const {saves}=value.plan;
       const omitted=Object.keys(base).filter(owner=>!Object.hasOwn(saves,owner));
       const changed=Object.fromEntries(Object.entries(saves).filter(([owner,board])=>board!==base[owner]));
@@ -86,9 +91,16 @@ export function serveRatingLane(port,engine){
   });
 }
 
-export function createGpuRatingPool(selection,catalog,leaderConcurrency,host){
-  const count=Math.min(4,Math.max(1,(navigator.hardwareConcurrency||4)-1));
+export function createGpuRatingPool(selection,catalog,leaderConcurrency,host,planBoards=true){
+  const threads=navigator.hardwareConcurrency||4;
+  const memory=navigator.deviceMemory;
+  // Board paths and Connect candidates are prepared independently for
+  // one shared device. Bound the number of resident catalog copies.
+  const limit=!planBoards?leaderConcurrency:memory<=2?2:memory<=4||threads<12?4:threads>=16?8:6;
+  const count=Math.min(limit,Math.max(1,threads-1));
   const workers=[],clients=[],free=[],scores=[],lineups=[],boards=[];
+  const waiting=new Set();
+  const active=new Uint8Array(count);
   const starting=new Set();
   const accountIds=new WeakMap(),accountsByLane=[];
   let nextAccount=0;
@@ -153,10 +165,24 @@ export function createGpuRatingPool(selection,catalog,leaderConcurrency,host){
     free.push(...clients.keys());
   }
   function pump(){
-    while(!closed&&free.length&&(lineups.length||boards.length)){
-      const index=free.shift(),job=(lineups.length?lineups:boards).shift();
+    while(!closed&&(lineups.length||boards.length)){
+      // Use idle lanes first. Only independent Board plans can overlap,
+      // and only two at a time while one waits for a GPU response.
+      const idle=free.length>0;
+      if(!idle&&(lineups.length||!boards.length||!waiting.size))break;
+      const index=idle?free.shift():waiting.values().next().value;
+      const job=(idle&&lineups.length?lineups:boards).shift();
+      active[index]++;
+      if(!idle)waiting.delete(index);
+      else if(job.method==='plan')waiting.add(index);
       const [payload,...args]=job.args;
       const {account,...query}=payload;
+      if(query.seedBoards){
+        // planBoards overlays a partial seed on the identical baseline.
+        // Keep explicit empty Boards, including any Connect removals.
+        const base=boardPlanningBaseline(account.boards,query.boardOpt);
+        query.seedBoards=Object.fromEntries(Object.entries(query.seedBoards).filter(([id,board])=>board!==base[id]));
+      }
       if(!accountIds.has(account))accountIds.set(account,nextAccount++);
       const id=accountIds.get(account);
       if(accountsByLane[index]!==id){query.account=account;accountsByLane[index]=id;}
@@ -168,7 +194,11 @@ export function createGpuRatingPool(selection,catalog,leaderConcurrency,host){
         }
         scores[index]=metrics;
         job.resolve(value);
-      },error=>{job.reject(error);close(error);}).finally(()=>{free.push(index);pump();});
+      },error=>{job.reject(error);close(error);}).finally(()=>{
+        if(--active[index]===0){waiting.delete(index);free.push(index);}
+        else waiting.add(index);
+        pump();
+      });
     }
   }
   async function enqueue(method,args){
@@ -184,8 +214,10 @@ export function createGpuRatingPool(selection,catalog,leaderConcurrency,host){
   const sum=(key)=>scores.reduce((value,lane)=>value+(lane?.[key]??0),0);
   const phaseTotals=key=>Object.fromEntries(Object.keys(scores.find(Boolean)?.[key]??{})
     .map(phase=>[phase,scores.reduce((total,lane)=>total+(lane?.[key]?.[phase]??0),0)]));
-  return {shared:true,leaderConcurrency,close,solve:(...args)=>enqueue('solve',args),
+  return {shared:true,leaderConcurrency,scoutConcurrency:leaderConcurrency===4?count:leaderConcurrency,
+    close,solve:(...args)=>enqueue('solve',args),
     plan:(...args)=>enqueue('plan',args),rankResults:(...args)=>enqueue('rankResults',args),
+    finishRating:(query,row)=>enqueue('finishRating',[query,row]).then(updated=>updated??row),
     rankFundedTeams:(...args)=>enqueue('rankFundedTeams',args),
     metrics:()=>({leaderConcurrency,hostWorkers:count,examined:sum('examined'),boardMoves:sum('boardMoves'),
       objectiveTrials:sum('objectiveTrials'),kernelTiming:phaseTotals('kernelTiming'),timings:phaseTotals('timings'),

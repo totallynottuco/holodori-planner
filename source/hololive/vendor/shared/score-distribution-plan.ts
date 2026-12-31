@@ -43,7 +43,7 @@ export function compileExpectedScoreDistribution(trace: ReturnType<typeof resolv
         songCoefficientPermil, difficultyLevel: chart.difficultyLevel, notesPerfectCoefficientSumPermil: trace.denominator.completePerfectSumPermil,
         chartScoreCoefficientPermyriad: trace.denominator.chartScoreCoefficientPermyriad,
         noteJudgementCoefficientPermil: chart.eventWeightsPermil[i], comboBonusRatio: Math.fround(Math.fround(officialComboMultiplierPermil(i + 1) - 1000) / 1000),
-        skillScoreUpRatio: ratio, boardSongBonusPermil: board
+        skillScoreUpRatio: ratio, boardSongBonusPermil: board, projectedBoardSongBonus: trace.boardSongBonus.projected
         } as const
         const perfect = calculateLiveNoteScore(input).points
         points += perfect

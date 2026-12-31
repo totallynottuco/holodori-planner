@@ -1,4 +1,4 @@
-import { exactFraction, prepareTimelineNotes, type BoundedMass, type ChartTimelineReport, type ExactFraction } from './chart-timeline'
+import { exactFraction, prepareTimelineNotes, type BoundedMass, type ChartTimelineReport, type ExactFraction, type ExpectedScoreTimeline, type TimelineNoteCache } from './chart-timeline'
 import type { OptimizerDecodedChart } from './optimizer-chart-pack'
 import type { ScoringData } from './scoring-data'
 import type { Resolution, SkillReport } from './team-parameters'
@@ -26,7 +26,21 @@ const compare = (a: ExactFraction, b: ExactFraction) => {
   return delta < 0n ? -1 : delta > 0n ? 1 : 0
 }
 const seconds = (time: ExactFraction) => Number(time.numerator) / Number(time.denominator) / 1_000_000
-const microseconds = (timeSeconds: number) => mul(clientFloatFraction(timeSeconds), f(1_000_000))
+// Slot permutations repeatedly use the same float32 times and probabilities.
+// Cache only the exact number conversion. Board and skill state remain per check.
+function cacheClientFractions(convert: (value: number) => ExactFraction) {
+  const cache = new Map<number, ExactFraction>()
+  return (value: number) => {
+    const previous = cache.get(value)
+    if (previous) return previous
+    const fraction = Object.freeze(convert(value))
+    if (cache.size >= 4096) cache.clear()
+    cache.set(value, fraction)
+    return fraction
+  }
+}
+const microseconds = cacheClientFractions(timeSeconds => mul(clientFloatFraction(timeSeconds), f(1_000_000)))
+const probabilityFraction = cacheClientFractions(clientFloatFraction)
 function wholePermil(value: ExactFraction): number {
   if (value.denominator !== '1' || BigInt(value.numerator) > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Expected safe integer modifier')
   return Number(value.numerator)
@@ -52,7 +66,7 @@ export function adjustedActiveInterval(cooldownMilliseconds: number, frequencyPe
 /** A Bernoulli expectation uses the client's float32 lottery threshold. */
 export function activeProbability(basePermil: number, boardPermil: number, specialPermil: number) {
   const calculation = clientActivationProbability(basePermil, boardPermil, [], [specialPermil])
-  return { ...calculation, value: ok(clientFloatFraction(calculation.bernoulliProbability)) }
+  return { ...calculation, value: ok(probabilityFraction(calculation.bernoulliProbability)) }
 }
 
 /** Independent Bernoulli expectation. Branches of a single proc are combined before this step. */
@@ -87,26 +101,24 @@ export interface LiveSkillAttempt {
 }
 
 /** Consumes the existing validated team/timeline boundary. No input is mutated. */
-export function resolveLiveSkillSchedule(timeline: ChartTimelineReport, chart: OptimizerDecodedChart, data: ScoringData, staticModifiers: 'additive-assumption' | 'verified-only', includeJudgementEnhance = false, identity?: Parameters<typeof resolveLiveLife>[3]) {
+export function resolveLiveSkillSchedule(timeline: ChartTimelineReport | ExpectedScoreTimeline, chart: OptimizerDecodedChart, data: ScoringData, staticModifiers: 'additive-assumption' | 'verified-only', includeJudgementEnhance = false, identity?: Parameters<typeof resolveLiveLife>[3], noteCache?: TimelineNoteCache) {
   if (!['additive-assumption', 'verified-only'].includes(staticModifiers)) throw new Error('Unknown static modifier policy')
   if (chart.identity.chartKey !== timeline.chart.identity.chartKey || chart.platform !== timeline.chart.identity.platform
     || chart.identity.indexSha256 !== data.metadata.chartIndexSha256 || chart.identity.eventBlobSha256 !== data.metadata.chartBlobSha256
     || chart.identity.sourceCommit !== data.metadata.sourceCommit || chart.identity.sourceRepository !== data.metadata.sourceRepository
     || chart.identity.catalogVersion !== data.metadata.catalogVersion) throw new Error('Live skill model input identity mismatch')
-  const notes = prepareTimelineNotes(chart)
+  const notes = noteCache?.get(chart) ?? prepareTimelineNotes(chart)
   const team = timeline.team
   const life = resolveLiveLife(chart, team.skills, data, identity)
   const modifierReports = resolveStaticSkillModifiers(team, staticModifiers)
   const mode = timeline.activeMode === 'recorded' ? 'recorded' as const : 'expected' as const
   const scheduleReasons: string[] = []
-  const noteCountBefore = (time: ExactFraction) => {
-    let low = 0, high = notes.times.length
-    while (low < high) {
-      const mid = (low + high) >>> 1, order = compare(f(notes.times[mid]), time)
-      if (order < 0) low = mid + 1
-      else high = mid
-    }
-    return low
+  // A combo threshold is reached exactly when its last required note
+  // precedes this check. Equal-time notes are still pending.
+  const comboReached = (time: ExactFraction, threshold: number) => {
+    const count = Math.ceil(threshold)
+    if (count <= 0) return true
+    return count <= notes.times.length && BigInt(notes.times[count - 1]) * BigInt(time.denominator) < BigInt(time.numerator)
   }
   const condition = (branch: SkillReport['branches'][number], time: ExactFraction): Resolution<boolean> => {
     if (branch.status === 'active') return ok(true)
@@ -117,7 +129,7 @@ export function resolveLiveSkillSchedule(timeline: ChartTimelineReport, chart: O
       // updates. Under this model's exact-time convention, equal-time notes
       // cannot satisfy the gate until a later check. Real frame/judge times
       // remain outside the ideal-time model.
-      const values = triggers.map(trigger => trigger.type === 'COMBO_GTE' ? ok(noteCountBefore(time) >= trigger.threshold)
+      const values = triggers.map(trigger => trigger.type === 'COMBO_GTE' ? ok(comboReached(time, trigger.threshold))
         : trigger.type === 'LIFE_GTE' || trigger.type === 'LIFE_LTE' ? resolveLifeCondition(trigger, life.minimum)
           : unknown<boolean>([`condition:${branch.triggerGroupId}`]))
       if (values.some(value => value.status === 'resolved' && !value.value)) return ok(false)
@@ -127,29 +139,34 @@ export function resolveLiveSkillSchedule(timeline: ChartTimelineReport, chart: O
     return unknown([`condition:${branch.triggerGroupId ?? 'unknown'}`])
   }
   const effectValue = (skill: SkillReport, type: string, time: ExactFraction): Resolution<ExactFraction> => {
-    const rows = skill.branches.flatMap(branch => {
+    // The client admits branches independently, then takes the maximum for
+    // each effect type in its Active/SP category.
+    let best = 0
+    const reasons: string[] = []
+    for (const branch of skill.branches) {
       const effects = data.activeEffects[branch.effectGroupId]
       if (!effects) throw new Error(`Missing skill effects ${branch.effectGroupId}`)
-      return effects.filter(effect => effect.type === type && effect.value > 0).map(effect => ({ branch, value: f(effect.value), condition: condition(branch, time) }))
-    })
-    const possible = rows.filter(row => row.condition.status !== 'resolved' || row.condition.value)
-    if (possible.length === 0) return ok(zero)
-    const reasons = possible.flatMap(row => row.condition.status === 'unresolved' ? row.condition.reasons : [])
-    if (reasons.length) return unknown(reasons)
-    // The client admits branches independently, then takes the maximum for
-    // each effect type in its Active/SP category. No card-specific replacement.
-    return ok(possible.reduce((best, row) => compare(row.value, best) > 0 ? row.value : best, zero))
+      for (const effect of effects) {
+        if (effect.type !== type || !(effect.value > 0)) continue
+        if (!Number.isInteger(effect.value)) throw Error('Invalid skill effect coefficient')
+        const gate = condition(branch, time)
+        if (gate.status === 'unresolved') reasons.push(...gate.reasons)
+        else if (gate.value && effect.value > best) best = effect.value
+      }
+    }
+    return reasons.length ? unknown(reasons) : ok(best === 0 ? zero : f(best))
   }
   const memberModifier = (skill: SkillReport, type: StaticSkillModifierType): Resolution<ExactFraction> =>
     map(modifierReports.find(row => row.ownerId === skill.ownerId && row.skillId === skill.skillId && row.type === type)!.value, value => f(value))
-  const specialWindows: EffectWindow[] = timeline.specialSlots.flatMap(slot => {
-    if (slot.timeMicroseconds === null) return []
+  const specialWindow = (slot: ChartTimelineReport['specialSlots'][number]): EffectWindow => {
     const skill = team.skills.find(row => row.kind === 'special' && row.skillId === slot.skillId && row.ownerId === slot.ownerId)!
-    const start = f(slot.timeMicroseconds)
-    return [{ skill, start, end: endTime(skill, start) }]
-  })
+    const start = f(slot.timeMicroseconds!)
+    return { skill, start, end: endTime(skill, start) }
+  }
+  const specialWindows = timeline.specialSlots.filter(slot => slot.timeMicroseconds !== null).map(specialWindow)
   const within = (time: ExactFraction, start: ExactFraction, end: ExactFraction) => compare(time, start) >= 0 && compare(time, end) < 0
   const specialAt = (time: ExactFraction, type: string, phase: 'active-check' | 'note' = 'note'): Resolution<ExactFraction> => {
+    if (!specialWindows.length) return ok(zero)
     // UpdateSkill processes Active checks before admitting new SP effects;
     // ManualUpdate removes expired effects only afterward. At an exact-time
     // check, an ending SP still exists and a starting SP does not yet exist.
@@ -162,6 +179,9 @@ export function resolveLiveSkillSchedule(timeline: ChartTimelineReport, chart: O
     return reasons.length ? unknown(reasons) : ok(values.reduce((best, value) => compare(value.value!, best) > 0 ? value.value! : best, zero))
   }
   const attempts: LiveSkillAttempt[] = []
+  // The lottery uses the SP boost at the check instant. Reordering a formation
+  // changes this input, but not the card's base rate, Board rate or cooldown.
+  const lotteries: Array<(special: Resolution<ExactFraction>) => { probability: Resolution<ExactFraction>; calculation: ReturnType<typeof activeProbability> | null }> = []
   const enhances = (skill: SkillReport, time: ExactFraction): Resolution<boolean> => {
     // JUDGEMENT_ENHANCE is a flag with source value 0, not a numeric bonus.
     const values = skill.branches.filter(branch => data.activeEffects[branch.effectGroupId].some(effect => effect.type === 'JUDGEMENT_ENHANCE')).map(branch => condition(branch, time))
@@ -186,29 +206,33 @@ export function resolveLiveSkillSchedule(timeline: ChartTimelineReport, chart: O
       }
     }
     schedules.push({ ownerId: skill.ownerId, skillId: skill.skillId, intervalMicroseconds: interval, generatedChecks: mode === 'expected' ? starts.length : 0 })
-    for (const [index, start] of starts.entries()) {
-      const board = memberModifier(skill, PROBABILITY), special = specialAt(start, PROBABILITY, 'active-check')
-      let calculation: ReturnType<typeof activeProbability> | null = null
-      let probability: Resolution<ExactFraction> = ok(one)
-      if (mode === 'expected') {
-        if (board.status === 'unresolved' || special.status === 'unresolved') probability = unknown([...(board.status === 'unresolved' ? board.reasons : []), ...(special.status === 'unresolved' ? special.reasons : [])])
-        else {
-          calculation = activeProbability(skill.definition.activationProbabilityPermil!, wholePermil(board.value), wholePermil(special.value))
-          probability = calculation.value
-        }
+    if (!starts.length) continue
+    const board = memberModifier(skill, PROBABILITY), support = memberModifier(skill, SUPPORT)
+    const lottery = (special: Resolution<ExactFraction>) => {
+      if (mode !== 'expected') return { probability: ok(one), calculation: null }
+      if (board.status === 'unresolved' || special.status === 'unresolved') return {
+        probability: unknown<ExactFraction>([...(board.status === 'unresolved' ? board.reasons : []), ...(special.status === 'unresolved' ? special.reasons : [])]),
+        calculation: null
       }
+      const calculation = activeProbability(skill.definition.activationProbabilityPermil!, wholePermil(board.value), wholePermil(special.value))
+      return { probability: calculation.value, calculation }
+    }
+    for (const [index, start] of starts.entries()) {
+      const special = specialAt(start, PROBABILITY, 'active-check')
+      const { probability, calculation } = lottery(special)
+      lotteries.push(lottery)
       attempts.push({ id: `${skill.ownerId}:${skill.skillId}:${index + 1}`, ownerId: skill.ownerId, skillId: skill.skillId, level: skill.level,
         startMicroseconds: start, endMicroseconds: endTime(skill, start), probability, probabilityCalculation: calculation,
-        rawScoreUpPermil: effectValue(skill, SCORE, start), staticSupportPermil: memberModifier(skill, SUPPORT),
+        rawScoreUpPermil: effectValue(skill, SCORE, start), staticSupportPermil: support,
         ...(includeJudgementEnhance ? { judgementEnhance: enhances(skill, start) } : {}) })
     }
   }
-  return { notes, team, life, modifierReports, mode, scheduleReasons, schedules, attempts, specialWindows, effectValue, within, specialAt, enhances }
+  return { notes, team, life, modifierReports, mode, scheduleReasons, schedules, attempts, lotteries, specialWindows, specialWindow, effectValue, within, specialAt, enhances }
 }
 
-export function resolveLiveSkillModel(timeline: ChartTimelineReport, chart: OptimizerDecodedChart, data: ScoringData, staticModifiers: 'additive-assumption' | 'verified-only' = 'additive-assumption', includeJudgementEnhance = false, identity?: Parameters<typeof resolveLiveLife>[3]) {
+export function resolveLiveSkillModel(timeline: ChartTimelineReport, chart: OptimizerDecodedChart, data: ScoringData, staticModifiers: 'additive-assumption' | 'verified-only' = 'additive-assumption', includeJudgementEnhance = false, identity?: Parameters<typeof resolveLiveLife>[3], noteCache?: TimelineNoteCache) {
   const { notes, team, life, modifierReports, mode, scheduleReasons, schedules, attempts, specialWindows, effectValue, within, specialAt, enhances } =
-    resolveLiveSkillSchedule(timeline, chart, data, staticModifiers, includeJudgementEnhance, identity)
+    resolveLiveSkillSchedule(timeline, chart, data, staticModifiers, includeJudgementEnhance, identity, noteCache)
   const dependencies = new Set<string>()
   type Candidate = { attemptId: string; probability: Resolution<ExactFraction>; supportedScoreUpPermil: Resolution<ExactFraction> }
   const events: Array<{ timeMicroseconds: number; noteCount: number; candidates: Candidate[]; specialSupportPermil: Resolution<ExactFraction>; expectedScoreUpPermil: Resolution<ExactFraction> }> = []

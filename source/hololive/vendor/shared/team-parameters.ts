@@ -1,13 +1,14 @@
 import { z } from 'zod'
 import {
-  accountManifest, accountCharactersById, accountCostumesById, availableAccountCostumes,
+  accountManifest, accountCharactersById, accountCostumesById,
   resolveCardParameters, resolveBoardNodes, connectedBoardNodeIds, boardConnectBonusPermilByNode,
   amplifyBoardEffectValue, limitBoardEffectValue, applyCardParameterBonuses, boardTargetMatchesCard,
   memoryParameterBonusPermil, type BoardNodeEffect
 } from './account-data'
-import type { AppProfileV2, CardStat } from './types'
+import type { AccountBoardState, AppProfileV2, CardStat } from './types'
 import type { ScoringData, ScoringSkill, ScoringTrigger } from './scoring-data'
 import { resolveFormationTotal } from './formation-total'
+import type { StaticModifierPolicy } from './static-skill-modifiers'
 import { resolveOverallPower } from './overall-power'
 
 export const SCORING_MODEL_VERSION = 'team-parameters-v5'
@@ -131,7 +132,73 @@ export function cardSkillLevels(cardId: string, bloomStage: number, data: Scorin
 /** Pure static calculation. Callers supply a prepared profile and verified scoring data. */
 export interface ObservedFormationBonuses {memoryPermil?:number;upgradePermyriad?:number}
 
-export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelection, data: ScoringData, observed?: ObservedFormationBonuses, platform?: 'mobile' | 'pc'): TeamParameterReport {
+export function boardSongCondition(effect: BoardNodeEffect, owner: string, song: ScoringData['songs'][string], data: ScoringData): boolean | null {
+  const condition = effect.passiveCondition
+  if (!condition) return true
+  const matches = (test: (id: string) => boolean) =>
+    song.singerType === 'all' && !song.characterIds.length ? null : song.characterIds.some(test)
+  switch (condition.kind) {
+    case 'song-character': return matches(id => condition.characterIds.includes(id))
+    case 'song-group': return matches(id => Boolean(data.groups[condition.groupId!]?.characterIds.includes(id)))
+    case 'owner-song': return matches(id => id === owner)
+    case 'owner-singer-type': return song.singerType === condition.singerType ? matches(id => id === owner) : false
+    default: return null
+  }
+}
+
+function resolveBoardEffects(board: AccountBoardState, blooms: ReadonlyMap<string, number>) {
+  const nodes = resolveBoardNodes(board.characterId)
+  const connected = connectedBoardNodeIds(nodes, board.unlockedNodeIds)
+  const bonuses = boardConnectBonusPermilByNode(nodes, connected, board.connectAssignments, blooms)
+  return nodes.flatMap(node => {
+    const effect = node.effect
+    if (!connected.has(node.groupId) || !effect) return []
+    const type = effect.type.replace('SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_', '')
+    // Skill-level selectors are discrete, not Connect-amplified percentages.
+    const connectBonusPermil = type.startsWith('LIVE_DECK_LEADER_ACTIVE_SKILL_') ? 0 : bonuses.get(node.groupId) ?? 0
+    const value = amplifyBoardEffectValue(effect.value, connectBonusPermil)
+    return [{ node, effect, type, connectBonusPermil, value }]
+  })
+}
+
+// One cache per scoring catalog and search. Never cache the leader, target
+// or song conditions. A Connect card may change Bloom during Next upgrades.
+export function createFormationBoardCache() {
+  const cache = new WeakMap<string[], {
+    owner: string, ids: string[], assignments: [string, string | null, number][],
+    effects: ReturnType<typeof resolveBoardEffects>
+  }>()
+  return (board: AccountBoardState, blooms: ReadonlyMap<string, number>) => {
+    const { unlockedNodeIds: ids, connectAssignments: assignments } = board
+    const hit = cache.get(ids)
+    if (hit && hit.owner === board.characterId && hit.ids.length === ids.length &&
+        hit.ids.every((id, i) => id === ids[i]) && hit.assignments.length === Object.keys(assignments).length &&
+        hit.assignments.every(([slot, card, bloom]) => assignments[slot] === card && (!card || (blooms.get(card) ?? 0) === bloom)))
+      return hit.effects
+    const effects = resolveBoardEffects(board, blooms)
+    cache.set(ids, { owner: board.characterId, ids: ids.slice(), effects,
+      assignments: Object.entries(assignments).map(([slot, card]) => [slot, card, card ? blooms.get(card) ?? 0 : 0]) })
+    return effects
+  }
+}
+
+export interface FormationOptions {
+  modifierPolicy?: StaticModifierPolicy
+  /** Report just the tied recipients whose place in the lineup decides a cutoff. */
+  onSlotCutoff?: (candidates: string[], take: number) => void
+  /** Search only consumes applicable effects. Full reports retain inactive rows. */
+  omitInactiveBoardEffects?: boolean
+  boardEffects?: ReturnType<typeof createFormationBoardCache>
+  // Prepared only for a search's immutable roster. A pull, Bloom or custom
+  // training projection uses a separate cards object and its own bonuses.
+  roster?: {
+    cards: AppProfileV2['cards']
+    blooms: ReadonlyMap<string, number>
+    bonus?: TeamParameterReport['rosterBonus']
+  }
+}
+
+export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelection, data: ScoringData, observed?: ObservedFormationBonuses, platform?: 'mobile' | 'pc', options: FormationOptions = {}): TeamParameterReport {
   const selection = teamSelectionSchema.parse(input)
   if (new Set(selection.memberCardIds).size !== 5) throw new Error('The lineup must contain five different cards')
   const selected = selection.memberCardIds.map(cardId => {
@@ -147,7 +214,9 @@ export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelectio
   const leader = accountCharactersById.get(selection.leaderCharacterId)
   if (!leader || !profile.account.unlockedCharacterIds.includes(leader.id)) throw new Error('The selected leader must be unlocked')
   const outfit = accountCostumesById.get(selection.outfitId)
-  if (!outfit || outfit.characterId !== leader.id || !availableAccountCostumes(Object.keys(profile.cards), profile.account.ownedCostumeIds).some(row => row.id === outfit.id)) throw new Error('The selected outfit must be available and belong to the leader')
+  if (!outfit || outfit.characterId !== leader.id ||
+      !(outfit.isDefault || Object.hasOwn(profile.cards, outfit.sourceCardId) || profile.account.ownedCostumeIds.includes(outfit.id)))
+    throw new Error('The selected outfit must be available and belong to the leader')
   const song = data.songs[selection.songId]
   if (!song) throw new Error(`Unknown song ${selection.songId}`)
   const inGroup = (groupId: string, characterId: string): boolean => Boolean(data.groups[groupId]?.characterIds.includes(characterId))
@@ -193,11 +262,33 @@ export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelectio
       const matching = selected.filter(card => target.type === 'ALL' || target.type === 'SELF' && card.characterId === ownerCharacterId || target.type === 'ATTRIBUTE' && accountManifest.cardParameterProfiles[card.id].attribute === target.attribute || target.type === 'CHARACTER_GROUPING' && inGroup(target.groupId!, card.characterId)).map(card => card.id)
       // Android 1.3.0 verifies both predicates for leader skills. For card attribute passives, the
       // optimizer also uses formation order and reports the unverified server-side selection.
-      const ordered = target.type === 'ATTRIBUTE' || (platform === 'mobile' && kind === 'leader' && target.type === 'CHARACTER_GROUPING')
+      const parameter = parameterEffect(effect.type)
+      const projectGroup = platform === 'mobile' && options.modifierPolicy === 'additive-assumption' &&
+        kind === 'passive' && target.type === 'CHARACTER_GROUPING' && target.targetCount !== null &&
+        matching.length > target.targetCount && branch.status === 'active'
+      if (projectGroup) {
+        // Match the optimizer's group passive projection. Stable ties keep slot order.
+        const priority = new Map(matching.map(id => {
+          const card = profile.cards[id]
+          const base = resolveCardParameters(id, card.level, card.bloomStage).stats
+          return [id, parameter.stats.length === 1 ? base[parameter.stats[0]] : base.performance + base.technique + base.sense]
+        }))
+        matching.sort((a,b) => priority.get(b)! - priority.get(a)!)
+        const count = target.targetCount
+        if (options.onSlotCutoff && count !== null && count > 0) {
+          const boundary = priority.get(matching[count - 1])
+          if (priority.get(matching[count]) === boundary) {
+            const tied = matching.filter(id => priority.get(id) === boundary)
+            options.onSlotCutoff(tied, count - matching.indexOf(tied[0]))
+          }
+        }
+      }
+      const ordered = projectGroup || target.type === 'ATTRIBUTE' || (platform === 'mobile' && kind === 'leader' && target.type === 'CHARACTER_GROUPING')
+      if (!projectGroup && ordered && branch.status !== 'inactive' && target.targetCount !== null &&
+          target.targetCount > 0 && matching.length > target.targetCount) options.onSlotCutoff?.(matching, target.targetCount)
       const eligible = ordered && target.targetCount !== null ? matching.slice(0, target.targetCount) : matching
       const ambiguous = branch.status !== 'inactive' && target.targetCount !== null && eligible.length > target.targetCount
       const id = `${skill.id}:${levelNumber}:${branch.kind}:${effect.number}`
-      const parameter = parameterEffect(effect.type)
       const status = branch.status === 'inactive' || eligible.length === 0 ? 'inactive' : ambiguous || branch.status === 'deferred' || branch.status === 'unresolved' ? 'unresolved' : 'active'
       const reason = branch.status === 'inactive' ? branch.reason : eligible.length === 0 ? 'No eligible lineup member' : ambiguous ? `Recipient selection is unverified: ${target.targetCount} of ${eligible.length} eligible members` : branch.reason
       contributions.push({ id, system: kind, sourceId: skill.id, ownerCharacterId, description: effect.description, type: effect.type, value: effect.value, ...parameter, recipientCardIds: eligible,
@@ -218,35 +309,22 @@ export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelectio
     const trigger = effect.characterTriggerType
     if (trigger.endsWith('_SET_LIVE_LEADER') && owner !== leader.id || trigger.endsWith('_WORK')) return false
     if (!trigger.endsWith('_ALWAYS') && !trigger.endsWith('_SET_LIVE_LEADER')) return null
-    const condition = effect.passiveCondition
-    if (!condition) return true
-    switch (condition.kind) {
-      case 'song-character': return songMatches(id => condition.characterIds.includes(id))
-      case 'song-group': return songMatches(id => inGroup(condition.groupId!, id))
-      case 'owner-song': return songMatches(id => id === owner)
-      case 'owner-singer-type': return song.singerType === condition.singerType ? songMatches(id => id === owner) : false
-      default: return null
-    }
+    return boardSongCondition(effect, owner, song, data)
   }
-  const blooms = new Map(Object.values(profile.cards).map(card => [card.cardId, card.bloomStage]))
+  const roster = options.roster?.cards === profile.cards ? options.roster : undefined
+  const blooms = roster?.blooms ?? new Map(Object.values(profile.cards).map(card => [card.cardId, card.bloomStage]))
   const boardSkills = new Map<string, { level: number; learned: boolean }>()
   for (const board of Object.values(profile.account.boards).sort((a, b) => a.characterId.localeCompare(b.characterId))) {
-    const nodes = resolveBoardNodes(board.characterId)
-    const connected = connectedBoardNodeIds(nodes, board.unlockedNodeIds)
-    const bonuses = boardConnectBonusPermilByNode(nodes, connected, board.connectAssignments, blooms)
-    for (const node of nodes) {
-      const effect = node.effect
-      if (!connected.has(node.groupId) || !effect) continue
-      const type = effect.type.replace('SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_', '')
+    const effects = (options.boardEffects ?? resolveBoardEffects)(board, blooms)
+    for (const { node, effect, type, connectBonusPermil, value } of effects) {
       const activation = (node.type === 'leader' && board.characterId !== leader.id || node.type === 'card' && !memberCharacters.has(board.characterId)) ? false : boardCondition(effect, board.characterId)
+      if (options.omitInactiveBoardEffects && activation === false) continue
       const recipients = selected.filter(card => !effect.target || boardTargetMatchesCard(effect.target, board.characterId, accountManifest.cardParameterProfiles[card.id], inGroup)).map(card => card.id)
+      if (options.omitInactiveBoardEffects && effect.target && !recipients.length) continue
       const parameter = parameterEffect(type)
       const status = activation === false || effect.target && recipients.length === 0 ? 'inactive' : activation === null || effect.target?.kind === 'unknown' ? 'unresolved' : 'active'
       const id = `board:${board.characterId}:${node.groupId}`
       const reason = status === 'inactive' ? 'Board role, song condition, or target does not match this selection' : status === 'unresolved' ? song.singerType === 'all' && !song.characterIds.length ? 'ALL song singer membership is not enumerated by the source' : 'Unknown Board activation or target rule' : null
-      // Skill-level selectors are discrete, not Connect-amplified percentages.
-      const connectBonusPermil = type.startsWith('LIVE_DECK_LEADER_ACTIVE_SKILL_') ? 0 : bonuses.get(node.groupId) ?? 0
-      const value = amplifyBoardEffectValue(effect.value, connectBonusPermil)
       contributions.push({ id, system: 'board', sourceId: node.effectId ?? node.id, ownerCharacterId: board.characterId, description: node.description, type, value, ...parameter, recipientCardIds: recipients, status, reason, connectBonusPermil, originalValue: effect.value })
       if (status === 'unresolved') issues.push({ id, sourceId: node.id, reason: reason!, affects: recipients.flatMap(cardId => parameter.stats.map(stat => `${cardId}.${stat}`)) })
       if (status === 'active' && effect.liveActiveSkillId) {
@@ -261,7 +339,7 @@ export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelectio
   const memory = observed?.memoryPermil ?? memoryParameterBonusPermil(profile.account.memoriesCollected)
   if (memory) contributions.push({ id: 'memories', sourceId: `PosterCollectEffect:${profile.account.memoriesCollected}`, system: 'memory', ownerCharacterId: null, description: `${profile.account.memoriesCollected} Memories: ${memory} permil all parameters`, type: 'ALL_PARAMETER_UP_PERMIL_UP', value: memory, unit: 'permil', stats: [...stats], recipientCardIds: [...selection.memberCardIds], status: 'active', reason: null, connectBonusPermil: 0, originalValue: memory })
 
-  const rosterBonus = observed?.upgradePermyriad===undefined ? resolveRosterBonus(profile, data) : {
+  const rosterBonus = observed?.upgradePermyriad===undefined ? roster?.bonus ?? resolveRosterBonus(profile, data) : {
     permyriad:resolved(observed.upgradePermyriad),
     formationApplication:resolved(observed.upgradePermyriad?'member-subtotal-before-memory' as const:'identity' as const),
     knownSubtotalPermyriad:observed.upgradePermyriad,capPermyriad:5000 as const,contributions:[],
@@ -274,26 +352,30 @@ export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelectio
     const inherent = resolveCardParameters(card.id, saved.level, saved.bloomStage).stats
     const received = contributions.filter(row => row.recipientCardIds.includes(card.id) && row.status !== 'inactive')
     const flat = emptyStats(), permil = emptyStats()
-    const boardByType = new Map<string, number>()
-    for (const row of received) if (row.system === 'board' && row.status === 'active') boardByType.set(row.type, (boardByType.get(row.type) ?? 0) + row.value)
-    const knownBoardModifiers = [...boardByType].map(([type, sumBeforeCap]) => ({ type, sumBeforeCap, value: limitBoardEffectValue(`SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_${type}`, sumBeforeCap) }))
-    const boardTypes = new Set(received.filter(row => row.system === 'board').map(row => row.type))
-    const boardModifiers = [...boardTypes].map(type => {
-      const missing = received.filter(row => row.system === 'board' && row.type === type && row.status === 'unresolved').map(row => row.id)
-      const known = knownBoardModifiers.find(row => row.type === type)
-      return { type, knownSumBeforeCap: known?.sumBeforeCap ?? 0, value: missing.length ? unresolvedValue<number>(missing) : resolved(known?.value ?? 0) }
-    })
-    for (const row of knownBoardModifiers) {
-      const parameter = parameterEffect(row.type)
-      for (const stat of parameter.stats) (parameter.unit === 'flat' ? flat : permil)[stat] += row.value
+    const boardByType = new Map<string, { sum: number; missing: string[] }>()
+    const unresolvedBoard: ParameterContribution[] = []
+    for (const row of received) if (row.system === 'board') {
+      let group = boardByType.get(row.type)
+      if (!group) boardByType.set(row.type, group = { sum: 0, missing: [] })
+      if (row.status === 'active') group.sum += row.value
+      else if (row.status === 'unresolved') {
+        group.missing.push(row.id)
+        unresolvedBoard.push(row)
+      }
     }
+    const boardModifiers = [...boardByType].map(([type, { sum, missing }]) => {
+      const value = limitBoardEffectValue(`SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_${type}`, sum)
+      const parameter = parameterEffect(type)
+      for (const stat of parameter.stats) (parameter.unit === 'flat' ? flat : permil)[stat] += value
+      return { type, knownSumBeforeCap: sum, value: missing.length ? unresolvedValue<number>(missing) : resolved(value) }
+    })
     const boardStats = applyCardParameterBonuses(inherent, flat, permil)
     const boardStage = Object.fromEntries(stats.map(stat => {
-      const missing = received.filter(row => row.system === 'board' && row.status === 'unresolved' && row.stats.includes(stat)).map(row => row.id)
+      const missing = unresolvedBoard.filter(row => row.stats.includes(stat)).map(row => row.id)
       return [stat, missing.length ? unresolvedValue<number>(missing) : resolved(boardStats[stat])]
     })) as Record<CardStat, Resolution<number>>
     const { parameters, parameterTotal, unresolved, ...formationStages } = resolveFormationTotal({ cardId: card.id, inherentStats: inherent,
-      inherentAndBoardStats: boardStage, contributions: received,
+      inherentAndBoardStats: boardStage, contributions: received, estimatePassiveStack: options.modifierPolicy === 'additive-assumption',
       rosterPermyriad: rosterBonus.permyriad.status === 'resolved' ? rosterBonus.permyriad : unresolvedValue(['roster-metadata']) })
     issues.push(...unresolved)
     return { cardId: card.id, characterId: card.characterId, level: saved.level, bloomStage: saved.bloomStage, inherentStats: inherent, inherentAndBoardStats: boardStage, boardModifiers, parameters, parameterTotal, formationStages, contributionIds: received.map(row => row.id) }

@@ -1,10 +1,52 @@
 import {boardPlanningBaseline,boardProtection} from './board-protection';
-import {affectsTeam,boardFrontierPaths,boardPointsAtRank,boardReachability} from './unit-score-board-search';
+import {affectsTeam,boardState,boardPointsAtRank,boardReachability} from './unit-score-board-search';
 import {referenceBoardNodeValues,referenceBoardSongMatches,referenceBoardTargetMatches,referenceSongBonus} from './reference-rating-math';
 import {protectedBoardBonus} from './gpu-board-bonus-targets';
 import {fund} from './board-refinement-budget';
 
 const empty={nodes:[],cards:{}};
+
+// A shorter path may cost more Board Points, cubes or hexas. At each junction
+// keep the routes that can afford different continuations. Nonnegative costs
+// mean that a cycle can never improve on a route already at the same node.
+export function affordableBoardPaths(graph,dreamRank,branches,room,available,restored){
+  const routes=new Map(),queue=[],noCost={};
+  function noMore(a,b){
+    if(a.points>b.points)return false;
+    if(a.cost!==b.cost)for(const id in a.cost)if(a.cost[id]>(b.cost[id]??0))return false;
+    return true;
+  }
+  function extend(node,previous){
+    if(graph.active.has(node.id)||node===previous?.previous?.node||
+      node.lock!=null&&node.lock>dreamRank||node.branch&&!branches.has(node.branch))return;
+    const points=(previous?.points??0)+node.pts;
+    if(points>room)return;
+    const choices=routes.get(node);
+    let cost=previous?.cost??noCost;
+    if(available&&node.items.length&&!restored?.has(node.id)){
+      cost={...cost};
+      for(const {id,qty} of node.items){
+        const total=(cost[id]??0)+qty;
+        if(total>available(id))return;
+        cost[id]=total;
+      }
+    }
+    const route={node,previous,points,cost,stale:false};
+    if(choices){
+      for(const old of choices)if(noMore(old,route))return;
+      for(let i=choices.length-1;i>=0;i--)if(noMore(route,choices[i])){
+        choices[i].stale=true;
+        choices.splice(i,1);
+      }
+      choices.push(route);
+    }else routes.set(node,[route]);
+    queue.push(route);
+  }
+  for(const node of graph.queue)for(const next of graph.neighbors(node))extend(next,null);
+  for(const route of queue)if(!route.stale)
+    for(const next of graph.neighbors(route.node))extend(next,route);
+  return routes;
+}
 
 // Finish the funded layout, independently of the trial limits on expensive
 // trades. Only additions (including cancelling a reset) are allowed here.
@@ -39,13 +81,11 @@ export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,co
     if(!nodes||!Number.isInteger(rank)||boardProtection(opt,owner)==='locked')continue;
     const original=baseline[owner]??empty,board=plan.saves[owner]??original;
     const budget=boardPointsAtRank(data.boardPointLadder,rank);
-    // Stock can only fall while adding nodes. Exclude impossible edges
-    // early so they cannot hide an affordable route to the same target.
-    const canEnter=opt.infiniteMaterials?undefined:node=>opt.noRefund&&original.nodes.includes(node.id)||
-      node.items.every(({id,qty})=>qty<=available(id));
-    const graph=boardFrontierPaths(nodes,board,dreamRank,branches,nodes.length,canEnter);
+    const graph=boardState(nodes,board,dreamRank);
     if(!graph||graph.spent>=budget)continue;
     const room=budget-graph.spent;
+    const routes=affordableBoardPaths(graph,dreamRank,branches,requireSpare?Infinity:room,
+      opt.infiniteMaterials?null:available,opt.noRefund?new Set(original.nodes):null);
     const useful=node=>{
       if(node.kind==='activeFreq'||node.kind==='activeChance')return false;
       if(!node.songTrigger)return affectsTeam(node,owner,order,leader);
@@ -53,27 +93,30 @@ export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,co
       return node.kind==='songBonus'?node.charTrigger!=='SET_LIVE_LEADER'||owner===leader:
         affectsTeam({...node,songTrigger:null},owner,order,leader);
     };
-    const paths=graph.paths.filter(({path,points})=>points<=room&&useful(path.at(-1)));
-    if(!paths.length)continue;
-    if(requireSpare){
-      const reachable=new Set();
-      for(const {path} of graph.paths){
-        const node=path.at(-1);
-        if(useful(node)||node.socket||affectsTeam(node,owner,order,leader)||
-          protectedBoardBonus(node,opt.keep?.targets??{}))
-          for(const step of path)reachable.add(step);
+    const targets=new Set(),reachable=requireSpare?new Set():null;
+    let required=0;
+    for(const [node,choices] of routes){
+      const wanted=useful(node);
+      if(wanted&&choices.some(c=>c.points<=room))targets.add(node);
+      if(requireSpare&&(wanted||node.socket||affectsTeam(node,owner,order,leader)||
+        protectedBoardBonus(node,opt.keep?.targets??{}))){
+        for(let step=choices[0];step&&!reachable.has(step.node);step=step.previous){
+          reachable.add(step.node);
+          required+=step.node.pts;
+        }
+        if(required>room)break;
       }
-      let required=0;
-      for(const step of reachable)required+=step.pts;
-      if(required>room)continue;
     }
-    const info={owner,original,nodes,budget,dreamRank,byId:new Map(nodes.map(n=>[n.id,n]))};
-    const state={info,board,room,added:new Set(),effects:new Map()};
+    if(!targets.size||required>room)continue;
+    const info={owner,original,nodes,budget,dreamRank};
+    const state={info,board,room,neighbors:graph.neighbors,added:new Set(),effects:new Map()};
     // A newly reached node can already be in the footprint of an occupied slot.
-    const preview={cards:board.cards,nodes:board.nodes.concat(graph.paths.map(p=>p.path.at(-1).id))};
-    for(const effect of referenceBoardNodeValues(owner,data,{[owner]:preview},roster,dreamRank)){
+    const effects=Object.keys(board.cards).length?referenceBoardNodeValues(owner,data,{
+      [owner]:{cards:board.cards,nodes:board.nodes.concat(Array.from(routes.keys(),n=>n.id))}
+    },roster,dreamRank):Array.from(targets,node=>({node,value:node.value}));
+    for(const effect of effects){
       const {node,value}=effect;
-      if(graph.active.has(node.id)||!useful(node))continue;
+      if(!targets.has(node))continue;
       if(node.kind==='paramGroup'){
         const indices=order.flatMap((c,i)=>c.groupingIds.includes(node.targetGrouping)?[i]:[]);
         state.effects.set(node,{pool:groups,indices,cap:groupCap,value,multiplier:3});
@@ -86,11 +129,17 @@ export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,co
         state.effects.set(node,{gain:value*count*weight*(node.kind.startsWith('param')?3:1)});
       }
     }
-    for(const {path,points} of paths){
-      const end=state.effects.get(path.at(-1));
-      if(!gain(end))continue;
-      const value=path.reduce((sum,n)=>sum+gain(state.effects.get(n)),0);
-      candidates.push({state,path,priority:value/Math.max(1,points)});
+    for(const node of targets){
+      if(!gain(state.effects.get(node)))continue;
+      for(const route of routes.get(node)){
+        if(route.points>room)continue;
+        let value=0,length=0;
+        for(let step=route;step;step=step.previous){
+          length++;
+          value+=gain(state.effects.get(step.node));
+        }
+        candidates.push({state,route,length,priority:value/Math.max(1,route.points)});
+      }
     }
   }
 
@@ -101,12 +150,19 @@ export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,co
     return multiplier*indices.reduce((sum,i)=>sum+Math.min(value,Math.max(0,cap-pool[i])),0);
   }
   const changes=new Set();
-  candidates.sort((a,b)=>b.priority-a.priority||a.path.length-b.path.length);
-  for(const {state,path} of candidates){
-    const {added,effects,info}=state,end=path.at(-1);
+  candidates.sort((a,b)=>b.priority-a.priority||a.length-b.length);
+  for(const {state,route} of candidates){
+    const {added,effects,info}=state,end=route.node;
     if(added.has(end)||!gain(effects.get(end)))continue;
-    const extra=path.filter(n=>n.pts&&!added.has(n));
-    const points=extra.reduce((sum,n)=>sum+n.pts,0);
+    // Earlier purchases may now touch the route. Price only the suffix
+    // from that junction, even if the new link came from a different path.
+    const extra=[];
+    let points=0;
+    for(let step=route;step;step=step.previous){
+      const node=step.node;
+      if(node.pts){extra.push(node);points+=node.pts;}
+      if(step.previous&&added.size&&state.neighbors(node).some(other=>added.has(other)))break;
+    }
     if(!points||points>state.room)continue;
     if(!opt.infiniteMaterials){
       const cost={};
@@ -117,7 +173,7 @@ export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,co
       if(Object.keys(cost).some(id=>cost[id]>available(id)))continue;
       for(const id in cost)stock[id]-=cost[id];
     }
-    for(const node of extra){
+    for(const node of extra.reverse()){
       added.add(node);
       const effect=effects.get(node);
       if(effect?.pool)for(const i of effect.indices)effect.pool[i]+=effect.value;
@@ -127,8 +183,10 @@ export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,co
   }
   if(!changes.size)return plan;
   const updates=new Map();
-  for(const {info,board,added} of changes)if(added.size)
+  for(const {info,board,added} of changes)if(added.size){
+    info.byId=new Map(info.nodes.map(n=>[n.id,n]));
     updates.set(info.owner,{info,board:{...board,nodes:board.nodes.concat([...added].map(n=>n.id))}});
+  }
   return updates.size&&fund(plan,updates,opt)||plan;
 }
 

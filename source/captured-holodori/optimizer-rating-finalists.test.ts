@@ -32,6 +32,25 @@ function ratingChart(id:string){
   return {song,chart,charts:[chart],coefficient:chart.coefficient,referenceScore:0,songBonus:0};
 }
 
+it('replays single-owner Board trials exactly without modifying the baseline or sharing PC timing',()=>{
+  const {account,options}=prepareReferenceSearch(data,input);
+  const boardOwners=Object.keys(data.boards);
+  const local={...data,boardOwners,boardOwnerIndices:new Map(boardOwners.map((id,i)=>[id,i])),
+    boardEffects:(_owner,_save,_roster,_rank,read)=>[read('always'),read('leader'),read('song')]};
+  const chart={...options,scoringMode:'chart',songId:'m0049',difficulty:'expert',pc:false};
+  const base=createReferenceScoreContext(local,account.owned,{},account.ranks,chart,input.dreamRank);
+  const trial=createReferenceScoreContext(local,account.owned,funded,account.ranks,chart,input.dreamRank,base,leader);
+  const full=createReferenceScoreContext(data,account.owned,funded,account.ranks,chart,input.dreamRank);
+  const pc=createReferenceScoreContext(data,account.owned,funded,account.ranks,{...chart,pc:true},input.dreamRank);
+  const score=ctx=>evaluateReferenceTeam(ctx,team,outfitId,leader);
+  expect(trial.scenarios).toBe(full.scenarios);
+  expect(trial.scenarios).not.toBe(pc.scenarios);
+  expect(score(trial)).toEqual(score(full));
+  expect([...trial.board]).toEqual([...full.board]);
+  expect(trial.allSongEffects).toEqual(full.allSongEffects);
+  expect([...base.board]).toEqual([...createReferenceScoreContext(data,account.owned,{},account.ranks,chart,input.dreamRank).board]);
+});
+
 it('checks Watame before starting Flare’s fourth-slot Special on SPARKS Expert',()=>{
   const {seed,capture}=sparksFixture;
   const {order,outfitId,leaderChar}=capture.result.flatMap(row=>row.results??[])[0];

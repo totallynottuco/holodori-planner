@@ -11,10 +11,10 @@ struct Options { count: u32, maximumOnly: u32, pad1: u32, pad2: u32 }
 fn scoreTimelines(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= options.count) { return; }
   let head = offsets[id.x];
-  let activeCount = u32(rows[head+1u]);
-  let specialCount = u32(rows[head+2u]);
-  let segmentCount = u32(rows[head+3u]);
-  let activeStart = head+4u;
+  let activeCount = u32(rows[head]);
+  let specialCount = u32(rows[head+1u]);
+  let segmentCount = u32(rows[head+2u]);
+  let activeStart = head+3u;
   let special = activeStart+5u*activeCount;
   let segments = special+3u*specialCount;
   var expected = 0.0;
@@ -34,7 +34,7 @@ fn scoreTimelines(@builtin(global_invocation_id) id: vec3u) {
     for (var a = 0u; a < activeCount; a++) {
       let k = activeStart+5u*a;
       if (f32(i) < rows[k] || f32(i) >= rows[k+1u]) { continue; }
-      let value = rows[k+2u]*(1.0+rows[head]+rows[k+3u]+specialUp);
+      let value = rows[k+2u]*(1.0+(rows[k+3u]+specialUp));
       if (options.maximumOnly != 0u) { maximumValue = max(maximumValue,value); continue; }
       var p = count;
       loop {
@@ -55,35 +55,52 @@ fn scoreTimelines(@builtin(global_invocation_id) id: vec3u) {
       remaining *= 1.0-probabilities[a];
     }
   }
-  scores[2u*id.x] = 1.0+expected/100.0;
-  scores[2u*id.x+1u] = 1.0+maximum/100.0;
+  scores[2u*id.x] = 1.0+expected;
+  scores[2u*id.x+1u] = 1.0+maximum;
 }
 `;
 
 const unitShader=`
 struct Size { count: u32, pad0: u32, pad1: u32, pad2: u32 }
-@group(0) @binding(0) var<storage,read> powers: array<f32>;
+@group(0) @binding(0) var<storage,read> powers: array<u32>;
 @group(0) @binding(1) var<storage,read> skills: array<f32>;
 @group(0) @binding(2) var<uniform> size: Size;
-@group(0) @binding(3) var<storage,read_write> scores: array<f32>;
+@group(0) @binding(3) var<storage,read_write> scores: array<u32>;
 
-fn activeAverage(head: u32, upgraded: bool) -> f32 {
-  var total = 0.0;
+// Unit Score uses an integer ceiling. In-chart lottery checks instead
+// use the truncated client threshold supplied by the schedule.
+fn upgradedPermil(base: u32, up: f32) -> u32 {
+  return (base*(1000u+u32(up))+999u)/1000u;
+}
+
+// ceil(power * multiplier * 101867 / 50000000). Split the divisor into
+// 40000 × 1250 so each partial product fits in u32 even when power times
+// multiplier does not. Carry the low digit into the second ceiling.
+fn unitScore(power: u32, multiplier: u32) -> u32 {
+  let low = (power%40000u)*multiplier;
+  let high = (power/40000u)*multiplier+low/40000u;
+  let carry = ((low%40000u)*101867u+39999u)/40000u;
+  let middle = (high%1250u)*101867u+carry;
+  return (high/1250u)*101867u+(middle+1249u)/1250u;
+}
+
+fn activeAverage(head: u32, upgraded: bool) -> u32 {
+  var total = vec3u(0u);
   for (var tick = 1u; tick <= 200u; tick++) {
-    var weighted = 0.0;
-    var probabilities = 0.0;
+    var weighted = 0u;
+    var probabilities = 0u;
     let second = f32(tick);
     for (var member = 0u; member < 5u; member++) {
       let offset = head+2u+member*11u;
       let duration = skills[offset+5u];
       var cooldown = skills[offset+4u];
       if (cooldown <= 0.0 || duration <= 0.0) { continue; }
-      var magnitude = select(skills[offset],skills[offset+1u],second < skills[offset+2u]);
-      var probability = skills[offset+3u];
+      var magnitude = u32(select(skills[offset],skills[offset+1u],second < skills[offset+2u]));
+      var probability = u32(skills[offset+3u]);
       if (upgraded) {
         let effect = skills[head+1u]+skills[offset+7u]+skills[offset+8u];
-        magnitude = ceil(magnitude*(1.0+effect/1000.0)-0.0001);
-        probability = ceil(probability*(1.0+skills[offset+9u]/1000.0)-0.0001);
+        magnitude = upgradedPermil(magnitude,effect);
+        probability = upgradedPermil(probability,skills[offset+9u]);
         cooldown /= 1.0+skills[offset+10u]/1000.0;
       }
       let start = floor((second+0.0001)/cooldown)*cooldown;
@@ -92,9 +109,21 @@ fn activeAverage(head: u32, upgraded: bool) -> f32 {
         probabilities += probability;
       }
     }
-    if (probabilities > 0.0) { total += weighted/max(1000.0,probabilities); }
+    if (probabilities > 0u) {
+      // Accumulating 200 weighted averages in f32 can move the ceiling
+      // by a full permil. Keep the quotient and two fractional 16-bit
+      // digits separately. Five activation rates sum to far below 65536.
+      let divisor = max(1000u,probabilities);
+      let high = (weighted%divisor)<<16u;
+      let low = (high%divisor)<<16u;
+      total += vec3u(weighted,high,low+divisor/2u)/vec3u(divisor);
+    }
   }
-  return ceil(total/200.0-0.0001);
+  let fraction = total.y+(total.z>>16u);
+  let whole = total.x+(fraction>>16u);
+  let remainder = (fraction<<16u)+(total.z&65535u);
+  // Reference epsilon: round(1e-9 * 200 ticks * 2^32).
+  return (whole+199u+select(0u,1u,remainder>859u))/200u;
 }
 
 @compute @workgroup_size(64)
@@ -105,21 +134,24 @@ fn scoreUnits(@builtin(global_invocation_id) id: vec3u) {
   var bonus = skills[head];
   if (bonus < 0.0) {
     let base = activeAverage(head,false);
-    var special = 0.0;
+    var special = 0u;
     var passive = false;
     var board = false;
     for (var member = 0u; member < 5u; member++) {
       let offset = head+2u+member*11u;
-      special += skills[offset+6u];
+      special += u32(skills[offset+6u]);
       passive = passive || skills[offset+7u] > 0.0;
       board = board || skills[offset+8u] > 0.0 || skills[offset+9u] > 0.0 || skills[offset+10u] > 0.0;
     }
     let sources = select(0u,1u,skills[head+1u] > 0.0)+select(0u,1u,passive)+select(0u,1u,board);
-    var boost = 0.0;
-    if (sources > 0u) { boost = max(0.0,activeAverage(head,true)+f32(sources-1u)-base); }
-    bonus = base+boost+ceil((base*special)/120000.0-0.0001);
+    var boosted = base;
+    if (sources > 0u) { boosted = max(base,activeAverage(head,true)+sources-1u); }
+    // Special contributions are packed at 200x precision. Split the
+    // denominator (120000 * 200) to avoid overflowing the product.
+    let scaled = base*(special/24000u)+(base*(special%24000u)+23999u)/24000u;
+    bonus = f32(boosted+(scaled+999u)/1000u);
   }
-  scores[id.x] = ceil(power*(1000.0+bonus)*(101867.0/50000000.0));
+  scores[id.x] = unitScore(power,1000u+u32(bonus));
 }
 `;
 
@@ -150,7 +182,7 @@ export function createGpuObjectiveScorer(kernels,scoreTimelines=createGpuTradeSc
       const batches=[];
       for(let start=0;start<trials.length;start+=65536){
         const batch=trials.slice(start,start+65536);
-        const powers=new Uint32Array(Float32Array.from(batch,row=>Math.round(row.power)).buffer);
+        const powers=Uint32Array.from(batch,row=>Math.round(row.power));
         const skills=new Float32Array(batch.length*57);
         for(const [index,row] of batch.entries()){
           const offset=index*57;
@@ -158,13 +190,13 @@ export function createGpuObjectiveScorer(kernels,scoreTimelines=createGpuTradeSc
           skills[offset+1]=row.outfitBonus??0;
           for(const [position,member] of (row.members??[]).entries()){
             skills.set([member.mag,member.magLo,member.onset,member.prob,member.cooldown,member.duration,
-              member.magS*member.durS*(1+member.riderS/2000),member.ePassive,member.eBoard,member.probUp,member.shorten],
+              member.magS*member.durS*(200+member.riderS/10),member.ePassive,member.eBoard,member.probUp,member.shorten],
             offset+2+position*11);
           }
         }
         const scores=await kernels.dispatch(await unitPipeline,[powers,new Uint32Array(skills.buffer),[batch.length,0,0,0]],
           batch.length,[Math.ceil(batch.length/64)]);
-        batches.push(...new Float32Array(scores.buffer,scores.byteOffset,scores.length));
+        batches.push(...scores);
       }
       return batches.map(value=>({value,tie:value}));
     }
@@ -238,8 +270,11 @@ export function createGpuTradeScorer(kernels){
           let overlap=0;
           for(const delta of overlapDelta)if((overlap+=delta)>64)return null;
         }
-        rows.push(outfit/1000,active.length,special.length,segments.length);
-        for(const {s,e,raw,eff,p} of active)rows.push(edgeIndex.get(s),edgeIndex.get(e),raw,eff,p);
+        rows.push(active.length,special.length,segments.length);
+        // Match clientSupportedSkillRatio. Store the combined permanent
+        // coefficient once before adding the temporary Special in f32.
+        for(const {s,e,raw,eff,p} of active)rows.push(edgeIndex.get(s),edgeIndex.get(e),
+          Math.round(raw*10)/1000,Math.fround(outfit+eff*1000)/1000,p);
         for(const {s,e,sup} of special)rows.push(edgeIndex.get(Math.max(0,s))??segments.length,
           edgeIndex.get(Math.max(0,e))??segments.length,sup);
         for(const value of segments)rows.push(value);

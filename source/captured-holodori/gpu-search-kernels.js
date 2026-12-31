@@ -1,4 +1,4 @@
-import {compareObjectives} from './optimizer-score-order';
+import {compareObjectives,compareSongResults,ratingFor} from './optimizer-score-order';
 import {evaluateReferenceTeam,withReferenceChart} from './reference-rating-math';
 import {projectedActiveBoards} from './board-screening';
 import {eligibleTeamOutfits as eligibleGpuOutfits,isTeamCardEligible} from './team-card-pool';
@@ -222,8 +222,8 @@ fn checkTrades(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 // Rectangular maximum-weight assignment. Each socket has a dummy column
-// available so a zero-value placement can stay empty. One invocation owns
-// the alternating paths, prices, and column claims for a complete layout.
+// available so a zero-value placement can stay empty. Large matrices that
+// exceed portable workgroup storage use the serial GPU implementation.
 const connectShader=(rows,columns)=>`
 struct Size { rows: u32, cards: u32, columns: u32, padding: u32 }
 @group(0) @binding(0) var<storage,read> weights: array<i32>;
@@ -289,6 +289,106 @@ fn matchConnects() {
     let row = claim[j];
     if (row != 0u && reserved[j-1u] == 0u && weights[(row-1u)*size.cards+j-1u] > 0) {
       result[row-1u] = j;
+    }
+  }
+}
+`;
+
+// Search all columns of a Hungarian augmenting path in parallel. Carry
+// reduced distances relative to the running price, then update duals
+// once per path. Equal distances must still pick the lowest column.
+const parallelConnectShader=(rows,columns)=>`
+struct Size { rows: u32, cards: u32, columns: u32, padding: u32 }
+@group(0) @binding(0) var<storage,read> weights: array<i32>;
+@group(0) @binding(1) var<storage,read> reserved: array<u32>;
+@group(0) @binding(2) var<uniform> size: Size;
+@group(0) @binding(3) var<storage,read_write> result: array<u32>;
+var<workgroup> rowPrice: array<i32, ${rows+1}>;
+var<workgroup> colPrice: array<i32, ${columns+1}>;
+var<workgroup> claim: array<u32, ${columns+1}>;
+var<workgroup> previous: array<u32, ${columns+1}>;
+var<workgroup> distance: array<i32, ${columns+1}>;
+var<workgroup> entered: array<i32, ${columns+1}>;
+var<workgroup> winners: array<vec2i, 32>;
+var<workgroup> pivot: vec3i;
+const INF = 0x3fffffff;
+@compute @workgroup_size(32)
+fn matchConnects(@builtin(local_invocation_index) lane: u32) {
+  for (var row = 1u; row <= size.rows; row++) {
+    if (lane == 0u) {
+      claim[0] = row;
+      entered[0] = 0;
+    }
+    for (var j = lane+1u; j <= size.columns; j+=32u) {
+      distance[j] = INF;
+      entered[j] = INF;
+    }
+    workgroupBarrier();
+    var column = 0u;
+    var owner = row;
+    var price = 0;
+    loop {
+      let offset = price - rowPrice[owner];
+      var best = vec2i(INF, INF);
+      for (var j = lane+1u; j <= size.columns; j+=32u) {
+        if (entered[j] != INF) { continue; }
+        var weight = 0;
+        if (j <= size.cards && reserved[j-1u] == 0u) {
+          weight = weights[(owner-1u)*size.cards+j-1u];
+        }
+        let reduced = offset - weight - colPrice[j];
+        if (reduced < distance[j]) {
+          distance[j] = reduced;
+          previous[j] = column;
+        }
+        if (distance[j] < best.x) { best = vec2i(distance[j], i32(j)); }
+      }
+      winners[lane] = best;
+      workgroupBarrier();
+      for (var step = 16u; step > 0u; step >>= 1u) {
+        if (lane < step) {
+          let other = winners[lane+step];
+          if (other.x < best.x || (other.x == best.x && other.y < best.y)) {
+            best = other;
+            winners[lane] = best;
+          }
+        }
+        workgroupBarrier();
+      }
+      if (lane == 0u) {
+        pivot = vec3i(best, i32(claim[best.y]));
+        if (pivot.z != 0) { entered[best.y] = best.x; }
+      }
+      let next = workgroupUniformLoad(&pivot);
+      price = next.x;
+      column = u32(next.y);
+      owner = u32(next.z);
+      if (owner == 0u) { break; }
+    }
+    for (var j = lane; j <= size.columns; j+=32u) {
+      if (entered[j] == INF) { continue; }
+      let delta = price - entered[j];
+      rowPrice[claim[j]] += delta;
+      colPrice[j] -= delta;
+    }
+    workgroupBarrier();
+    if (lane == 0u) {
+      loop {
+        let prior = previous[column];
+        claim[column] = claim[prior];
+        column = prior;
+        if (column == 0u) { break; }
+      }
+    }
+    workgroupBarrier();
+  }
+  // Write every output once, including empty and reserved matches.
+  for (var j = lane+1u; j <= size.columns; j+=32u) {
+    let row = claim[j];
+    if (row != 0u) {
+      var card = 0u;
+      if (j <= size.cards && reserved[j-1u] == 0u && weights[(row-1u)*size.cards+j-1u] > 0) { card = j; }
+      result[row-1u] = card;
     }
   }
 }
@@ -508,7 +608,8 @@ export async function createGpuSearchKernels(gpu,dispatcher) {
         row.some(value=>!uint(value)||value>10000000)))throw Error('Connect assignment exceeds the GPU kernel range.');
       const capacity=n=>2**Math.ceil(Math.log2(n));
       const key=capacity(rows)+','+capacity(columns);
-      if(!connectPipelines.has(key))connectPipelines.set(key,pipeline(connectShader(capacity(rows),capacity(columns)),'matchConnects'));
+      const shader=columns<=512?parallelConnectShader:connectShader;
+      if(!connectPipelines.has(key))connectPipelines.set(key,pipeline(shader(capacity(rows),capacity(columns)),'matchConnects'));
       return dispatch(await connectPipelines.get(key),[weights.flat(),reserved,[rows,cards,columns,0]],rows,[1]);
     },
     async checkTrades(trades,stock,{unlimited=false}={}){
@@ -581,6 +682,10 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
   const eligibleOutfits=eligibleGpuOutfits(data,payload);
   if(!eligibleOutfits.length)return {examined:0,teams:[]};
   const broadOutfits=!options.leaderChar&&eligibleOutfits.length>12;
+  const scored=new Map(),currentScored=new Map(),orders=new Map();
+  const evaluated=new Map(),bestByOutfit=new Map(),activeOrders=new Map();
+  const compare=(a,b)=>b.potential-a.potential||b.potentialTieScore-a.potentialTieScore||
+    b.potentialOtherScore-a.potentialOtherScore||compareObjectives(a,b);
   function screenOutfits(){
     if(!broadOutfits)return eligibleOutfits;
     const fixed=new Set(locked.map(index=>cards[index].characterId));
@@ -627,27 +732,36 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     for(const entry of eligibleOutfits){
       const [id,outfit]=entry;
       const lineups=[build(outfit,false),build(outfit,true)].filter(Boolean);
-      const tested=new Set();
-      let best=-Infinity;
+      const trials=new Map();
+      let best;
       for(const lineup of lineups){
-        const key=lineup.map(card=>card.id).join('|');
-        if(tested.has(key))continue;
-        tested.add(key);
         for(const order of [lineup,lineup.slice().reverse()]){
-          const row=score(order,id,outfit.characterId);
-          best=Math.max(best,row.value,...boardScores.map(estimate=>estimate(order,id,outfit.characterId).value));
+          const key=order.map(card=>card.id).join(',');
+          if(trials.has(key))continue;
+          const row=projectedScore(order,id,outfit.characterId);
+          trials.set(key,{order,row});
+          if(!best||compare(row,best)<0)best=row;
         }
       }
-      if(Number.isFinite(best))screened.push({entry,best});
+      if(Number.isFinite(best?.potential))screened.push({entry,best,trials});
     }
-    screened.sort((a,b)=>b.best-a.best);
+    screened.sort((a,b)=>compare(a.best,b.best));
     const diverse=new Map();
     for(const row of screened){
       const [,outfit]=row.entry;
       const skill=outfit.effects.map(effect=>effect.type).sort().join('|');
-      if(!diverse.has(skill)&&row.best>=screened[0].best*.9)diverse.set(skill,row);
+      if(!diverse.has(skill)&&row.best.potential>=screened[0].best.potential*.9)diverse.set(skill,row);
     }
-    return [...new Set([...screened.slice(0,8),...diverse.values()])].slice(0,12).map(({entry})=>entry);
+    const selected=[...new Set([...screened.slice(0,8),...diverse.values()])].slice(0,12);
+    // These orders have already been fully scored. Seed only the selected
+    // outfits, even when their winning order is outside the power sweep.
+    for(const {entry:[id,outfit],trials} of selected){
+      for(const {order,row} of trials.values()){
+        const key=order.map(card=>byId.get(card.id)).sort((a,b)=>a-b).join(',');
+        record(key,evaluate(order,id,outfit.characterId,row));
+      }
+    }
+    return selected.map(({entry})=>entry);
   }
   const outfits=screenOutfits();
   if(!outfits.length)return {examined:0,teams:[]};
@@ -660,11 +774,10 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     return withReferenceChart(activeContext,song,song.difficulties.find(row=>row.type===difficulty));
   }):[];
   const activeMetric=options.sortBy==='max'?'maxScore':'score';
-  const scored=new Map(),currentScored=new Map(),orders=new Map();
-  const evaluated=new Map(),bestByOutfit=new Map(),activeOrders=new Map();
+  const activeOther=options.sortBy==='max'?'score':'maxScore';
   const supportByCard=activeContext?new Map(cards.map(card=>[card.id,activeSkillLevel(card.special,account.owned[card.id].bloom)])):null;
-  const compare=(a,b)=>b.potential-a.potential||compareObjectives(a,b);
-  const compareActive=(a,b)=>b.activePotential-a.activePotential||b.activeTieScore-a.activeTieScore;
+  const compareActive=(a,b)=>b.activePotential-a.activePotential||b.activeTieScore-a.activeTieScore||
+    b.activeOtherScore-a.activeOtherScore||compare(a,b);
   const compareGrowth=(a,b)=>(b.activePotential-0.65*b.value)-(a.activePotential-0.65*a.value)||compareActive(a,b);
   const compareSynergy=(a,b)=>b.activeSynergy-a.activeSynergy||compareActive(a,b);
   const supportStrength=(lineup,card)=>{
@@ -674,12 +787,22 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       support.actRateUpType==='GROUPING'?lineup.filter(other=>other.groupingIds.includes(support.actRateUpGrouping)).length:Infinity;
     return gate>=(support.actRateUpThreshold??0)?support.actRateUp*support.duration:0;
   };
-  function evaluate(lineup,outfitId,leader){
+  function projectedScore(lineup,outfitId,leader){
+    const row=score(lineup,outfitId,leader);
+    // Keep both tiebreaks from the same layout as the winning estimate.
+    // Never replace the real current-Board result with a forecast.
+    let best=row;
+    for(const estimate of boardScores){
+      const forecast=estimate(lineup,outfitId,leader);
+      if(compareObjectives(forecast,best)<0)best=forecast;
+    }
+    return {...row,potential:best.value,potentialTieScore:best.tieScore??best.tie??best.score??0,
+      potentialOtherScore:best.otherScore??0};
+  }
+  function evaluate(lineup,outfitId,leader,precomputed){
     const key=lineup.map(card=>card.id).join(',')+'|'+outfitId;
     if(evaluated.has(key))return evaluated.get(key);
-    const row=score(lineup,outfitId,leader);
-    const potential=Math.max(row.value,...boardScores.map(estimate=>estimate(lineup,outfitId,leader).value));
-    const result={...row,potential};
+    const result=precomputed??projectedScore(lineup,outfitId,leader);
     evaluated.set(key,result);
     const best=bestByOutfit.get(outfitId);
     if((!best||compare(result,best)<0)&&fitsOutfit(data.costumes[outfitId],lineup))bestByOutfit.set(outfitId,result);
@@ -688,17 +811,18 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
   function evaluateActive(key,lineup,outfitId,leader,team){
     if(!activeCharts.length)return;
     if(team.activePotential===undefined){
-      const scores=activeCharts.map(chart=>evaluateReferenceTeam(chart,lineup,outfitId,leader)[activeMetric])
-        .sort((a,b)=>b-a).slice(0,3);
-      team.activePotential=scores.reduce((sum,value)=>sum+Math.ceil(value/5000),0);
-      team.activeTieScore=scores.reduce((sum,value)=>sum+value,0);
+      const scores=activeCharts.map(chart=>evaluateReferenceTeam(chart,lineup,outfitId,leader))
+        .sort((a,b)=>compareSongResults(a,b,options)).slice(0,3);
+      team.activePotential=scores.reduce((sum,row)=>sum+ratingFor(row[activeMetric]),0);
+      team.activeTieScore=scores.reduce((sum,row)=>sum+Math.round(row[activeMetric]),0);
+      team.activeOtherScore=scores.reduce((sum,row)=>sum+Math.round(row[activeOther]),0);
       team.activeSynergy=lineup.reduce((sum,card)=>sum+supportStrength(lineup,card),0);
     }
     if(!activeOrders.has(key)||compareActive(team,activeOrders.get(key))<0)activeOrders.set(key,team);
   }
   function record(key,team){
     if(!scored.has(key)||compare(team,scored.get(key))<0)scored.set(key,team);
-    if(!currentScored.has(key)||team.value>currentScored.get(key).value)currentScored.set(key,team);
+    if(!currentScored.has(key)||compareObjectives(team,currentScored.get(key))<0)currentScored.set(key,team);
   }
   let examined=0;
   const lenses=[[0,0,0],...[...attributes.values()].map(value=>[value,0,0]),[0,150,0],
@@ -1009,10 +1133,20 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       if(row)row.activeBoardGain=gain;
     }
   }
-  const current=[...currentScored.values()].sort((a,b)=>b.value-a.value).slice(0,Math.ceil(limit/3));
+  const current=[...currentScored.values()].sort(compareObjectives).slice(0,Math.ceil(limit/3));
   const teams=new Map();
   const lineupKey=row=>row.order.slice().sort().join(',');
-  const add=row=>teams.set(lineupKey(row)+'|'+row.outfitId,row);
+  // A composition often qualifies through several passes. Keep its best
+  // order regardless of which pass supplied it, including Active projections.
+  const add=row=>{
+    if(row.activePotential!==undefined&&(row.activePotential-row.potential||
+      row.activeTieScore-row.potentialTieScore||row.activeOtherScore-row.potentialOtherScore)>0){
+      row={...row,potential:row.activePotential,potentialTieScore:row.activeTieScore,potentialOtherScore:row.activeOtherScore};
+    }
+    const key=lineupKey(row)+'|'+row.outfitId;
+    const previous=teams.get(key);
+    if(!previous||compare(row,previous)<0)teams.set(key,row);
+  };
   for(const row of [...ranked.sort(compare).slice(0,limit-current.length),...current]){
     add(row);
   }
@@ -1044,5 +1178,5 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     add(row);
   }
   timing.activeScore+=performance.now()-started;
-  return {examined,teams:[...teams.values()],timing};
+  return {examined,teams:[...teams.values()].sort(compare),timing};
 }

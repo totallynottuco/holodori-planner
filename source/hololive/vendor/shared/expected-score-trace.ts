@@ -1,4 +1,4 @@
-import type { ChartTimelineReport } from './chart-timeline'
+import type { ChartTimelineReport, TimelineNoteCache } from './chart-timeline'
 import type { VerifiedChartDenominators } from './chart-denominators'
 import { inspectChartScoreEvidence } from './chart-score-baseline'
 import { addScoreFractions, calculateExpectedPerfectGroup, expectedScoreBounds, type SupportedAttempt } from './expected-score'
@@ -7,19 +7,19 @@ import { LIVE_SCORE_CLIENT } from './live-score'
 import { LIVE_LIFE_RULES } from './live-life'
 import type { OptimizerDecodedChart } from './optimizer-chart-pack'
 import type { ScoringData } from './scoring-data'
-import { inspectScoreSkillChannels, resolveScoreBoardSongBonus } from './recorded-score-trace'
+import { inspectScoreSkillChannels, expectedBoardSongBonus } from './recorded-score-trace'
 
 export const EXPECTED_SCORE_TRACE_MODEL_VERSION = 'android-1.1.0-independent-ap-score-v1'
 import type { StaticModifierPolicy } from './static-skill-modifiers'
 export type { StaticModifierPolicy } from './static-skill-modifiers'
 
-export function resolveExpectedScoreTrace(timeline: ChartTimelineReport, chart: OptimizerDecodedChart, data: ScoringData, denominators: VerifiedChartDenominators, staticModifiers: StaticModifierPolicy = 'verified-only') {
+export function resolveExpectedScoreTrace(timeline: ChartTimelineReport, chart: OptimizerDecodedChart, data: ScoringData, denominators: VerifiedChartDenominators, staticModifiers: StaticModifierPolicy = 'verified-only', noteCache?: TimelineNoteCache) {
   if (timeline.activeMode !== 'unobserved' || timeline.activations !== null) throw new Error('Expected mode does not accept recorded activations')
   inspectScoreSkillChannels(timeline.team.skills, data)
   const evidence = inspectChartScoreEvidence(chart, denominators)
   if (!evidence.denominator) throw new Error('Expected score traces require verified chart coefficients')
-  const skills = resolveLiveSkillModel(timeline, chart, data, staticModifiers, false, denominators.identity)
-  const power = timeline.team.overallPower.total, boardSongBonus = resolveScoreBoardSongBonus(timeline.team.contributions)
+  const skills = resolveLiveSkillModel(timeline, chart, data, staticModifiers, false, denominators.identity, noteCache)
+  const power = timeline.team.overallPower.total, boardSongBonus = expectedBoardSongBonus(timeline.team.contributions, chart.platform, staticModifiers)
   const zero = { numerator: '0', denominator: '1' }
   let cumulative: ReturnType<typeof expectedScoreBounds> | null = expectedScoreBounds(zero, zero)
   const groups = [], reasons = new Set<string>()
@@ -41,7 +41,7 @@ export function resolveExpectedScoreTrace(timeline: ChartTimelineReport, chart: 
         evaluationCoefficientPermil: LIVE_SCORE_CLIENT.evaluationCoefficientPermil, songCoefficientPermil: timeline.team.song.scoreCoefficientPermil,
         difficultyLevel: chart.difficultyLevel, notesPerfectCoefficientSumPermil: evidence.denominator.completePerfectSumPermil,
         chartScoreCoefficientPermyriad: evidence.denominator.chartScoreCoefficientPermyriad,
-        boardSongBonusPermil: boardSongBonus.value
+        boardSongBonusPermil: boardSongBonus.value, projectedBoardSongBonus: boardSongBonus.projected
       }, Array.from({ length: event.noteCount }, (_, index) => ({ timeMicroseconds: event.timeMicroseconds,
         noteType: chart.eventNoteTypes[offset + index], perfectCoefficientPermil: chart.eventWeightsPermil[offset + index] })), offset, attempts) : null
     cumulative = cumulative && calculation ? expectedScoreBounds(addScoreFractions(cumulative.lower, calculation.expectedPoints.lower), addScoreFractions(cumulative.upper, calculation.expectedPoints.upper)) : null

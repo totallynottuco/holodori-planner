@@ -7,6 +7,9 @@ import { LIVE_SCORE_CLIENT } from './live-score'
 import type { OptimizerDecodedChart } from './optimizer-chart-pack'
 import type { ScoringData } from './scoring-data'
 import type { ParameterContribution, Resolution, SkillReport } from './team-parameters'
+import { boardEffectValueLimit } from './account-data'
+import { mobileBoardSongPercent } from './live-skill-arithmetic'
+import type { StaticModifierPolicy } from './static-skill-modifiers'
 
 export const RECORDED_SCORE_TRACE_MODEL_VERSION = 'android-1.1.0-recorded-ap-trace-v1'
 const ok = <T>(value: T): Resolution<T> => ({ status: 'resolved', value })
@@ -21,9 +24,31 @@ export function inspectScoreSkillChannels(skills: SkillReport[], data: ScoringDa
   }
 }
 
-export function resolveScoreBoardSongBonus(contributions: ParameterContribution[]): Resolution<number> {
+export function resolveScoreBoardSongBonus(contributions: Pick<ParameterContribution,'type'|'status'|'value'>[]): Resolution<number> {
   const songBonuses = contributions.filter(row => row.type.startsWith('LIVE_SCORE_BONUS_') && row.status !== 'inactive' && row.value !== 0)
   return songBonuses.length ? unknown(['server-board-song-bonus-composition']) : ok(0)
+}
+
+const singerBonus = 'LIVE_SCORE_BONUS_ADD_PERMIL_UP_BY_MUSIC_SKILL_TREE_CHARACTER_AND_MUSIC_SINGER_TYPE'
+type SingerSource = Pick<ParameterContribution,'type'|'system'|'status'|'value'|'originalValue'|'connectBonusPermil'>
+/** The optimizer can project the Mobile dialog's known singer effects. The
+ * server-supplied integer remains unknown for strict and recorded traces. */
+export function expectedBoardSongBonus(contributions: SingerSource[], platform: OptimizerDecodedChart['platform'],
+  policy: StaticModifierPolicy): Resolution<number> & { projected?: true } {
+  if (platform !== 'mobile' || policy !== 'additive-assumption') return resolveScoreBoardSongBonus(contributions)
+  let percent = 0
+  for (const row of contributions) {
+    if (!row.type.startsWith('LIVE_SCORE_BONUS_') || row.status === 'inactive' || row.value === 0) continue
+    if (row.type !== singerBonus || row.system !== 'board' || row.status !== 'active' ||
+        !Number.isSafeInteger(row.originalValue) || row.originalValue <= 0 ||
+        !Number.isSafeInteger(row.connectBonusPermil) || row.connectBonusPermil < 0)
+      return resolveScoreBoardSongBonus(contributions)
+    percent = Math.fround(percent + mobileBoardSongPercent(row.originalValue, row.connectBonusPermil))
+  }
+  if (!percent) return ok(0)
+  const cap = boardEffectValueLimit('SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_' + singerBonus)
+  if (cap === null) return resolveScoreBoardSongBonus(contributions)
+  return {status:'resolved', value:Math.min(percent * 10, cap), projected:true}
 }
 
 /** Replay complete successful Active activations with ideal chart-time SP and

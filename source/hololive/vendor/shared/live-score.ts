@@ -33,6 +33,8 @@ export interface LiveNoteScoreInputs {
   /** Already resolved coefficient passed to CalcScore; not a sum of skills. */
   skillScoreUpRatio: number
   boardSongBonusPermil: number
+  /** Only Mobile optimizer projections can carry the dialog's fractional permil. */
+  projectedBoardSongBonus?: boolean
   towerBonusPermil?: number
 }
 
@@ -88,7 +90,8 @@ export function calculateLiveNoteScore(input: LiveNoteScoreInputs) {
   integer(input.difficultyLevel, 'Difficulty level', 1)
   integer(input.notesPerfectCoefficientSumPermil, 'Complete PERFECT coefficient sum', 1)
   integer(input.noteJudgementCoefficientPermil, 'Judgement coefficient')
-  integer(input.boardSongBonusPermil, 'Board song bonus')
+  if (input.platform === 'mobile' && input.projectedBoardSongBonus) ratio(input.boardSongBonusPermil, 'Projected Board song bonus')
+  else integer(input.boardSongBonusPermil, 'Board song bonus')
   ratio(input.comboBonusRatio, 'Combo bonus')
   ratio(input.skillScoreUpRatio, 'Skill bonus')
 
