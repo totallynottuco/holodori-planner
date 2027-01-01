@@ -9,6 +9,30 @@ const shotsByType = {
 const empty = {shots:[],holds:[]};
 let bundledProfiles;
 
+// Integral lanes retain their packed nibbles. Each h2: pair contains the
+// start and width in half-lane units. Valid starts always occupy the high byte.
+export const chartLane=code=>code>255?(code>>>8)/2:code>>>4;
+export const chartWidth=code=>code>255?(code&255)/2:code&15;
+const validLane=(lane,width)=>lane>=2&&width>0&&lane+width<=14;
+
+export function decodeChartLanes(encoded,count) {
+  if(typeof encoded!=='string'||!Number.isSafeInteger(count)||count<1)return null;
+  const wide=encoded.startsWith('h2:'),size=count*(wide?2:1);
+  if(encoded.length!==(wide?3:0)+4*Math.ceil(size/3))return null;
+  try{
+    const bytes=Uint8Array.from(atob(wide?encoded.slice(3):encoded),c=>c.charCodeAt(0));
+    if(bytes.length!==size)return null;
+    if(!wide)return bytes.every(code=>validLane(chartLane(code),chartWidth(code)))?bytes:null;
+    const lanes=new Uint16Array(count);
+    for(let i=0;i<count;i++){
+      const lane=bytes[2*i],width=bytes[2*i+1];
+      if(!validLane(lane/2,width/2))return null;
+      lanes[i]=(lane<<8)|width;
+    }
+    return lanes;
+  }catch{return null;}
+}
+
 export function decodeChartGeometry(value,events) {
   if(!Array.isArray(value))return null;
   const [nCols,bpms,bars,encodedHolds]=value;
@@ -18,17 +42,20 @@ export function decodeChartGeometry(value,events) {
     typeof encodedHolds!=='string'||encodedHolds.length>96*events.times.length)return null;
   const holds=[];
   try{
-    const bytes=Uint8Array.from(atob(encodedHolds),character=>character.charCodeAt(0));
+    const wide=encodedHolds.startsWith('h2:'),stride=wide?6:5;
+    const bytes=Uint8Array.from(atob(wide?encodedHolds.slice(3):encodedHolds),character=>character.charCodeAt(0));
     const data=new DataView(bytes.buffer);
     for(let offset=0;offset<bytes.length;){
       const count=data.getUint16(offset,true);
       offset+=2;
-      if(count<2||offset+count*5>bytes.length)return null;
+      if(count<2||offset+count*stride>bytes.length)return null;
       const points=[];
       let previous=0;
-      for(let point=0;point<count;point++,offset+=5){
-        const time=data.getUint32(offset,true),lane=bytes[offset+4]>>>4,width=bytes[offset+4]&15;
-        if(time<previous||lane<2||lane>13||width<1||lane+width>14)return null;
+      for(let point=0;point<count;point++,offset+=stride){
+        const time=data.getUint32(offset,true);
+        const lane=wide?bytes[offset+4]/2:bytes[offset+4]>>>4;
+        const width=wide?bytes[offset+5]/2:bytes[offset+4]&15;
+        if(time<previous||!validLane(lane,width))return null;
         points.push([time/1e6,lane,width]);
         previous=time;
       }

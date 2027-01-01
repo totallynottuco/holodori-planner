@@ -329,7 +329,7 @@ class BoardEffectTable {
   *[Symbol.iterator](){for(const [owner,i] of this.indices)yield [owner,this.rows[i]];}
 }
 function Rc(e, a, o, n, r, l, prepared, changedOwner) {
-  var I, te, q;
+  var te, q;
   const prior = e.boardEffects && prepared?.perOwnerSongs && prepared.owned === a &&
     prepared.ranks === n && prepared.boardDreamRank === l && prepared.options.boardConnectEntries === r.boardConnectEntries
     ? prepared
@@ -374,70 +374,15 @@ function Rc(e, a, o, n, r, l, prepared, changedOwner) {
     x = prepared?.song.characterIds ?? [],
     k = prepared?.screenScenarios ?? b;
   if (!prepared) {
-    const j = e.songs.find((H) => H.id === r.songId);
-    if (r.scoringMode === "chart" && j) {
+    const j = r.scoringMode === "chart" && e.songs.find((H) => H.id === r.songId);
+    if (j) {
       ((v = j.singerType), (x = j.characterIds));
       const H = j.difficulties.find((Z) => Z.type === r.difficulty);
       if(H)b = scenariosForChart(j,H,!!r.pc);
     }
     k = b;
     if (!b.length && r.scoringMode !== "unit") {
-      const H = (I = r.anyDiffTypes) != null && I.length ? r.anyDiffTypes : null,
-        Z = (B, F, G) => {
-          const oe = [];
-          for (const O of e.songs)
-            for (const L of O.difficulties)
-              L.seconds > 0 &&
-                L.level >= B &&
-                L.level <= F &&
-                (!G || !H || H.includes(L.type)) &&
-                oe.push({
-                  seconds: L.seconds,
-                  coefficient: L.coefficient,
-                  comboAvg:
-                    (r.pc ? (L.scoreMultPc ?? L.scoreMult) : L.scoreMult) ?? gu(O.comboCurve, L.notes || 1),
-                  notes: L.notes || 1,
-                });
-          return oe;
-        };
-      let V = Z(r.anyDiffMin ?? -1 / 0, r.anyDiffMax ?? 1 / 0, !0);
-      V.length || (V = Z(-1 / 0, 1 / 0, !1));
-      const _ = (B) => {
-        const F = [],
-          G = Math.ceil(V.length / B);
-        for (let oe = 0; oe < V.length; oe += G) {
-          const O = V.slice(oe, oe + G),
-            L = (X) => O.reduce((Q, Y) => Q + X(Y), 0) / O.length;
-          F.push({
-            seconds: L((X) => X.seconds),
-            coefficient: L((X) => X.coefficient),
-            comboAvg: L((X) => X.comboAvg),
-            notes: L((X) => X.notes),
-            weight: O.length / V.length,
-            approximateTiming: true,
-            slots: [],
-            curve: [],
-            countCurve: [],
-          });
-        }
-        return F;
-      };
-      V.length
-        ? (V.sort((B, F) => B.seconds - F.seconds), (b = _(6)), (k = _(2)))
-        : ((b = [
-            {
-              seconds: 120,
-              coefficient: 1,
-              comboAvg: 1.35,
-              notes: 600,
-              weight: 1,
-              approximateTiming: true,
-              slots: [],
-              curve: [],
-              countCurve: [],
-            },
-          ]),
-          (k = b));
+      [b,k] = scenariosForRange(e.songs,r);
     }
   }
   const S = sameGlobal ? prior.globalBoard : {
@@ -610,6 +555,58 @@ function referenceMatchingEffects(context, song) {
     return matches;
   });
 }
+// The timeline cache keys on scenario identity. Card Priority changes the
+// roster between trials, while these windows depend only on the song catalog
+// and range. Share the windows without retaining a roster or a Board layout.
+const rangeScenarios = new WeakMap();
+function scenariosForRange(songs, options) {
+  const min = options.anyDiffMin ?? -Infinity, max = options.anyDiffMax ?? Infinity;
+  const types = options.anyDiffTypes?.length ? options.anyDiffTypes : null;
+  const key = JSON.stringify([!!options.pc, String(min), String(max), types]);
+  let ranges = rangeScenarios.get(songs);
+  if (!ranges) rangeScenarios.set(songs, ranges = new Map());
+  if (ranges.has(key)) return ranges.get(key);
+
+  const collect = (low, high, allowed) => {
+    const rows = [];
+    for (const song of songs) for (const chart of song.difficulties) {
+      if (chart.seconds > 0 && chart.level >= low && chart.level <= high && (!allowed || allowed.includes(chart.type))) {
+        rows.push({
+          seconds: chart.seconds,
+          coefficient: chart.coefficient,
+          comboAvg: (options.pc ? chart.scoreMultPc ?? chart.scoreMult : chart.scoreMult) ?? gu(song.comboCurve, chart.notes || 1),
+          notes: chart.notes || 1,
+        });
+      }
+    }
+    return rows;
+  };
+  let charts = collect(min, max, types);
+  if (!charts.length) charts = collect(-Infinity, Infinity, null);
+  charts.sort((a,b) => a.seconds - b.seconds);
+  const group = count => {
+    const result = [], size = Math.ceil(charts.length / count);
+    for (let i = 0; i < charts.length; i += size) {
+      const chunk = charts.slice(i, i + size);
+      const mean = field => chunk.reduce((sum, chart) => sum + chart[field], 0) / chunk.length;
+      result.push({
+        seconds: mean('seconds'), coefficient: mean('coefficient'),
+        comboAvg: mean('comboAvg'), notes: mean('notes'), weight: chunk.length / charts.length,
+        approximateTiming: true, slots: [], curve: [], countCurve: [],
+      });
+    }
+    return result;
+  };
+  const full = charts.length ? group(6) : [{
+    seconds: 120, coefficient: 1, comboAvg: 1.35, notes: 600, weight: 1,
+    approximateTiming: true, slots: [], curve: [], countCurve: [],
+  }];
+  const pair = [full, charts.length ? group(2) : full];
+  ranges.set(key, pair);
+  if (ranges.size > 8) ranges.delete(ranges.keys().next().value);
+  return pair;
+}
+
 const chartScenarios = new WeakMap();
 // Single-chart Board jobs and multi-chart replays use the same immutable
 // windows. Keep the catalog objects and scoring platform in the cache key.
@@ -669,6 +666,7 @@ export function referenceChartMatcher(data,charts) {
 }
 
 const scoringLineups = new WeakMap();
+const unitScreenLineups = new WeakMap();
 // Formation power and Unit Score are independent of the chart platform.
 // Keep limited targets in deck order for the live skill timeline.
 const unitFormation = context => context.options.scoringMode === 'unit';
@@ -686,6 +684,7 @@ export function updateReferenceCardEntry(context, card, entry) {
   context.entry.set(card.id, {...entry, owned: true});
   context.stats.set(card.id, Sm(card, entry.level, entry.bloom));
   scoringLineups.delete(context.entry);
+  unitScreenLineups.delete(context.entry);
 }
 
 function referenceLineup(e, a, o, audit) {
@@ -697,7 +696,7 @@ function referenceLineup(e, a, o, audit) {
     V = new Array(a.length).fill(0);
   const chance = new Array(a.length).fill(0);
   const formation = unitFormation(e);
-  let activeMagnitudes;
+  let activeMagnitudes, orderSensitive = false;
   a.forEach(($, U) => {
     const level = Yl($.passive, e.entry.get($.id).bloom);
     if (level) for (const effect of [level, ...(level.additionalEffects ?? [])]) applyPassive(effect, U);
@@ -742,6 +741,7 @@ function referenceLineup(e, a, o, audit) {
         priority = activeMagnitudes;
       }
       if (!attribute || formation) ze.sort((i, j) => priority[j] - priority[i] || i - j);
+      if (formation && priority[ze[Fe-1]] === priority[ze[Fe]]) orderSensitive = true;
       if (audit && ue.targetType === 'CHARACTER_GROUPING') audit.limitedGroups.add(a[U].name);
       if (audit && attribute) {
         if (!formation || (!singleParameter && !strength)) audit.limitedAttributes.add(a[U].name);
@@ -778,7 +778,7 @@ function referenceLineup(e, a, o, audit) {
   }
   const _ = p3(e, a, o);
   const m = I.reduce((total, stats) => total + zd(stats), 0);
-  return { q, H, Z, V, chance, outfit: _, m };
+  return { q, H, Z, V, chance, outfit: _, m, orderSensitive };
 }
 function preparedLineup(e, a, o) {
   let cache = scoringLineups.get(e.entry);
@@ -793,6 +793,15 @@ function preparedLineup(e, a, o) {
     cache.byOrder.set(a, byOutfit);
   }
   if (byOutfit.has(o)) return byOutfit.get(o);
+  // One ordered formation is screened with several outfits. Its passives
+  // depend on the slots and scoring mode, both fixed within this map.
+  // Resolve each outfit's own triggers, recipients and effects separately.
+  if (byOutfit.size) {
+    const shared = byOutfit.values().next().value;
+    const next = {...shared, outfit: p3(e, a, o)};
+    byOutfit.set(o, next);
+    return next;
+  }
   const key = JSON.stringify([o, ...a.map((card) => card.id)]);
   let row = cache.byLineup.get(key);
   if (!row) {
@@ -814,31 +823,33 @@ export function referenceSongBonus(context, effects, leader) {
   return Math.min(context.options.pc ? value : value * 10, context.data.boardLimits?.songBonus ?? Infinity);
 }
 
-function referenceFormation(e, a, o, n, memo, conditionalEffects) {
+function referenceFormation(e, a, o, n, memo, conditionalEffects, lineup) {
   var Ke, ie;
   const { data: d } = e;
   let u = 0;
-  const p = new Array(a.length).fill(0),
-    g = new Array(a.length).fill(0),
-    b = new Array(a.length).fill(0),
-    v = new Array(a.length).fill(0),
-    x = new Array(a.length).fill(0),
-    j = new Array(a.length).fill(0),
-    k = new Array(a.length).fill(0),
-    S = new Array(a.length).fill(0),
-    C = new Array(a.length).fill(0),
+  // Start each slot at the global Board contribution. Only the grouping
+  // accumulator needs a separate zero before visiting a card's groups.
+  const p = new Array(a.length),
+    g = new Array(a.length),
+    b = new Array(a.length),
+    v = new Array(a.length),
+    x = new Array(a.length),
+    j = new Array(a.length),
+    k = new Array(a.length),
+    S = new Array(a.length),
+    C = new Array(a.length),
     D = new Array(a.length).fill(0);
   const E = e.globalBoard;
   a.forEach(($, U) => {
-    ((v[U] += E.flatAll + E.flatPerf),
-      (x[U] += E.flatAll + E.flatTech),
-      (j[U] += E.flatAll + E.flatSense),
-      (k[U] += E.paramPermil + E.performancePermil),
-      (S[U] += E.paramPermil + E.techniquePermil),
-      (C[U] += E.paramPermil + E.sensePermil),
-      (p[U] += E.eff),
-      (g[U] += E.chance),
-      (b[U] += E.freq));
+    v[U] = E.flatAll + E.flatPerf;
+    x[U] = E.flatAll + E.flatTech;
+    j[U] = E.flatAll + E.flatSense;
+    k[U] = E.paramPermil + E.performancePermil;
+    S[U] = E.paramPermil + E.techniquePermil;
+    C[U] = E.paramPermil + E.sensePermil;
+    p[U] = E.eff;
+    g[U] = E.chance;
+    b[U] = E.freq;
     for (const ze of $.groupingIds) D[U] += E.group[ze] ?? 0;
     const ue = e.board.get($.characterId);
     ue &&
@@ -936,7 +947,7 @@ function referenceFormation(e, a, o, n, memo, conditionalEffects) {
         um($, $.owner, U) && z(ue, $.kind, $.value);
       });
     }
-  const { q, H, Z, V, chance, outfit: _, m } = memo ? preparedLineup(e, a, o) : referenceLineup(e, a, o);
+  const { q, H, Z, V, chance, outfit: _, m } = lineup ?? (memo ? preparedLineup(e, a, o) : referenceLineup(e, a, o));
   for (let i = 0; i < g.length; i++) g[i] += chance[i];
   u += _.activeEffectPermil;
   const B = e.memory;
@@ -997,8 +1008,13 @@ export function referenceChartBatch(contexts,layout,effects) {
     if (!groups.has(key)) groups.set(key,{index:groups.size, modifiers});
     return {view,context:layout??view,matching,group:groups.get(key),leader:null,bonus:undefined};
   });
-  return (indices,order,outfit,leader,capture,memo=true) => {
+  const batch=(indices,order,outfit,leader,capture,memo=true,weights) => {
     const formations = [], rows = [];
+    // Range planning consumes one weighted score and a vector of bonuses.
+    // Accumulate them inline without allocating a full result per chart.
+    const average=weights?{score:0,maxScore:0,unitScore:0,deckPower:0,scoreUpPermil:0,activeUptime:0,
+      breakdown:{parameters:0,board:0,passive:0,memory:0,powerUp:0,leader:0,active:0,special:0,songBonus:0,eventBonus:0},
+      order:order.map(card=>card.id),outfitId:outfit,leaderChar:leader,songBonuses:[]}:null;
     for (const index of indices) {
       const chart=charts[index],{context,group}=chart;
       const formation = formations[group.index] ??=
@@ -1007,13 +1023,46 @@ export function referenceChartBatch(contexts,layout,effects) {
         chart.leader=formation.leader;
         chart.bonus=referenceSongBonus(context,chart.matching,formation.leader);
       }
-      rows[index] = Ci(context,order,outfit,leader,false,null,capture,memo,formation,chart.bonus,chart.view);
+      if(average){
+        average.songBonuses[index]=chart.bonus;
+        Ci(context,order,outfit,leader,false,null,null,memo,formation,chart.bonus,chart.view,average,weights[index]);
+      }else rows[index] = Ci(context,order,outfit,leader,false,null,capture,memo,formation,chart.bonus,chart.view);
     }
-    return rows;
+    return average??rows;
   };
+  // Score every permutation of one formation against the current chart
+  // before moving on. Each order still accumulates charts in catalog order.
+  // Drop order state at the last use of a conditional Board effect group.
+  batch.orders=(orders,outfit,leader)=>{
+    const sums=[];
+    if(!orders.length)return sums;
+    const last=new Map(),sets=new Map();
+    for(const chart of charts)last.set(chart.group,chart);
+    for(const chart of charts){
+      const {context,group,matching,view}=chart;
+      let formations=sets.get(group);
+      if(!formations){
+        formations=orders.map(order=>referenceFormation(context,order,outfit,leader,true,group.modifiers));
+        if(last.get(group)!==chart){
+          if(sets.size>=8)sets.delete(sets.keys().next().value);
+          sets.set(group,formations);
+        }
+      }
+      const bonus=referenceSongBonus(context,matching,formations[0].leader);
+      view.beginOrders?.();
+      for(let i=0;i<orders.length;i++){
+        const row=Ci(context,orders[i],outfit,leader,false,null,null,true,formations[i],bonus,view,sums[i],1);
+        if(row)sums[i]=row;
+      }
+      view.releaseAwards?.();
+      if(last.get(group)===chart)sets.delete(group);
+    }
+    return sums;
+  };
+  return batch;
 }
 
-function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, view=e) {
+function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, view=e, average, weight) {
   const d = e.data;
   const {effect:p,chance:g,frequency:b,passiveSupport:q,outfitSupport:u,cardPower:m,leader:M,
     outfitPower:F,boardPower:G,passivePower:oe,memoryPower:O,upgradePower:L,deckPower:X,timeline} =
@@ -1026,6 +1075,7 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
         Fe = (mt, Ct, Qt, Mt) =>
           mt === "LIFE_GTE" ? !0 : mt === "LIFE_LTE" ? !1 : Uf(a, mt, Qt, Mt) + hf(a) >= Ct,
         qe = [];
+      let hasRate=false;
       a.forEach((mt, Ct) => {
         const Qt = Yl(mt.special, e.entry.get(mt.id).bloom);
         if (!Qt || Qt.duration <= 0) return;
@@ -1048,6 +1098,7 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
           Fe(Qt.upType, Qt.upThreshold, Qt.upAttr, Qt.upGrouping));
         const support = boosted ? Math.max(Qt.scoreUp, Qt.upScoreUp) : Qt.scoreUp;
         const end=Math.fround(Math.fround(Mt)+Math.fround(Qt.duration));
+        if($t>0)hasRate=true;
         qe.push({ s: Mt, e: end, sup: support / 100, sar: $t, ...(capture ? { slot: Ct } : {}) });
       });
       const tt = (mt) => {
@@ -1080,6 +1131,10 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
               ? !Mt.upThreshold || Fe(Mt.upType, Mt.upThreshold, Mt.upAttr, Mt.upGrouping)
               : !1;
         const schedule=checks&&(checks[Ct]??={skill:Mt,cooldown:$t,times:[$t],rates:new Map()});
+        // The same Active check occurs on hundreds of charts. Its end is
+        // unclipped only on the per-note route. Reuse the window when both
+        // the chart's combo gate and its simultaneous SP rate resolve alike.
+        const reusable=$.notesBefore&&!capture&&!l&&schedule?(schedule.windows??=[]):null;
         let previousRate,probability,index=0;
         for (let it = $t; $.notesBefore?it<=U:it<U;) {
           let Pa = Mt.scoreUp;
@@ -1087,7 +1142,7 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
             const ua = Math.max(Mt.scoreUp, Mt.upScoreUp);
             Mt.upType === "COMBO" ? ze(it) >= (Mt.upThreshold || 0) && (Pa = ua) : Ht && (Pa = ua);
           }
-          const specialRate=Be(it);
+          const specialRate=hasRate?Be(it):0;
           if (specialRate !== previousRate) {
             probability=schedule?.rates.get(specialRate);
             if(probability===undefined){
@@ -1096,15 +1151,20 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
             }
             previousRate = specialRate;
           }
-          re.push({
-            s: it,
-            e: Math.min(Math.fround(it+Math.fround(Mt.duration)), $.notesBefore?Infinity:U),
-            raw: Pa,
-            eff: q[Ct] / 100 + p[Ct] / 1e3,
-            p: probability,
-            hit: l ? l() <= probability : !1,
-            ...(capture ? { slot: Ct } : {}),
-          });
+          let window=reusable?.[index];
+          if(!window||window.raw!==Pa||window.p!==probability){
+            window={
+              s: it,
+              e: Math.min(Math.fround(it+Math.fround(Mt.duration)), $.notesBefore?Infinity:U),
+              raw: Pa,
+              eff: q[Ct] / 100 + p[Ct] / 1e3,
+              p: probability,
+              hit: l ? l() <= probability : !1,
+            };
+            if(capture)window.slot=Ct;
+            if(reusable)reusable[index]=window;
+          }
+          re.push(window);
           index++;
           if(schedule&&index<schedule.times.length)it=schedule.times[index];
           else{
@@ -1190,10 +1250,16 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
     if ($.notesBefore && !capture && !l) {
       // Slots matter for Specials. Active lotteries depend on the owner's
       // modifiers, including any targeting changes caused by this order.
-      formation.rangeKey ??= JSON.stringify([X,u,a.map((card,index)=>{
-        const special=Yl(card.special,e.entry.get(card.id).bloom);
-        return special?.duration && (special.scoreUp||special.upScoreUp||special.actRateUp)?card.id:null;
-      }),a.map((card,i)=>[card.id,p[i],g[i],b[i],q[i]]).sort((left,right)=>left[0].localeCompare(right[0]))]);
+      if(formation.rangeKey===undefined){
+        const slots=a.map(card=>{
+          const special=Yl(card.special,e.entry.get(card.id).bloom);
+          return special?.duration && (special.scoreUp||special.upScoreUp||special.actRateUp)?card.id:null;
+        });
+        // With at most one empty slot every permutation already has a
+        // distinct signature. Avoid 120 mostly unique records per chart.
+        formation.rangeKey=slots.indexOf(null)===slots.lastIndexOf(null)?null:
+          JSON.stringify([X,u,slots,a.map((card,i)=>[card.id,p[i],g[i],b[i],q[i]]).sort((left,right)=>left[0].localeCompare(right[0]))]);
+      }
       const totals=e.noteTotals(formation.rangeKey,X,N,()=>Q($));
       le+=totals.score; me+=totals.maxScore; ce+=totals.activePermil; de+=totals.specialPermil; Le+=totals.uptime;
       continue;
@@ -1259,6 +1325,17 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
     ((le = (120 + le / 15e3) * U), (me = (120 + me / 15e3) * U));
   }
   const ee = ce + de;
+  if(average){
+    const b=average.breakdown;
+    average.score+=le*weight; average.maxScore+=me*weight;
+    average.unitScore+=Y*weight; average.deckPower+=X*weight;
+    average.scoreUpPermil+=ee*weight; average.activeUptime+=Le/Math.max(1,a.length)*weight;
+    average.leaderChar=M;
+    b.parameters+=m*weight; b.board+=G*weight; b.passive+=oe*weight;
+    b.memory+=O*weight; b.powerUp+=L*weight; b.leader+=F*weight;
+    b.active+=ce*weight; b.special+=de*weight; b.songBonus+=N*weight; b.eventBonus+=Oe*weight;
+    return;
+  }
   return {
     score: le,
     maxScore: me,
@@ -1287,28 +1364,52 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
 const gm = 200;
 const Zx = 1e-9;
 const ou = (e) => Math.ceil(e - Zx);
-function dN(e, a) {
-  const o = new Uint8Array(gm + 1);
-  if (e > 0 && a > 0)
-    for (let n = 1; n * e <= gm + Zx; n++) {
-      const r = n * e;
-      for (let l = ou(r); l < r + a - Zx && l <= gm; l++) o[l] = 1;
-    }
-  return o;
-}
-function uN(e) {
-  let a = 0;
-  for (let o = 1; o <= gm; o++) {
-    let n = 0,
-      r = 0;
-    for (const l of e)
-      if (l.on[o]) {
-        const d = l.onset > 0 && o < l.onset ? l.magLo : l.magHi;
-        ((n += d * l.prob), (r += l.prob));
-      }
-    r > 0 && (a += n / Math.max(1e3, r));
+// A cooldown/duration pair always covers the same whole ticks. Store
+// each tick once, including when successive activations overlap.
+const unitSchedules = new Map();
+function dN(cooldown, duration) {
+  let durations = unitSchedules.get(cooldown);
+  if (!durations) {
+    if (unitSchedules.size >= 512) unitSchedules.clear();
+    unitSchedules.set(cooldown, durations = new Map());
   }
-  return a / gm;
+  let ticks = durations.get(duration);
+  if (ticks) return ticks;
+  ticks = [];
+  if (cooldown > 0 && duration > 0) {
+    let next = 1;
+    for (let n = 1; n * cooldown <= gm + Zx; n++) {
+      const start = n * cooldown;
+      next = Math.max(next, ou(start));
+      while (next < start + duration - Zx && next <= gm) ticks.push(next++);
+    }
+  }
+  if (durations.size >= 32) durations.clear();
+  durations.set(duration, ticks);
+  return ticks;
+}
+
+// Only active ticks need contributions. Keep the original card order per
+// tick, then sum ticks in chronological order to preserve float rounding.
+const unitMagnitudes = new Float64Array(gm + 1), unitProbabilities = new Float64Array(gm + 1);
+function uN(members) {
+  unitMagnitudes.fill(0);
+  unitProbabilities.fill(0);
+  for (const member of members) {
+    const {on, onset, magLo, magHi, prob} = member;
+    const lo = magLo * prob, hi = magHi * prob;
+    for (let i = 0; i < on.length; i++) {
+      const tick = on[i];
+      unitMagnitudes[tick] += tick < onset ? lo : hi;
+      unitProbabilities[tick] += prob;
+    }
+  }
+  let total = 0;
+  for (let tick = 1; tick <= gm; tick++) {
+    const probability = unitProbabilities[tick];
+    if (probability > 0) total += unitMagnitudes[tick] / Math.max(1e3, probability);
+  }
+  return total / gm;
 }
 function u_(e, a) {
   const o = e.map(() => 0);
@@ -1331,7 +1432,7 @@ function u_(e, a) {
   }
   return o;
 }
-function m_(e, a) {
+function unitBaseBonus(e) {
   const o = e.map((x) => ({
       magHi: x.mag,
       magLo: x.magLo ?? x.mag,
@@ -1342,7 +1443,10 @@ function m_(e, a) {
     n = ou(uN(o));
   let r = 0;
   for (const x of e) r += x.magS * x.durS * (1 + x.riderS / 2e3);
-  const l = ou((n * r) / 12e4),
+  return {o, n, l: ou((n * r) / 12e4)};
+}
+function m_(e, a, totalOnly = false, base = unitBaseBonus(e)) {
+  const {o, n, l} = base,
     d = a > 0,
     m = e.some((x) => x.ePassive > 0),
     u = e.some((x) => x.eBoard > 0 || x.probUp > 0 || x.shorten > 0),
@@ -1363,13 +1467,8 @@ function m_(e, a) {
       }),
       k = ou(uN(x)) + (p - 1) - n;
     if (k > 0) {
-      const S = e.map((D, N) => {
-          let E = 0;
-          // Weight the split by base uptime. Shortening is already in the
-          // Board weight below and in the enhanced total.
-          for (let M = 1; M <= gm; M++) o[N].on[M] && E++;
-          return D.mag * D.prob * E;
-        }),
+      // Weight the split by base uptime, before Board shortening.
+      const S = e.map((D, N) => D.mag * D.prob * o[N].on.length),
         C = S.reduce((D, N) => D + N, 0);
       if (C > 0) {
         let D = 0,
@@ -1387,12 +1486,16 @@ function m_(e, a) {
         }
         ((N /= C), (E /= C), (M /= C));
         const T = d ? a * C : 0,
-          z = u ? 1e3 * C * ((1 + N / 1e3) * (1 + E / 1e3) * (1 + M / 1e3) - 1) : 0,
-          P = u_([T, D, z], k);
+          z = u ? 1e3 * C * ((1 + N / 1e3) * (1 + E / 1e3) * (1 + M / 1e3) - 1) : 0;
+        // The allocation distributes all k points iff a weight is positive.
+        // Only details and auditing need the individual integer shares.
+        if (totalOnly) return n + l + (T > 0 || D > 0 || z > 0 ? k : 0);
+        const P = u_([T, D, z], k);
         ((g = P[0]), (b = P[1]), (v = P[2]));
       }
     }
   }
+  if (totalOnly) return n + l;
   return { active: n, outfit: g, passive: b, board: v, special: l, total: n + g + b + v + l };
 }
 function p_(e, a) {
@@ -1429,6 +1532,32 @@ function h_(e, a, o) {
   }
   return n;
 }
+function unitMember(a, j, bloom, passiveStrength, passiveChance, effect, chance, frequency) {
+  const T = Yl(j.active, bloom);
+  const z = activeScoreMagnitude(a, T);
+  const P = T?.scoreUp ?? 0;
+  const I = T?.upType === 'COMBO' && T.upScoreUp > 0 ? T.upThreshold / 2 : 0;
+  const te = Yl(j.special, bloom),
+    q =
+      !!(te != null && te.actRateUp) &&
+      mN(a, te.actRateUpType, te.actRateUpThreshold, te.actRateUpAttr, te.actRateUpGrouping);
+  return {
+    mag: z * 10,
+    magLo: P * 10,
+    onset: I,
+    prob: ((T == null ? void 0 : T.prob) ?? 0) * 10,
+    cooldown: (T == null ? void 0 : T.cooldown) ?? 0,
+    duration: (T == null ? void 0 : T.duration) ?? 0,
+    magS: Math.max(te?.scoreUp ?? 0, te?.upScoreUp && mN(a,te.upType,te.upThreshold,te.upAttr,te.upGrouping) ? te.upScoreUp : 0) * 10,
+    durS: (te == null ? void 0 : te.duration) ?? 0,
+    riderS: q ? te.actRateUp * 10 : 0,
+    ePassive: passiveStrength * 10,
+    eBoard: effect,
+    passiveChance,
+    probUp: chance,
+    shorten: frequency,
+  };
+}
 function g_(e, a, o, n) {
   var x;
   const r = (j) => e.entry.get(j) ?? { owned: !1, level: 1, bloom: 0 },
@@ -1458,34 +1587,83 @@ function g_(e, a, o, n) {
           : H.kind === "activeChance"
             ? (N += H.value)
             : H.kind === "activeFreq" && (E += H.value);
-      const T = Yl(j.active, S.bloom);
-      const z = activeScoreMagnitude(a, T);
-      const P = T?.scoreUp ?? 0;
-      const I = T?.upType === 'COMBO' && T.upScoreUp > 0 ? T.upThreshold / 2 : 0;
-      const te = Yl(j.special, S.bloom),
-        q =
-          !!(te != null && te.actRateUp) &&
-          mN(a, te.actRateUpType, te.actRateUpThreshold, te.actRateUpAttr, te.actRateUpGrouping);
-      return {
-        mag: z * 10,
-        magLo: P * 10,
-        onset: I,
-        prob: ((T == null ? void 0 : T.prob) ?? 0) * 10,
-        cooldown: (T == null ? void 0 : T.cooldown) ?? 0,
-        duration: (T == null ? void 0 : T.duration) ?? 0,
-        magS: Math.max(te?.scoreUp ?? 0, te?.upScoreUp && mN(a,te.upType,te.upThreshold,te.upAttr,te.upGrouping) ? te.upScoreUp : 0) * 10,
-        durS: (te == null ? void 0 : te.duration) ?? 0,
-        riderS: q ? te.actRateUp * 10 : 0,
-        ePassive: passiveStrength[k] * 10,
-        eBoard: D,
-        passiveChance: passiveChance[k],
-        probUp: N + passiveChance[k],
-        shorten: E,
-      };
+      return unitMember(a,j,S.bloom,passiveStrength[k],passiveChance[k],D,N+passiveChance[k],E);
     }),
     v = h_(o ? e.data.costumes[o] : void 0, a, l);
   return { members: b, eOutfit: v };
 }
+// Unit Score has no chart slots. Except for limited recipients, each effect
+// follows its card and the tick sums add integer products. Keep the exhaustive
+// order search for tied cutoffs, limited outfits and non-exact skill terms.
+export function unitOrderInvariant(context, order, outfitId, leader) {
+  if (!unitFormation(context) || context.data.costumes[outfitId]?.effects.some(effect => effect.targetCount)) return false;
+  if (preparedLineup(context, order, outfitId).orderSensitive) return false;
+  const {members} = g_(context, order, outfitId, leader);
+  return members.every(x =>
+    Number.isSafeInteger(x.prob) && Number.isSafeInteger(x.mag * x.prob) && Number.isSafeInteger(x.magLo * x.prob) &&
+    Number.isSafeInteger(x.magS * x.durS * (1 + x.riderS / 2e3) * 4));
+}
+export function referenceUnitBonusTotal(context, order, outfitId, leader) {
+  const {members, eOutfit} = g_(context, order, outfitId, leader);
+  return m_(members, eOutfit, true);
+}
+
+// The screen checks several outfits consecutively for one immutable order.
+// Keep only that order's passives and base 200-tick calculation. Board power
+// and skill modifiers still come from the current formation on every call.
+function unitScreenLineup(context, order, outfitId) {
+  const {entry, data, stats} = context;
+  let state = unitScreenLineups.get(entry);
+  if (state?.order !== order || state.data !== data || state.stats !== stats) {
+    if (new Set(order.map(card => card.characterId)).size !== order.length) return null;
+    const lineup = referenceLineup(context, order, outfitId);
+    state = {order, data, stats, lineup, bonuses: [], members: null, base: null};
+    unitScreenLineups.set(entry, state);
+  } else {
+    state.lineup.outfit = p3(context, order, outfitId);
+  }
+  return state;
+}
+
+function unitScreenBonus(context, state, {effect, chance, frequency, outfitSupport}) {
+  const {order, lineup, bonuses} = state;
+  for (const row of bonuses) {
+    if (row.outfitSupport !== outfitSupport) continue;
+    let i = 0;
+    while (i < order.length && row.effect[i] === effect[i] && row.chance[i] === chance[i] &&
+      row.frequency[i] === frequency[i]) i++;
+    if (i === order.length) return row.bonus;
+  }
+  if (!state.members) {
+    state.members = order.map((card, i) => unitMember(order, card, context.entry.get(card.id).bloom,
+      lineup.q[i], lineup.chance[i], effect[i], chance[i], frequency[i]));
+    state.base = unitBaseBonus(state.members);
+  } else {
+    for (let i = 0; i < order.length; i++) {
+      const member = state.members[i];
+      member.eBoard = effect[i];
+      member.probUp = chance[i];
+      member.shorten = frequency[i];
+    }
+  }
+  const bonus = m_(state.members, outfitSupport, true, state.base);
+  if (bonuses.length < 12) bonuses.push({effect, chance, frequency, outfitSupport, bonus});
+  return bonus;
+}
+
+export function referenceUnitScreenValue(context, order, outfitId, leader) {
+  // Complete teams have no missing-slot allowance on outfit triggers. Their
+  // formation already includes every skill modifier read by the Unit engine.
+  const screen = unitFormation(context) && order.length === 5 && !context.songEffects.length &&
+    unitScreenLineup(context, order, outfitId);
+  const formation = referenceFormation(context, order, outfitId, leader, true, context.songEffects, screen?.lineup);
+  const power = formation.cardPower + formation.boardPower + formation.passivePower +
+    formation.memoryPower + formation.upgradePower + formation.outfitPower;
+  const bonus = screen ? unitScreenBonus(context, screen, formation) :
+    referenceUnitBonusTotal(context, order, outfitId, leader);
+  return p_(power, bonus);
+}
+
 function f_(e, a, o, n) {
   const { members: r, eOutfit: l } = g_(e, a, o, n);
   return m_(r, l);

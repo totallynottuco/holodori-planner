@@ -1,9 +1,10 @@
 //! Local last-good optimizer bundle, separate from account data.
 use base64::Engine;
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Mutex};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::{Path, PathBuf}, sync::Mutex, time::{Duration, Instant}};
 use tauri::{AppHandle, Manager};
 
 type Result<T> = std::result::Result<T, String>;
@@ -15,33 +16,66 @@ static LOCK: Mutex<()> = Mutex::new(());
 pub struct Bundle { id: String, json: String }
 
 const MOBILE_LIMIT: usize = 18_000_000;
+const HOSTED_MOBILE_URL: &str = "https://raw.githubusercontent.com/totallynottuco/hololive-dreams-planner-media/mobile-scoring/latest.json";
+const HOSTED_PUBLIC_KEY: &str = "ZBy09wnGPa4jVXKENI0sIIgfPugklydIfvtiUIbNvP8=";
+static STAGED_MOBILE: Mutex<Option<(Instant, MobileBundle)>> = Mutex::new(None);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MobileFeed { public_key: String, url: Option<String> }
+struct MobileFeed {
+    public_key: String,
+    url: Option<String>,
+    // Only for reading already verified releases during a signing-key change.
+    previous_public_key: Option<String>,
+}
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct MobileBundle { id: String, json: String, public_key: String }
+pub struct MobileBundle {
+    id: String,
+    json: String,
+    #[serde(default)]
+    public_key: String,
+}
 
-fn mobile_feed(dir: &Path) -> Result<Option<MobileFeed>> {
+fn mobile_feed(dir: &Path) -> Result<MobileFeed> {
     let path = dir.join("mobile-feed.json");
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() && metadata.len() <= 4096 => (),
         Ok(_) => return Err("Invalid Mobile scoring feed settings file.".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(MobileFeed {
+            public_key: HOSTED_PUBLIC_KEY.into(),
+            url: Some(HOSTED_MOBILE_URL.into()),
+            previous_public_key: None,
+        }),
         Err(error) => return Err(err(error)),
     }
     let bytes = fs::read(&path).map_err(err)?;
     let feed: MobileFeed = serde_json::from_slice(&bytes).map_err(err)?;
-    if base64::engine::general_purpose::STANDARD.decode(&feed.public_key).map_err(err)?.len() != 32 {
-        return Err("Invalid Mobile scoring feed public key.".into());
+    for key in std::iter::once(&feed.public_key).chain(feed.previous_public_key.iter()) {
+        if base64::engine::general_purpose::STANDARD.decode(key).map_err(err)?.len() != 32 {
+            return Err("Invalid Mobile scoring feed public key.".into());
+        }
     }
-    Ok(Some(feed))
+    Ok(feed)
 }
 
-fn active_mobile(dir: &Path) -> Option<Bundle> {
-    read(&dir.join("mobile-last-good.json")).or_else(|| read(&dir.join("mobile-last-good.bak")))
+fn read_mobile(path: &Path, feed: &MobileFeed) -> Option<MobileBundle> {
+    if fs::metadata(path).ok()?.len() > LIMIT as u64 { return None; }
+    let mut record: MobileBundle = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    if record.json.len() > MOBILE_LIMIT || digest(&record.json) != record.id { return None; }
+    // Legacy caches had no key. New caches record the signer, but only keys
+    // pinned by the current configuration are trusted by the verifier.
+    if record.public_key.is_empty() {
+        record.public_key = feed.previous_public_key.as_ref().unwrap_or(&feed.public_key).clone();
+    }
+    (record.public_key == feed.public_key || feed.previous_public_key.as_ref() == Some(&record.public_key))
+        .then_some(record)
+}
+
+fn active_mobile(dir: &Path, feed: &MobileFeed) -> Option<MobileBundle> {
+    read_mobile(&dir.join("mobile-last-good.json"),feed)
+        .or_else(|| read_mobile(&dir.join("mobile-last-good.bak"),feed))
 }
 
 #[tauri::command]
@@ -49,12 +83,52 @@ pub async fn desktop_mobile_scoring_read(app: AppHandle) -> Result<Option<Mobile
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = LOCK.lock().map_err(err)?;
         let dir = folder(&app.state::<crate::Native>().root);
-        let Some(feed) = mobile_feed(&dir)? else { return Ok(None); };
-        Ok(active_mobile(&dir).map(|bundle| MobileBundle { id:bundle.id, json:bundle.json, public_key:feed.public_key }))
+        Ok(active_mobile(&dir,&mobile_feed(&dir)?))
     }).await.map_err(err)?
 }
 
-fn mobile_download(dir: &Path, feed: &MobileFeed) -> Result<Option<String>> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileIndex {
+    schema: u8,
+    revision: u64,
+    sha256: String,
+    bytes: usize,
+    compressed_bytes: usize,
+}
+
+// The manifest only identifies the download. The worker still verifies the
+// signed envelope, its model and coverage before the native commit.
+fn hosted_mobile_download(
+    index_path: &str, active_id: Option<&str>, fetch: impl Fn(&str,usize) -> Result<Vec<u8>>,
+) -> Result<Option<String>> {
+    let index: MobileIndex = serde_json::from_slice(&fetch(index_path,4096)?).map_err(err)?;
+    if index.schema != 1 || index.revision == 0 || index.revision > 9_007_199_254_740_991
+        || !(1..=MOBILE_LIMIT).contains(&index.bytes) || !(1..=MOBILE_LIMIT).contains(&index.compressed_bytes)
+        || index.sha256.len() != 64 || !index.sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        return Err("Invalid Mobile scoring update index.".into());
+    }
+    if active_id == Some(index.sha256.as_str()) { return Ok(None); }
+    let directory = index_path.strip_suffix("latest.json").ok_or("Invalid Mobile scoring index path.")?;
+    let data = fetch(&format!("{directory}{}.json.gz",index.sha256),index.compressed_bytes)?;
+    if data.len() != index.compressed_bytes { return Err("Incomplete Mobile scoring download.".into()); }
+    let mut json = String::with_capacity(index.bytes);
+    GzDecoder::new(data.as_slice()).take(index.bytes as u64 + 1).read_to_string(&mut json).map_err(err)?;
+    if json.len() != index.bytes || digest(&json) != index.sha256 {
+        return Err("The Mobile scoring download does not match its index.".into());
+    }
+    #[derive(Deserialize)]
+    struct Envelope { payload: String }
+    #[derive(Deserialize)]
+    struct Revision { revision: u64 }
+    let envelope: Envelope = serde_json::from_str(&json).map_err(err)?;
+    if serde_json::from_str::<Revision>(&envelope.payload).map_err(err)?.revision != index.revision {
+        return Err("The Mobile scoring revision does not match its index.".into());
+    }
+    Ok(Some(json))
+}
+
+fn mobile_download(dir: &Path, feed: &MobileFeed, active_id: Option<&str>) -> Result<Option<String>> {
     if let Some(url) = &feed.url {
         let url = tauri::Url::parse(url).map_err(err)?;
         if url.scheme() != "https" || url.host_str() != Some("raw.githubusercontent.com")
@@ -62,7 +136,11 @@ fn mobile_download(dir: &Path, feed: &MobileFeed) -> Result<Option<String>> {
             || url.query().is_some() || url.fragment().is_some() {
             return Err("Use a raw.githubusercontent.com HTTPS URL for the Mobile scoring feed.".into());
         }
-        let bytes = crate::catalog_update::fetch_with_headers("raw.githubusercontent.com",url.path(),MOBILE_LIMIT,"")?;
+        let get = |path: &str, limit| crate::catalog_update::fetch_with_headers("raw.githubusercontent.com",path,limit,"");
+        if url.as_str() == HOSTED_MOBILE_URL {
+            return hosted_mobile_download(url.path(),active_id,get);
+        }
+        let bytes = get(url.path(),MOBILE_LIMIT)?;
         return String::from_utf8(bytes).map(Some).map_err(err);
     }
     let path = dir.join("mobile-update.json");
@@ -78,17 +156,44 @@ fn mobile_download(dir: &Path, feed: &MobileFeed) -> Result<Option<String>> {
 pub async fn desktop_mobile_scoring_stage(app: AppHandle) -> Result<Option<MobileBundle>> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = folder(&app.state::<crate::Native>().root);
-        let Some(feed) = mobile_feed(&dir)? else { return Ok(None); };
-        let Some(json) = mobile_download(&dir,&feed)? else { return Ok(None); };
+        let feed = mobile_feed(&dir)?;
+        let active_id = {
+            let _guard = LOCK.lock().map_err(err)?;
+            // Retire the old disk staging area; active and recovery files are independent.
+            for name in ["mobile-pending.json","mobile-pending.bak","mobile-pending.tmp"] {
+                let _ = fs::remove_file(dir.join(name));
+            }
+            active_mobile(&dir,&feed).map(|record| record.id)
+        };
+        let Some(json) = mobile_download(&dir,&feed,active_id.as_deref())? else { return Ok(None); };
         let id = digest(&json);
-        let _guard = LOCK.lock().map_err(err)?;
-        if active_mobile(&dir).is_some_and(|record| record.id == id) { return Ok(None); }
-        let bundle = Bundle { id, json };
-        let bytes = serde_json::to_vec(&bundle).map_err(err)?;
-        if bytes.len() > LIMIT { return Err("Mobile scoring release exceeds the local cache limit.".into()); }
-        crate::store::atomic(&dir.join("mobile-pending.json"),&bytes)?;
-        Ok(Some(MobileBundle { id:bundle.id, json:bundle.json, public_key:feed.public_key }))
+        if active_id.as_ref() == Some(&id) { return Ok(None); }
+        let bundle = MobileBundle { id, json, public_key:feed.public_key };
+        // Verification times out after 30s. Bound memory even if that worker
+        // fails or the user cancels before the commit command is sent.
+        let started = Instant::now();
+        let mut pending = STAGED_MOBILE.lock().map_err(err)?;
+        std::thread::Builder::new().name("mobile-cache-expiry".into()).spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            if let Ok(mut slot) = STAGED_MOBILE.lock() {
+                if slot.as_ref().is_some_and(|(at,_)| *at == started) { *slot = None; }
+            }
+        }).map_err(err)?;
+        *pending = Some((started,bundle.clone()));
+        Ok(Some(bundle))
     }).await.map_err(err)?
+}
+
+fn save_mobile(dir: &Path, feed: &MobileFeed, bundle: &MobileBundle) -> Result<()> {
+    let bytes = serde_json::to_vec(bundle).map_err(err)?;
+    if bytes.len() > LIMIT { return Err("Mobile scoring release exceeds the local cache limit.".into()); }
+    fs::create_dir_all(dir).map_err(err)?;
+    let path = dir.join("mobile-last-good.json");
+    let backup = path.with_extension("bak");
+    if path.exists() && read_mobile(&path,feed).is_none() && read_mobile(&backup,feed).is_some() {
+        fs::copy(backup,&path).map_err(err)?;
+    }
+    crate::store::atomic(&path,&bytes)
 }
 
 #[tauri::command]
@@ -97,22 +202,95 @@ pub async fn desktop_mobile_scoring_commit(app: AppHandle, id: String, public_ke
         let dir = folder(&app.state::<crate::Native>().root);
         let bundle = {
             let _guard = LOCK.lock().map_err(err)?;
-            if !mobile_feed(&dir)?.is_some_and(|feed| feed.public_key == public_key) {
+            let mut pending = STAGED_MOBILE.lock().map_err(err)?;
+            if !pending.as_ref().is_some_and(|(_,record)| record.id == id && record.public_key == public_key) {
+                return Err("The verified Mobile scoring release is no longer staged.".into());
+            }
+            let (_,bundle) = pending.take().ok_or("No Mobile scoring release is staged.")?;
+            drop(pending);
+            let feed = mobile_feed(&dir)?;
+            if feed.public_key != public_key {
                 return Err("The Mobile scoring feed changed during verification.".into());
             }
-            let bundle = read(&dir.join("mobile-pending.json")).filter(|record| record.id == id)
-                .ok_or("The verified Mobile scoring release is no longer staged.")?;
-            let path=dir.join("mobile-last-good.json");
-            let backup=path.with_extension("bak");
-            if path.exists() && read(&path).is_none() && read(&backup).is_some() {
-                fs::copy(backup,&path).map_err(err)?;
-            }
-            crate::store::atomic(&path,&serde_json::to_vec(&bundle).map_err(err)?)?;
+            save_mobile(&dir,&feed,&bundle)?;
             bundle
         };
         tauri::async_runtime::spawn_blocking(move || cache_game_event_banners(&dir, &bundle.json));
         Ok(())
     }).await.map_err(err)?
+}
+
+#[cfg(test)]
+mod mobile_tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::{io::Write, time::{SystemTime, UNIX_EPOCH}};
+
+    #[test]
+    fn hosted_index_only_fetches_changed_verified_bytes() {
+        let index_path = "/mobile-scoring/latest.json";
+        let envelope = json!({"payload":"{\"revision\":28}","signature":"test"}).to_string();
+        let id = digest(&envelope);
+        let mut encoder = GzEncoder::new(Vec::new(),Compression::fast());
+        encoder.write_all(envelope.as_bytes()).unwrap();
+        let gzip = encoder.finish().unwrap();
+        let pointer = json!({"schema":1,"revision":28,"sha256":id,"bytes":envelope.len(),"compressedBytes":gzip.len()});
+        let unchanged = hosted_mobile_download(index_path,Some(&id),|path,limit| {
+            assert_eq!(path,index_path);
+            assert_eq!(limit,4096);
+            Ok(pointer.to_string().into_bytes())
+        }).unwrap();
+        assert!(unchanged.is_none());
+        let download = |index: &Value, bytes: &[u8]| hosted_mobile_download(index_path,None,|path,limit| {
+            if path == index_path { return Ok(index.to_string().into_bytes()); }
+            assert_eq!(path,format!("/mobile-scoring/{}.json.gz",index["sha256"].as_str().unwrap()));
+            assert_eq!(limit,index["compressedBytes"].as_u64().unwrap() as usize);
+            Ok(bytes.to_vec())
+        });
+        assert_eq!(download(&pointer,&gzip).unwrap(),Some(envelope));
+        assert!(download(&pointer,&gzip[1..]).is_err());
+        for (field,value) in [
+            ("bytes",json!(1)), ("bytes",json!(MOBILE_LIMIT+1)), ("compressedBytes",json!(MOBILE_LIMIT+1)),
+            ("sha256",json!("0".repeat(64))), ("revision",json!(29)), ("schema",json!(2)),
+        ] {
+            let mut invalid = pointer.clone();
+            invalid[field] = value;
+            assert!(download(&invalid,&gzip).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_feed_migration_keeps_previous_signer_and_recovers_offline() {
+        let dir = std::env::temp_dir().join(format!("planner-scoring-{}-{}",std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let default = mobile_feed(&dir).unwrap();
+        assert_eq!(default.url.as_deref(),Some(HOSTED_MOBILE_URL));
+        assert_eq!(default.public_key,HOSTED_PUBLIC_KEY);
+        let current = MobileBundle { id:digest("new"), json:"new".into(), public_key:default.public_key.clone() };
+        save_mobile(&dir,&default,&current).unwrap();
+        assert_eq!(active_mobile(&dir,&default).unwrap().id,current.id);
+        let config = dir.join("mobile-feed.json");
+        let old_key = base64::engine::general_purpose::STANDARD.encode([1u8;32]);
+        fs::write(&config,json!({"publicKey":old_key}).to_string()).unwrap();
+        let custom = mobile_feed(&dir).unwrap();
+        assert!(custom.url.is_none());
+        assert!(active_mobile(&dir,&custom).is_none());
+        let active = dir.join("mobile-last-good.json");
+        fs::write(&active,json!({"id":digest("old"),"json":"old"}).to_string()).unwrap();
+        fs::write(&config,json!({"publicKey":HOSTED_PUBLIC_KEY,"previousPublicKey":old_key,"url":HOSTED_MOBILE_URL}).to_string()).unwrap();
+        let migration = mobile_feed(&dir).unwrap();
+        assert_eq!(active_mobile(&dir,&migration).unwrap().public_key,old_key);
+        save_mobile(&dir,&migration,&current).unwrap();
+        assert_eq!(active_mobile(&dir,&migration).unwrap().public_key,HOSTED_PUBLIC_KEY);
+        fs::write(&active,"corrupt").unwrap();
+        assert_eq!(active_mobile(&dir,&migration).unwrap().public_key,old_key);
+        save_mobile(&dir,&migration,&current).unwrap();
+        assert_eq!(read_mobile(&active.with_extension("bak"),&migration).unwrap().json,"old");
+        fs::remove_file(active.with_extension("bak")).unwrap();
+        fs::remove_file(active).unwrap();
+        fs::remove_file(config).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -158,21 +336,18 @@ pub async fn desktop_optimizer_catalog_bytes(app: AppHandle, mobile: bool) -> Re
     tauri::async_runtime::spawn_blocking(move || {
         let dir = folder(&app.state::<crate::Native>().root);
         let _guard = LOCK.lock().map_err(err)?;
-        let (bundle, key) = if mobile {
-            let Some(feed) = mobile_feed(&dir)? else {
-                return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
-            };
-            (active_mobile(&dir), Some(feed.public_key))
+        let record = if mobile {
+            active_mobile(&dir,&mobile_feed(&dir)?).map(|bundle| (bundle.id,bundle.json,Some(bundle.public_key)))
         } else {
-            (active(&dir), None)
+            active(&dir).map(|bundle| (bundle.id,bundle.json,None))
         };
-        let Some(bundle) = bundle else {
+        let Some((id,data,key)) = record else {
             return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
         };
-        let mut bytes = serde_json::to_vec(&json!({"id":bundle.id,"publicKey":key})).map_err(err)?;
-        bytes.reserve(1 + bundle.json.len());
+        let mut bytes = serde_json::to_vec(&json!({"id":id,"publicKey":key})).map_err(err)?;
+        bytes.reserve(1 + data.len());
         bytes.push(b'\n');
-        bytes.extend(bundle.json.into_bytes());
+        bytes.extend(data.into_bytes());
         Ok(tauri::ipc::Response::new(bytes))
     }).await.map_err(err)?
 }
@@ -249,7 +424,7 @@ pub async fn desktop_optimizer_game_event_banner(app: AppHandle, event_id: Strin
         let dir = folder(&app.state::<crate::Native>().root);
         let release = {
             let _guard = LOCK.lock().map_err(err)?;
-            active_mobile(&dir).filter(|bundle| bundle.id == release_id)
+            active_mobile(&dir,&mobile_feed(&dir)?).filter(|bundle| bundle.id == release_id)
         };
         // A candidate reaches the active file only after the catalog worker
         // checks its trusted signature, checksum and event identities.

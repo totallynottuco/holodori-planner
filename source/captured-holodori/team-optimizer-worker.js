@@ -1,3 +1,8 @@
+import {applyPriorityCard,priorityLanes,searchCardPriority} from './card-priority.js';
+import {createPriorityRangeReplay} from './priority-range-replay.js';
+import {createPriorityBoardCache} from './priority-board-cache.js';
+import {createUnitScreenCache} from './gpu-unit-screen.js';
+import {collectPrioritySeeds,priorityUnitSeeds} from './priority-unit-seeds.js';
 import {buildOptimizerWorkspace} from './optimizer-workspace-data';
 import {cardFitIndex} from './optimizer-card-fit';
 import {collectBoardFinalists,hasBoardBonusTargets,loadReferenceData,measuredMemoryEffect,mergeReferenceResults,prepareReferenceSearch,referenceEventPointBase,referenceEventPoints,runReferenceJob,unresolvedBoardEntries} from './reference-team-solver';
@@ -19,11 +24,11 @@ import {challengeBonusPermil,challengeUnitBonus} from './challenge-score';
 import {challengeChartChoices,searchChallengeSong} from './challenge-search';
 import {mergeOptimizerReference,overlayGameOptimizerCards} from './game-optimizer-cards';
 import {hasGpuBoardBonusTargets} from './gpu-board-bonus-targets';
-import {decodeChartGeometry} from './optimizer-chart-hit-events.js';
+import {decodeChartGeometry,decodeChartLanes} from './optimizer-chart-hit-events.js';
 import {boardPlanningBaseline,hasBoardProtection} from './board-protection';
 import {finalLineupBoardPlan} from './final-lineup-board-plan';
 import {compareFinalBoards,refineBoardRows} from './board-finalists';
-import {projectedActiveBoards,chartNeighbors,distinctChartNeighbors} from './board-screening';
+import {projectedActiveBoards,chartNeighbors,distinctChartNeighbors,priorityChallengers} from './board-screening';
 import {searchReporter,searchStage} from './optimizer-progress';
 import {consolidateResetBoards,orderTiedBoardPlans} from './reset-board-consolidation';
 import {retainReferenceConnects} from './board-connect-retention';
@@ -34,15 +39,36 @@ let source=null;
 let shardPort,shardCatalog;
 let lastReview=null;
 let lastPreview=null;
+// Keep at most two complete scenarios (screening and final). Reconstruct
+// the one-copy change only when its result is actually opened.
+const priorityPreviews=new Map();
+function previewFor(team){
+  const base=priorityPreviews.get(team.priorityId)??lastPreview;
+  if(!team.priorityCard||!priorityPreviews.has(team.priorityId))return base;
+  const payload=structuredClone(base.payload);
+  const input={...base.input,priorityCard:team.priorityCard};
+  applyPriorityCard(base.data,payload,input);
+  return {...base,payload,input};
+}
 let previewSession=null;
 let lastReferenceRating=null;
 const gpuSearches=new WeakMap();
 const cpuBoardPlanners=new WeakMap();
+const priorityRanges=new WeakMap();
+let priorityReplay;
 function cpuPlanner(data,objective){
   let planners=cpuBoardPlanners.get(data);
   if(!planners){planners=new Map();cpuBoardPlanners.set(data,planners);}
-  if(!planners.has(objective))planners.set(objective,import('./gpu-team-optimizer').then(module=>module.createCpuBoardPlanner(data,objective)));
+  if(!planners.has(objective))planners.set(objective,import('./gpu-team-optimizer').then(module=>module.createCpuBoardPlanner(data,objective,priorityShard)));
   return planners.get(objective);
+}
+function extendedCards(data,account,options,locked=new Set(options.focusCardIds),lockedOwners=new Set(
+  data.cards.filter(card=>locked.has(card.id)).map(card=>card.characterId))){
+  return data.cards.filter(card=>isTeamCardEligible(card,options)&&
+    (locked.has(card.id)||locked.size<5&&!lockedOwners.has(card.characterId))&&
+    (options.goal==='next'||options.cardPool==='allMaxed'||account.owned[card.id]?.owned)&&
+    (card.active.levels.some(level=>level.upScoreUp>0&&!level.scoreUp)||card.special.levels.some(level=>level.upScoreUp>0)||
+      card.passive.levels.some(level=>level.additionalEffects?.length||level.stat==='activeChance')));
 }
 async function runCpuJob(data,operation,payload,onProgress){
   const {account,boardOpt,options}=payload;
@@ -50,24 +76,22 @@ async function runCpuJob(data,operation,payload,onProgress){
   // send it to the Board planner, which can't handle a neighbor request.
   // The actual plans still use the full skill-aware scoring path below.
   if(operation==='_hd_neighbors')return runReferenceJob(data,operation,payload,onProgress);
-  if(operation==='_hd_plan'&&boardOpt?.objective==='unitScore')
-    return (await cpuPlanner(data,'unitScore')).plan(payload);
+  const mobileRangePlan=boardOpt&&options.scoringMode==='generic'&&!options.pc&&boardOpt.objective!=='unitScore';
+  const protectedBoards=hasBoardProtection(boardOpt);
+  const objective=boardOpt?.objective??payload.extras?.objective;
+  // These plans always use the skill-aware planner. Don't scan the whole
+  // roster for extended skills for each of the same trial's Board jobs.
+  if(operation==='_hd_plan'&&(boardOpt?.objective==='unitScore'||mobileRangePlan||protectedBoards))
+    return (await cpuPlanner(data,objective)).plan(payload);
   const filtered=operation==='_hd_solve'&&options.goal==='next'&&
     (payload.extras.nextAcquisition||teamRarityFilter(options)||options.boardConnectEntries);
   const locked=new Set(options.goal==='next'?payload.extras?.nextDeck:options.focusCardIds);
   const lockedOwners=new Set(data.cards.filter(card=>locked.has(card.id)).map(card=>card.characterId));
-  const expanded=data.cards.filter(card=>isTeamCardEligible(card,options)&&
-    (locked.has(card.id)||locked.size<5&&!lockedOwners.has(card.characterId))&&
-    (options.goal==='next'||options.cardPool==='allMaxed'||account.owned[card.id]?.owned)&&
-    (card.active.levels.some(level=>level.upScoreUp>0&&!level.scoreUp)||card.special.levels.some(level=>level.upScoreUp>0)||
-      card.passive.levels.some(level=>level.additionalEffects?.length||level.stat==='activeChance')));
-  const ownedCards=data.cards.filter(card=>account.owned[card.id]?.owned&&isTeamCardEligible(card,options));
-  const mobileRangePlan=boardOpt&&options.scoringMode==='generic'&&!options.pc&&boardOpt.objective!=='unitScore';
-  if(!expanded.length&&!filtered&&!hasBoardProtection(boardOpt)&&!mobileRangePlan){
+  const expanded=extendedCards(data,account,options,locked,lockedOwners);
+  if(!expanded.length&&!filtered&&!protectedBoards&&!mobileRangePlan){
     const response=await runReferenceJob(data,operation,payload,onProgress);
     return retainReferenceConnects(data,payload,response);
   }
-  const objective=boardOpt?.objective??payload.extras?.objective;
   const planner=await cpuPlanner(data,objective);
   if(operation==='_hd_plan')return planner.plan(payload);
   // The native search proposes lineups. Give each card with an extended skill
@@ -103,7 +127,7 @@ async function runCpuJob(data,operation,payload,onProgress){
       powerUpOverride:referencePowerUpBonus(account.owned,data,options.cardPool)}}:payload;
     const result=await planner.solveNext(next,async query=>(await lineupJob(query,
       (phase,fraction)=>onProgress?.(phase,fraction*.12))).results??[],onProgress);
-    if(filtered||mobileRangePlan||hasBoardProtection(boardOpt))return result;
+    if(filtered||mobileRangePlan||protectedBoards)return result;
     // Preserve the native upgrade and roster assumptions for ordinary lineups.
     // Its proposal score is incomplete for cards with an extended skill.
     const native=retainReferenceConnects(data,payload,await runReferenceJob(data,operation,payload,onProgress));
@@ -113,14 +137,14 @@ async function runCpuJob(data,operation,payload,onProgress){
     const extended=result.results.filter(usesExtended).map(({value,...row})=>row);
     if(!extended.length&&ordinary.length===native.results.length)return native;
     return {...native,...mergeReferenceResults([{results:ordinary},{results:extended}],{...options,topN:Math.max(options.topN,native.results.length)}),
-      baseline:ownedCards.some(card=>affected.has(card.id))?result.baseline:native.baseline};
+      baseline:expanded.some(card=>account.owned[card.id]?.owned)?result.baseline:native.baseline};
   }
   throw Error('Unsupported protected Board search operation.');
 }
-let shardGpuSearch,shardGpuData;
+let shardGpuSearch,shardGpuData,shardPriority,priorityShard=false;
 const sourceKey=selected=>[selected?.id,selected?.mobile?.id,selected?.gameCatalog?.id];
-function referenceRatingKey(payload,input){
-  return JSON.stringify([sourceKey(source),payload,input.leaderCharacterId,input.ratingSongIds,input.ratingAllSongs,
+function referenceRatingKey(payload,input,candidates){
+  return JSON.stringify([sourceKey(source),payload,input.leaderCharacterId,candidates.map(({song})=>song.id),
     input.ratingMaxDifficulty,input.ratingMerge,input.ratingSongCount,input.ratingTeamsPerSong]);
 }
 const pack=()=>optimizerPack(source).catch(()=>null);
@@ -161,6 +185,7 @@ function activeData(){
   const key=JSON.stringify(sourceKey(selected));
   const now=Date.now();
   if(gameDataKey!==key||now>=nextGameSongRelease){
+    lastReferenceRating=null;
     gameDataKey=key;
     nextGameSongRelease=Infinity;
     selectionKey=undefined;
@@ -171,7 +196,7 @@ function activeData(){
         import('./team-optimizer-resources'),import('./game-optimizer-songs'),
       ]);
       const resources=await loadOptimizerResources(selected?.mobile);
-      if(gameDataKey===key)nextGameSongRelease=nextGameOptimizerSongRelease(resources,now);
+      if(gameDataKey===key)nextGameSongRelease=nextGameOptimizerSongRelease(resources,now,base.songs);
       const data=overlayGameOptimizerCards(base,resources,selected?.gameCatalog);
       return overlayGameOptimizerSongs(data,resources,now);
     })().catch(error=>{if(gameDataKey===key)gameDataKey=undefined;throw error;});
@@ -199,10 +224,10 @@ async function loadEvents() {
   const {loadOptimizerResources}=await import('./team-optimizer-resources');
   return overlayGameOptimizerEvents(base,await loadOptimizerResources(source?.mobile));
 }
-let selectionKey,selectionData;
+let selectionKey,selectionData,searchCatalog;
 async function dataFor({eventId,eventChapter,eventPoints,memoryEffect,websiteSongsOnly,pcGameCharts}) {
   if(shardCatalog)return websiteSongsOnly?withReferenceCharts(shardCatalog):pcGameCharts?withPcCharts(shardCatalog):shardCatalog;
-  const active=await activeData();
+  const active=searchCatalog??await activeData();
   const data=websiteSongsOnly?withReferenceCharts(active):pcGameCharts?withPcCharts(active):active;
   if(!eventId&&memoryEffect===undefined)return data;
   const key=JSON.stringify([sourceKey(source),eventId,eventChapter,eventPoints,memoryEffect,websiteSongsOnly,pcGameCharts]);
@@ -232,11 +257,14 @@ function logicalShardCount() {
   const memory=navigator.deviceMemory;
   return memory===undefined?Math.min(8,cores):memory<=2?1:memory<=4?Math.min(2,cores):cores;
 }
-function sendJob(port,job,onProgress) {
+function sendJob(port,job,onProgress,helpers) {
   return new Promise((resolve,reject)=>{
-    port.onmessage=({data})=>{
+    port.onmessage=({data,ports})=>{
       if(data.type==='shard-progress'){onProgress(data.fraction,data.phase);return;}
-      if(data.type==='shard-result')resolve(data.response);
+      if(data.type==='shard-result'){
+        if(helpers)helpers.splice(0,helpers.length,...ports);
+        resolve(data.response);
+      }
       if(data.type==='error'||data.type==='worker-error'){
         const error=Error(data.message);
         if(data.code==='gpu')error.name='OptimizerGpuError';
@@ -244,10 +272,22 @@ function sendJob(port,job,onProgress) {
       }
     };
     port.onmessageerror=()=>reject(Error('A solver worker returned an unreadable response. Try again.'));
-    port.postMessage(job);
+    port.postMessage(job,helpers??[]);
   });
 }
-async function runJobs(jobs,selection,onProgress,ports,completionOrder=false) {
+const priorityBoards=new WeakMap();
+function priorityRangePlan({options,boardOpt}){
+  return boardOpt?.objective==='score'&&options.scoringMode==='generic'&&!options.pc&&!options.lbCharts?.length;
+}
+function runJobs(jobs,selection,onProgress,ports,completionOrder=false) {
+  const memo=priorityBoards.get(selection);
+  if(memo&&!completionOrder&&jobs.length&&jobs.every(({operation,payload})=>
+    operation==='_hd_plan'&&payload.boardOpt&&((payload.options.leaderMode==='fixed'&&payload.outfitId)||
+      (!gpuSearches.has(selection)&&priorityRangePlan(payload)))))
+    return memo.jobs(jobs,(pending,report)=>dispatchJobs(pending,selection,report,ports),onProgress);
+  return dispatchJobs(jobs,selection,onProgress,ports,completionOrder);
+}
+async function dispatchJobs(jobs,selection,onProgress,ports,completionOrder=false) {
   const gpuSearch=gpuSearches.get(selection);
   if(gpuSearch){
     if(gpuSearch.shared){
@@ -314,7 +354,9 @@ async function eachLeader(rows,concurrency,run){
       }
     }catch(error){failed=true;throw error;}
   });
-  const failure=(await Promise.allSettled(lanes)).find(result=>result.status==='rejected');
+  // A coverage retry is safe only if no other lane hit a solver failure.
+  const failures=(await Promise.allSettled(lanes)).filter(result=>result.status==='rejected');
+  const failure=failures.find(result=>!(result.reason instanceof MobileCoverageError))??failures[0];
   if(failure)throw failure.reason;
 }
 function solveShards(payload,selection,onProgress,ports) {
@@ -326,17 +368,95 @@ function solveShards(payload,selection,onProgress,ports) {
   }}));
   return runJobs(jobs,selection,onProgress,ports,payload.limits.jointBoards);
 }
-async function searchUnitScoreRows(data,payload,selection,progress,ports) {
+// A reward worker owns the whole search for one hypothetical roster, from
+// the first GPU sweep through the last funded Board and order checks.
+function searchUnitTeams(jobData,payload,progress,selection,ports,priorityUnit,reward,data=jobData){
+  const gpuSearch=gpuSearches.get(selection);
+  return searchLeaderTeams(jobData,payload,progress,async(payload,progress)=>{
+    const {options}=payload;
+    const next=options.goal==='next';
+    const focusCardIds=payload.extras.nextDeck??[];
+    const current=next?{...payload,options:{...options,cardPool:'owned',
+      goal:focusCardIds.length?'holomem':'best',focusCardIds}}:payload;
+    if(next)progress(0,1,0,'Finding your current best Unit Score');
+    const upgradeStart=gpuSearch ? .69 : .78;
+    const base=searchStage(progress,0,next ? upgradeStart : 1);
+    const searchEnd=current.boardOpt ? (gpuSearch ? .28 : .67) : .94;
+    const boardEnd=gpuSearch ? .81 : .82;
+    const candidates=await searchUnitScoreRows(jobData,current,selection,searchStage(base,0,searchEnd),ports,priorityUnit,reward);
+    base(0,1,searchEnd,'Checking slot orders');
+    const ordered=finalizeUnitScoreOrders(jobData,current,candidates.current);
+    const planned=current.boardOpt?await planUnitScoreRows(jobData,current,ordered,selection,
+      searchStage(base,searchEnd,boardEnd),ports):ordered;
+    const improveUnits=async(query,rows,report)=>{
+      const sorted=finalizeUnitScoreOrders(jobData,query,rows);
+      const count=Math.max(5,options.topN);
+      const [refined]=await finishBoardGroups(jobData,selection,ports,[{query,rows:sorted.slice(0,count)}],'unit',report);
+      const winners=finalizeUnitScoreOrders(jobData,query,refined);
+      return [...winners,...sorted.slice(count)];
+    };
+    const extra=candidates.extra?.length;
+    let ranked=current.boardOpt?await improveUnits(current,planned,
+      searchStage(base,boardEnd,extra ? .89 : .98,'Checking Board trades')):ordered;
+    // A forecast must not take a slot in the normal full-plan or
+    // refinement rounds. Fund the additional formations independently.
+    if(candidates.extra?.length){
+      const challengers=finalizeUnitScoreOrders(jobData,current,candidates.extra);
+      const jobs=challengers.map(row=>fixedBoardJob(current,row,false));
+      const responses=await runJobs(jobs,selection,searchStage(base,.89,.96,'Testing alternative teams'),ports);
+      const funded=challengers.map((row,index)=>{
+        const plan=responses[index]?.plan;
+        return plan?.saves?{...row,...plan.after,plan}:row;
+      });
+      const seen=new Set();
+      const improved=await improveUnits(current,funded,searchStage(base,.96,.99,'Checking final teams'));
+      ranked=[...ranked,...improved].sort(compareUnitScore).filter(row=>{
+        const key=gpuTeamKey(row);
+        if(seen.has(key))return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    let result={results:ranked};
+    if(next){
+      progress(0,1,upgradeStart,'Finding Unit Score upgrades');
+      const currentUnitTeams=ranked.slice(0,5).map(({order,outfitId,displayUnitScore})=>({order,outfitId,displayUnitScore}));
+      const upgrades={...payload,currentUnitTeams,currentUnitPlan:ranked[0]?.plan};
+      const planner=gpuSearch??await cpuPlanner(jobData,'unitScore');
+      result=await planner.solveNext(upgrades,async()=>ranked,
+        (label,part)=>progress(0,1,upgradeStart+(.95-upgradeStart)*part,label),
+        (jobs,report)=>runJobs(jobs.map(payload=>({operation:'_hd_plan',payload})),selection,report,ports));
+      result={...result,results:payload.boardOpt?await improveUnits(payload,result.results,searchStage(progress,.95,.99,'Checking final upgrades')):
+        finalizeUnitScoreOrders(jobData,payload,result.results)};
+    }
+    const rows=result.results.slice(0,options.topN).map(team=>({...team,score:undefined,maxScore:undefined,unitScore:undefined}));
+    return {results:teamsForUi(data,rows,payload),baseline:result.baseline};
+  });
+}
+
+async function searchUnitScoreRows(data,payload,selection,progress,ports,priority,reward) {
   const query={...payload,boardOpt:null,limits:{...payload.limits,jointBoards:false},
     account:{...payload.account,boards:boardPlanningBaseline(payload.account.boards,payload.boardOpt)},
     options:{...payload.options,topN:Math.max(24,payload.options.topN*2)}};
   const gpuSearch=gpuSearches.get(selection);
-  const initial=gpuSearch ? .58 : .91;
+  // Quick mode may revisit the baseline after screening. Resetting or
+  // protecting Boards can give that pass different starting inputs.
+  const baselineKey=priority&&!reward&&!gpuSearch?JSON.stringify(query):null;
+  const shared=priority&&priority.catalog===data&&(reward||baselineKey===priority.baselineKey)?priority.seeds:null;
+  const initial=shared?0:gpuSearch ? .58 : .91;
   const checks=initial+(1-initial)/2;
-  const responses=await solveShards(query,selection,searchStage(progress,0,initial,'Finding Unit Score teams'),ports);
-  const proposals=gpuSearch?[]:mergeReferenceResults(responses,query.options).results;
+  const responses=shared?[]:await solveShards(query,selection,searchStage(progress,0,initial,'Finding Unit Score teams'),ports);
+  let proposals=[];
+  if(!gpuSearch){
+    if(shared)proposals=reward?priorityUnitSeeds(data,query,shared,reward):shared;
+    else if(priority){
+      proposals=collectPrioritySeeds(responses);
+      if(!reward)Object.assign(priority,{catalog:data,baselineKey,seeds:proposals});
+    }else proposals=mergeReferenceResults(responses,query.options).results;
+  }
+  const memo=priority?.scores;
   const current=gpuSearch?(await gpuSearch.rankResults(query,responses[0]?.results??[])).sort(compareUnitScore):
-    searchUnitScore(data,payload,proposals,{progress:searchStage(progress,initial,checks,'Checking lineups')});
+    searchUnitScore(data,payload,proposals,{memo,progress:searchStage(progress,initial,checks,'Checking lineups')});
   if(!current.length||!payload.boardOpt?.branches.includes('blue')||
     query.options.focusCardIds?.length===5&&query.options.leaderMode==='fixed')return {current};
   const context=unitScoreContext(data,query);
@@ -345,7 +465,7 @@ async function searchUnitScoreRows(data,payload,selection,progress,ports) {
   if(!projected||!pool.some(c=>projected.board.get(c.characterId)!==context.board.get(c.characterId)))return {current};
   progress(0,1,checks,'Checking Board potential');
   const alternatives=gpuSearch?await gpuSearch.screenUnitGrowth(query,projected):
-    searchUnitScore(data,payload,proposals,{screeningContext:projected,progress:searchStage(progress,checks,1,'Checking Board potential')});
+    searchUnitScore(data,payload,proposals,{memo,screeningContext:projected,progress:searchStage(progress,checks,1,'Checking Board potential')});
   const cards=new Map(pool.map(c=>[c.id,c])),known=new Set(current.map(gpuTeamKey));
   const extra=[];
   for(const row of alternatives){
@@ -510,15 +630,15 @@ async function reviewedEventScoring(data,payload,input,cards,selection) {
   const chapter=data.epBonus;
   let seconds;
   if(options.eventPoints){
-    const event=(await loadEvents()).find(row=>row.id===selection.eventId);
-    const selected=event?.epBonus?.chapters.find(row=>row.number===selection.eventChapter);
+    const selected=input.priorityEvent?.chapter??(await loadEvents()).find(row=>row.id===selection.eventId)
+      ?.epBonus?.chapters.find(row=>row.number===selection.eventChapter);
     const chapterFields=['number','characterId','startTime','endTime','members','holomems','blooms'];
     const permils=values=>isRecord(values)&&Object.values(values).every(isPermil);
     if(!selected||Object.keys(selected).some(key=>!chapterFields.includes(key))||
       !chapter||!permils(chapter.members)||!permils(chapter.holomems)||!isRecord(chapter.blooms)||
       Object.values(chapter.blooms).some(values=>!Array.isArray(values)||!values.length||!values.every(isPermil)))
       throw new MobileCoverageError('This chapter bonus is outside reviewed coverage.');
-    seconds=await eventSongSeconds(data,options);
+    seconds=input.priorityEvent?.seconds??await eventSongSeconds(data,options);
     if(!Number.isFinite(seconds)||seconds<=0)throw new MobileCoverageError('The event song length is unavailable.');
   }
   return {
@@ -549,6 +669,11 @@ async function reviewedEngine(data,payload,input,charts,missingMessage) {
     throw new MobileCoverageError(error.message);
   }
   if(!engine)throw new MobileCoverageError(missingMessage);
+  const range=priorityRanges.get(payload.account.owned);
+  if(range){
+    if(range.seed)engine.seedRange?.(range.seed);
+    range.snapshot=()=>engine.snapshotRange?.();
+  }
   return engine;
 }
 
@@ -773,12 +898,23 @@ function finalizeReferenceSetup(data,payload,seed,resources){
   // PC range estimates use the same aggregate scenarios as saved PC lineups.
   const charts=!options.pc&&options.scoringMode==='generic'?referenceRangeCharts(data,options):null;
   const context=createFinalistContext(data,payload,seed,cards);
-  const evaluate=mobileChartEvaluator(context,charts,resources);
-  let best;
-  for(const order of finalistOrders(seed.order.map(id=>cards.get(id)))){
-    const trial=evaluate(order,seed.outfitId,seed.leaderChar);
-    if(!best||compareSongResults(trial,best,options)<0)best=trial;
-  }
+  const lineup=seed.order.map(id=>cards.get(id));
+  const replay=()=>{
+    const evaluate=mobileChartEvaluator(context,charts,resources);
+    let best;
+    if(evaluate.orders){
+      for(const trial of evaluate.orders([...finalistOrders(lineup)],seed.outfitId,seed.leaderChar)){
+        if(!best||compareSongResults(trial,best,options)<0)best=trial;
+      }
+      return best;
+    }
+    for(const order of finalistOrders(lineup)){
+      const trial=evaluate(order,seed.outfitId,seed.leaderChar);
+      if(!best||compareSongResults(trial,best,options)<0)best=trial;
+    }
+    return best;
+  };
+  const best=charts&&priorityReplay?priorityReplay(context,resources,lineup,seed.outfitId,seed.leaderChar,replay):replay();
   const row={...seed,...best};
   const ordered=best.order.map(id=>cards.get(id));
   row.effectWarnings=referenceMobileEffectWarnings(context,ordered,seed.outfitId,seed.leaderChar);
@@ -855,8 +991,11 @@ async function finishBoardGroups(data,selection,ports,groups,kind,report){
   async function lane(port){
     while(next<tasks.length){
       const task=tasks[next++];
+      const finish=()=>port?sendJob(port,{type:'finish-board',selection,task},()=>{}):finishBoardTask(data,task);
+      const memo=priorityBoards.get(selection);
       const row=shared?await shared(task.query,task.row):
-        port?await sendJob(port,{type:'finish-board',selection,task},()=>{}):await finishBoardTask(data,task);
+        memo&&kind==='unit'?await memo.finish(task.row,finish):
+        memo&&kind==='range'?await memo.range('trades',task.query,task.row,finish):await finish();
       output[task.group][task.index]=row;
       report?.(++done,tasks.length,split ? .2*done/tasks.length : undefined);
     }
@@ -876,18 +1015,25 @@ async function finalizeReferenceOrders(data,payload,ranked,progress,ports,select
   const {options}=payload;
   const finalists=finalistSetups(ranked.slice().sort((a,b)=>compareSongResults(a,b,options)),Math.max(6,options.topN),
     options.goal==='next'?nextScenarioKey:undefined);
-  const results=new Array(finalists.length),resources=perNote?await rangeResources():null;
+  // A priority sweep can score all finalists on its existing CPU helpers.
+  // Avoid loading another entire chart pack on the coordinator.
+  const helpersOnly=perNote&&ports.length>=3&&priorityBoards.has(selection)&&!gpuSearches.has(selection);
+  const results=new Array(finalists.length),resources=perNote&&!helpersOnly?await rangeResources():null;
   let next=0,done=0;
   async function run(port){
     while(next<finalists.length){
       const i=next++,seed=finalists[i];
-      results[i]=port?await sendJob(port,{type:'range-finalist',selection,payload,seed},()=>{}):
+      const replay=()=>port?sendJob(port,{type:'range-finalist',selection,payload,seed},()=>{}):
         finalizeReferenceSetup(data,payload,seed,resources);
+      const memo=perNote&&priorityBoards.get(selection);
+      results[i]=memo?await memo.range('orders',payload,seed,replay):await replay();
       progress(++done,finalists.length,done/finalists.length,options.pc?'Checking PC slot orders':'Checking all 120 Mobile slot orders');
       if(!port&&perNote&&ports.length&&next<finalists.length)await new Promise(resolve=>setTimeout(resolve,0));
     }
   }
-  await Promise.all([...(perNote?ports:[]).slice(0,Math.max(0,finalists.length-1)).map(run),run(null)]);
+  const lanes=(perNote?ports:[]).slice(0,Math.max(0,finalists.length-Number(!helpersOnly))).map(run);
+  if(!helpersOnly)lanes.push(run(null));
+  await Promise.all(lanes);
   return mergeReferenceResults([{results}],options).results;
 }
 
@@ -1142,7 +1288,9 @@ async function planUnitScoreRows(data,payload,rows,selection,onProgress,ports) {
     if(compareUnitScore(fullPlan,best)<0)best=fullPlan;
     if(directTeams.has(team)&&!hasBoardProtection(boardOpt)){
       onProgress(checked,directTeams.size,.64+.36*checked++/directTeams.size,'Optimizing Boards for Unit Score');
-      const direct=improveUnitScoreBoards(data,payload,team);
+      const memo=priorityBoards.get(selection);
+      const improve=()=>improveUnitScoreBoards(data,payload,team);
+      const direct=memo?memo.direct(team,improve):improve();
       if(compareUnitScore(direct,best)<0)best=direct;
     }
     return best;
@@ -1242,19 +1390,15 @@ async function loadPreviewChartData(key, pc) {
   if(!row)return null;
   const decoded=decodeOptimizerChart(pack,key,pc?'pc':'mobile');
   const events={times:decoded.eventTimesMicroseconds,types:decoded.eventNoteTypes,officialHash:row[3]};
-  const bundled=bundledGeometry[key];
+  const bundled=bundledGeometry?.[key]?.profile?.[0]===row[3]?bundledGeometry[key]:null;
   const profile=previewHits?.[key]??bundled?.profile;
   if(Array.isArray(profile)&&profile[0]===row[3]){
     events.hitProfile=profile.slice(0,3);
-    const encoded=profile[3];
-    if(typeof encoded==='string'&&encoded.length===4*Math.ceil(row[16]/3)){
-      const lanes=Uint8Array.from(atob(encoded),character=>character.charCodeAt(0));
-      if(lanes.length===row[16]&&lanes.every(lane=>(lane&15)>0)){
-        events.lanes=lanes;
-        const geometry=decodeChartGeometry(previewGeometry?.[key]??
-          (bundled?.profile[0]===row[3]?bundled.geometry:null),events);
-        if(geometry)events.previewGeometry=geometry;
-      }
+    const lanes=decodeChartLanes(profile[3]??bundled?.profile[3],row[16]);
+    if(lanes){
+      events.lanes=lanes;
+      const geometry=decodeChartGeometry(previewGeometry?.[key]??bundled?.geometry,events);
+      if(geometry)events.previewGeometry=geometry;
     }
   }
   return {key,pc,events,level:row[2],notes:row[5],seconds:row[4]/1e6,
@@ -1533,6 +1677,7 @@ async function prepareFixedLineup(saved,input) {
     throw Error('The saved lineup is missing its event chart or chapter.');
   const payload=prepareReferenceSearch(data,{...input,...assumptions,
     powerUpPreset:saved.powerUpPreset,plannedCards:saved.plannedCards,outfitAssumption,options});
+  if(saved.priorityCard)applyPriorityCard(data,payload,{options,cards:input.cards,powerUpPreset:saved.powerUpPreset,priorityCard:saved.priorityCard});
   const currentBoards=input.boards===undefined?saved.boards:payload.account.boards;
   const boards=saved.boardMode==='none'?{}:saved.boardMode==='saved'&&input.savedBoards?
     {...currentBoards,...input.savedBoards}:currentBoards;
@@ -1715,7 +1860,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
         });
         const catalog=JSON.parse(new TextDecoder().decode(bytes));
         const {createGpuTeamOptimizer}=await import('./gpu-team-optimizer');
-        const engine=await createGpuTeamOptimizer(catalog,message.selection.objective,queue.ratingDeviceClient(ports[0]));
+        const engine=await createGpuTeamOptimizer(catalog,message.selection.objective,queue.ratingDeviceClient(ports[0]),message.selection.priority);
         engine.finishRating=async(query,row)=>{
           const updated=await finishBoardTask(catalog,{query,row,kind:'rating'});
           // A no-op keeps the original row and its checked difficulties.
@@ -1735,7 +1880,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
         previewSession=session;
         try{
           if(!message.team||!lastPreview)throw Error('The optimizer result is unavailable.');
-          const preview=await resultPreview(lastPreview,message.team,message.chartKey,message.pc,true);
+          const preview=await resultPreview(previewFor(message.team),message.team,message.chartKey,message.pc,true);
           if(session!==previewSession)return;
           if(!preview)throw Error('Some selected cards are outside the optimizer catalog.');
           Object.assign(session,preview);
@@ -1756,7 +1901,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
             timeline:details.timeline.map(point=>({...point,score:scale(point.score)})),
           };
         }
-        const preview=message.team&&lastPreview?await resultPreview(lastPreview,message.team,message.chartKey):null;
+        const preview=message.team&&lastPreview?await resultPreview(previewFor(message.team),message.team,message.chartKey):null;
         notify('review-details', { request: message.request, ...preview, details:details??preview?.details });
       } catch (error) {
         notify('review-details', { request: message.request, error: error.message, activationComparison:error.activationComparison });
@@ -1786,6 +1931,8 @@ self.addEventListener('message',async function handleMessage({data:message,ports
     }
     if(!shardCatalog)source=message.source??null;
     if(message.type==='search-catalog'){
+      priorityShard=!!message.priority;
+      priorityReplay=priorityShard?createPriorityRangeReplay():null;
       shardCatalog=JSON.parse(new TextDecoder().decode(message.bytes));
       return;
     }
@@ -1807,7 +1954,7 @@ self.addEventListener('message',async function handleMessage({data:message,ports
       const challengeStages=await loadChallengeStages(resources);
       notify('catalog',{...buildOptimizerWorkspace({data,events,unlocks,bundledCardIds:bundled.bundledCardIds,bundledSongIds:bundled.bundledSongIds,
         eventArt,eventTitles,updated,gameArtwork:source?.gameCatalog?.artwork,gameSongs,
-        gameReleaseId:resources?.releaseId,
+        gameReleaseId:resources?.releaseId,optimizerSongRules:resources?.optimizerSongRules,
         nextSongRelease:Number.isFinite(nextGameSongRelease)?nextGameSongRelease:undefined}),challengeStages,
         cardFit:cardFitIndex(data,resources)});
     }else if(message.type==='challenge-song'){
@@ -1819,17 +1966,27 @@ self.addEventListener('message',async function handleMessage({data:message,ports
     }else if(message.type==='range-finalist'){
       const data=await dataFor(message.selection);
       notify('shard-result',{response:finalizeReferenceSetup(data,message.payload,message.seed,await rangeResources())});
-    }else if(message.type==='gpu-board-shard'){
+    }else if(message.type==='gpu-board-shard'||message.type==='gpu-priority-shard'){
       const data=await dataFor(message.selection);
       if(shardGpuData!==data){
         shardGpuSearch?.close();
         shardGpuSearch=null;
         shardGpuData=null;
         const {createGpuTeamOptimizer}=await import('./gpu-team-optimizer');
-        shardGpuSearch=await createGpuTeamOptimizer(data,message.selection.objective);
+        shardGpuSearch=await createGpuTeamOptimizer(data,message.selection.objective,undefined,priorityShard);
         shardGpuData=data;
+        shardPriority=null;
       }
-      notify('shard-result',{response:await shardGpuSearch.plan(message.payload)});
+      if(message.type==='gpu-priority-shard'){
+        const {selection,payload,reward}=message;
+        gpuSearches.set(selection,shardGpuSearch);
+        if(payload.boardOpt){
+          shardPriority??=createPriorityBoardCache(data,192,message.baseline);
+          priorityBoards.set(selection,shardPriority(payload,reward));
+        }
+        const report=searchReporter(update=>notify('shard-progress',update));
+        notify('shard-result',{response:await searchUnitTeams(data,payload,report,selection,[],null,reward)});
+      }else notify('shard-result',{response:await shardGpuSearch.plan(message.payload)});
     }else if(message.type==='shard'){
       const data=await dataFor(message.selection);
       let response;
@@ -1848,488 +2005,576 @@ self.addEventListener('message',async function handleMessage({data:message,ports
         else throw error;
       }
       notify('shard-result',{response});
-    }else if(message.type==='search'){
+    }else if(message.type==='search'||message.type==='priority-trial'){
+      const delegated=message.type==='priority-trial';
       lastReview=null;
       lastPreview=null;
       previewSession=null;
-      const input=message.input;
-      const meter=searchReporter(update=>notify('progress',update));
+      let request=message.input;
+      const priority=request.options?.goal==='next'&&request.priority;
+      if(!delegated)priorityReplay=priority?createPriorityRangeReplay():null;
+      const meter=searchReporter(update=>notify(delegated?'shard-progress':'progress',update));
       meter(0,1,0,'Preparing search');
-      const data=await activeData();
-      const unitMode=input.objective==='unitScore';
-      const payload=prepareReferenceSearch(data,unitMode?{...input,chartKey:'',options:{
-        ...input.options,scoringMode:'generic',songId:null,difficulty:'',pc:false,
-        anyDiffMin:1,anyDiffMax:999,anyDiffTypes:undefined,eventBonus:false,eventPoints:false,sortBy:'avg',
-      }}:input);
-      const {options}=payload;
-      if(input.teamsPerLeader&&input.objective!=='holomemLb'){
-        payload.teamsPerLeader=input.teamsPerLeader;
-        payload.objective=input.objective;
+      priorityPreviews.clear();
+      // Helpers receive one snapshot. Keep the coordinator on that same
+      // release even if a song opens between the baseline and the last trial.
+      const data=shardCatalog??await activeData();
+      if(!delegated)searchCatalog=data;
+      if(priority&&request.options.eventPoints){
+        // Resolve once from the user's updated catalog. Helpers receive the
+        // scoring data but cannot look up a catalog-only chapter on their own.
+        const event=(await loadEvents()).find(row=>row.id===request.eventId);
+        const chapters=event?.epBonus?.chapters??[];
+        const chapter=request.eventChapter==null?automaticChapter(chapters,Date.now()):
+          chapters.find(row=>row.number===request.eventChapter);
+        if(!chapter)throw Error('Event point rules are unavailable for this event.');
+        const seconds=await eventSongSeconds(data,request.options);
+        request={...request,eventChapter:chapter.number,priorityEvent:{chapter,seconds}};
       }
-      for(const owner of input.protectedSavedOwners??[]){
-        const {account,boardOpt}=payload;
-        const board=account.boards[owner],nodes=data.boards[owner];
-        const name=data.cards.find(card=>card.characterId===owner)?.character??owner;
-        const rank=boardOpt.maxBoardPoints?data.boardPointLadder.length-1:account.ranks[owner]??(boardOpt.allInvited?1:0);
-        const state=nodes&&board&&boardReachability(nodes,board,account.dreamRank);
-        if(!state||board.nodes.some(id=>!state.active.has(id))||Object.keys(board.cards).some(id=>!state.active.has(id)))
-          throw Error(`${name}’s protected saved Board contains unavailable nodes or Connect slots.`);
-        if(state.spent>boardPointsAtRank(data.boardPointLadder,rank))
-          throw Error(`${name}’s protected saved Board exceeds the current Board Point budget.`);
+      const priorityUnit=priority&&request.objective==='unitScore'?{
+        scores:request.useGpu?null:createUnitScreenCache(240000),
+        boards:request.boardOpt&&createPriorityBoardCache(data),
+      }:null;
+      let catalogSent=delegated,backendSent=delegated,gpuCatalog,gpuPlanning;
+      const lanes=priority?priorityLanes(request,ports.length):1;
+      const controllers=ports.slice(0,lanes-1);
+      const helpers=Array.from({length:lanes},()=>[]);
+      ports.slice(controllers.length).forEach((port,i)=>helpers[i%lanes].push(port));
+      const boardCache=priority&&!priorityUnit&&request.boardOpt?createPriorityBoardCache(data,480):null;
+      let baselineBoards,baselineRange;
+      const initializedLanes=new Set();
+      function takeSeed(lane,input){
+        if(!input.boardOpt||initializedLanes.has(lane))return;
+        initializedLanes.add(lane);
+        const seed={baseline:input.priorityCard.isNew?undefined:baselineBoards,range:baselineRange};
+        if(initializedLanes.size===lanes-1)baselineBoards=baselineRange=undefined;
+        return seed;
       }
-      const cardIds=new Set(data.cards.map(card=>card.id));
-      const excluded=input.cards.filter(card=>!cardIds.has(card.cardId)).length;
-      const unresolved=unresolvedBoardEntries(data,payload.account.boards);
-      const boardWarnings=unresolved ? [`${unresolved} imported Board entries are missing from the optimizer catalog. Board estimates may be incomplete.`] : [];
-      const notes=[],notices=[];
-      const searchNotice=message=>{
-        if(!notices.includes(message))notices.push(message);
-        if(!notes.includes(message))notes.push(message);
+      const emit=(type,value)=>{
+        if(type==='search-backend'){
+          if(!backendSent)notify(type,value);
+          backendSent=true;
+        }else if(!priority)notify(type,value);
       };
-      if(payload.boardOpt&&!payload.boardOpt.maxBoardPoints&&!payload.boardOpt.ignoreExisting){
-        const mismatches=boardBudgetMessages(data,payload.account,input);
-        if(mismatches.length)boardWarnings.push(`Board Points do not reconcile for ${mismatches.join(', ')}. Check current ranks and Boards in Progress, and catalog updates in Settings.`);
-      }
-      let selection={objective:input.objective,eventId:options.eventBonus||options.eventPoints?input.eventId:undefined,
-        eventChapter:input.eventChapter,eventPoints:options.eventPoints,
-        memoryEffect:measuredMemoryEffect(data,options.memories,input.memoryBonusPermil)};
-      if((options.eventBonus||options.eventPoints)&&!selection.eventId)throw Error('Choose an event first.');
-      if(options.eventPoints&&selection.eventChapter==null){
-        const event=(await loadEvents()).find(row=>row.id===selection.eventId);
-        selection.eventChapter=automaticChapter(event?.epBonus?.chapters??[],Date.now())?.number;
-      }
-      const progress=searchStage(meter,.04,1);
-      progress(0,1,0,'Preparing teams');
-      let jobData=await dataFor(selection);
-      const previewData=jobData;
-      // One immutable, already validated snapshot per search. A shard never
-      // needs to refetch the scoring pack or rebuild active events and cards.
-      if(ports.length){
-        const encoded=new TextEncoder().encode(JSON.stringify(jobData));
-        for(const port of ports){
-          const bytes=encoded.slice();
-          port.postMessage({type:'search-catalog',bytes,source:{mobile:source?.mobile}},[bytes.buffer]);
+      // Keep one validated catalog, worker pool and GPU device for the whole
+      // search. Only the effective account and the search payload vary by card.
+      const run=async(input,report,lane)=>{
+        if(!priorityUnit&&lane>0){
+          // A lane has exclusive use of its ports for the whole trial. Return
+          // them when done, including before a second Quick baseline search.
+          const baseline=priorityPreviews.get(input.priorityScreen?'screen':'');
+          const response=await sendJob(controllers[lane-1],{
+            type:'priority-trial',input,...takeSeed(lane,input),
+          },(fraction,phase)=>report(0,1,fraction,phase),helpers[lane]);
+          priorityPreviews.set(input.priorityCard.id,baseline);
+          return response;
         }
-      }
-      if(input.objective==='challengeLive'){
-        const result=await runChallengeSearch(jobData,payload,input,selection,ports,progress);
-        lastPreview={data:jobData,payload,input,previewData};
-        notify('result',{...result,unresolved,excluded,notes,notices,boardWarnings});
+        lastReview=null;
+        // Transferring CPU ports back gives them fresh JS wrappers. Always
+        // reconstruct the pool from the live arrays before a later baseline.
+        const pool=priority&&!priorityUnit?lane===0?helpers[0]:[...controllers,...helpers.flat()]:ports;
+        const response=await solve(input,report,lane,pool);
+        if(boardCache&&lanes>1&&input.boardOpt&&!input.priorityCard){
+          baselineBoards=boardCache.snapshot();
+          baselineRange=priorityRanges.get(lastPreview.payload.account.owned)?.snapshot?.();
+        }
+        // The preview needs only its scenario. Release the handoff closure
+        // and its range seed as soon as the baseline is transferred.
+        if(priority||delegated)priorityRanges.delete(lastPreview.payload.account.owned);
+        if(priority){
+          const key=input.priorityScreen?'screen':'';
+          if(input.priorityCard)priorityPreviews.set(input.priorityCard.id,priorityPreviews.get(key));
+          else priorityPreviews.set(key,lastPreview);
+          lastReview=null;
+        }
+        return response;
+      };
+      if(delegated){
+        const response=await run(request,meter);
+        // Card Priority only consumes the best team per chart. Do not
+        // clone the whole roster, input and runner-up Board plans back.
+        if(response.results)response.results=response.results.slice(0,1);
+        for(const group of response.ratingGroups??[])group.results=group.results?.slice(0,1);
+        shardPort.postMessage({type:'shard-result',response},ports);
+        lastReview=null;
+        lastPreview=null;
         return;
       }
-      if(options.pc){
-        selection={...selection,pcGameCharts:true};
-        jobData=await dataFor(selection);
+      notify('result',priority?await searchCardPriority(data,request,run,meter,priorityChallengers,lanes):await run(request,meter));
+      if(priority){
+        lastReview=null;
+        lastPreview=priorityPreviews.get('');
       }
-      const chart=options.scoringMode==='chart'?selectedChart(jobData,options):null;
-      if(options.scoringMode==='chart'&&!chart)throw Error('The selected chart is unavailable in the local optimizer catalog.');
-      const gameOnly=chart?.gameOnly===true;
-      const websiteMobile=input.preferWebsiteMobile&&!options.pc;
-      const mobileRange=websiteMobile&&options.scoringMode==='generic'&&referenceRangeCharts(jobData,options).some(({chart})=>chart.gameOnly);
-      const wantsReviewed=input.reviewedMobile===true&&(!websiteMobile||gameOnly||mobileRange)&&['chart','generic'].includes(options.scoringMode)&&
-        ['score','event','eventPoints'].includes(input.objective)&&['best','holomem','next'].includes(options.goal);
-      const wantsMobileRating=input.reviewedMobile===true&&!options.pc&&input.objective==='holomemLb'&&
-        (!websiteMobile||(input.ratingLeaderIds??[options.leaderChar]).some(leader=>
-          referenceRatingCandidates(jobData,input,leader).some(({charts})=>charts.some(chart=>chart.gameOnly))))&&
-        ['best','holomem','next'].includes(options.goal);
-      if(gameOnly&&!options.pc&&!wantsReviewed)throw Error(gameChartCoverageError);
-      const createGpu=async()=>{
-        if(input.objective==='holomemLb'&&input.ratingLeaderIds?.length>1){
-          const {createGpuRatingPool}=await import('./gpu-rating-queue');
-          const fastHost=(navigator.hardwareConcurrency||4)>=6&&input.ratingLeaderIds.length>=4;
-          const lanes=[1,2,4].includes(input.gpuRatingLanes)?input.gpuRatingLanes:fastHost?4:2;
-          return createGpuRatingPool(selection,jobData,lanes,message.gpuHost?(request,ports)=>
-            postMessage({type:'gpu-worker',request},ports):undefined,!!payload.boardOpt);
+
+      async function solve(input,meter,lane,ports){
+        const unitMode=input.objective==='unitScore';
+        const payload=prepareReferenceSearch(data,unitMode?{...input,chartKey:'',options:{
+          ...input.options,scoringMode:'generic',songId:null,difficulty:'',pc:false,
+          anyDiffMin:1,anyDiffMax:999,anyDiffTypes:undefined,eventBonus:false,eventPoints:false,sortBy:'avg',
+        }}:input);
+        if((priority||delegated)&&input.priorityCard)applyPriorityCard(data,payload,input);
+        const {options}=payload;
+        if(input.teamsPerLeader&&input.objective!=='holomemLb'){
+          payload.teamsPerLeader=input.teamsPerLeader;
+          payload.objective=input.objective;
         }
-        const {createGpuTeamOptimizer}=await import('./gpu-team-optimizer');
-        return createGpuTeamOptimizer(jobData,input.objective);
-      };
-      const websiteOnly=async()=>{
-        if(withReferenceCharts(jobData)===jobData)return;
-        if(!options.pc&&input.objective!=='unitScore'){
-          const omitted=input.objective==='holomemLb'
-            ?new Set((input.ratingLeaderIds??[options.leaderChar]).flatMap(leader=>referenceRatingCandidates(jobData,input,leader)
-              .flatMap(({song,charts})=>charts.filter(chart=>chart.gameOnly).map(chart=>song.id+'_'+chart.type)))).size
-            :options.scoringMode==='generic'?referenceRangeCharts(jobData,options).filter(({chart})=>chart.gameOnly).length:0;
-          if(omitted)searchNotice(`The Mobile reference estimate excludes ${omitted} selected ${omitted===1?'chart':'charts'} outside its catalog.`);
+        for(const owner of input.protectedSavedOwners??[]){
+          const {account,boardOpt}=payload;
+          const board=account.boards[owner],nodes=data.boards[owner];
+          const name=data.cards.find(card=>card.characterId===owner)?.character??owner;
+          const rank=boardOpt.maxBoardPoints?data.boardPointLadder.length-1:account.ranks[owner]??(boardOpt.allInvited?1:0);
+          const state=nodes&&board&&boardReachability(nodes,board,account.dreamRank);
+          if(!state||board.nodes.some(id=>!state.active.has(id))||Object.keys(board.cards).some(id=>!state.active.has(id)))
+            throw Error(`${name}’s protected saved Board contains unavailable nodes or Connect slots.`);
+          if(state.spent>boardPointsAtRank(data.boardPointLadder,rank))
+            throw Error(`${name}’s protected saved Board exceeds the current Board Point budget.`);
         }
-        selection={...selection,websiteSongsOnly:true};
-        jobData=await dataFor(selection);
-        if(input.useGpu){
-          gpuSearch?.close();
-          gpuSearch=await createGpu();
+        const cardIds=new Set(data.cards.map(card=>card.id));
+        const excluded=input.cards.filter(card=>!cardIds.has(card.cardId)).length;
+        const unresolved=unresolvedBoardEntries(data,payload.account.boards);
+        const boardWarnings=unresolved ? [`${unresolved} imported Board entries are missing from the optimizer catalog. Board estimates may be incomplete.`] : [];
+        const notes=[],notices=[];
+        const searchNotice=message=>{
+          if(!notices.includes(message))notices.push(message);
+          if(!notes.includes(message))notes.push(message);
+        };
+        if(payload.boardOpt&&!payload.boardOpt.maxBoardPoints&&!payload.boardOpt.ignoreExisting){
+          const mismatches=boardBudgetMessages(data,payload.account,input);
+          if(mismatches.length)boardWarnings.push(`Board Points do not reconcile for ${mismatches.join(', ')}. Check current ranks and Boards in Progress, and catalog updates in Settings.`);
+        }
+        let selection={objective:input.objective,eventId:options.eventBonus||options.eventPoints?input.eventId:undefined,
+          eventChapter:input.eventChapter,eventPoints:options.eventPoints,
+          memoryEffect:measuredMemoryEffect(data,options.memories,input.memoryBonusPermil)};
+        if((options.eventBonus||options.eventPoints)&&!selection.eventId)throw Error('Choose an event first.');
+        if(options.eventPoints&&selection.eventChapter==null){
+          const event=(await loadEvents()).find(row=>row.id===selection.eventId);
+          selection.eventChapter=automaticChapter(event?.epBonus?.chapters??[],Date.now())?.number;
+        }
+        // Preparation is paid once per search, even for dozens of leaders.
+        // A catalog-only switch of scorer must not credit setup twice.
+        const setup=.04/(input.ratingLeaderIds?.length||1);
+        const progress=searchStage(meter,setup,1);
+        progress(0,1,0,'Preparing teams');
+        let jobData=await dataFor(selection);
+        const previewData=jobData;
+        // One immutable, already validated snapshot per search. A shard never
+        // needs to refetch the scoring pack or rebuild active events and cards.
+        if(ports.length&&!catalogSent){
+          catalogSent=true;
+          const encoded=new TextEncoder().encode(JSON.stringify(jobData));
+          for(const port of ports){
+            const bytes=encoded.slice();
+            port.postMessage({type:'search-catalog',bytes,priority:!!priority,source:{mobile:source?.mobile,gameCatalog:{connectCards:source?.gameCatalog?.connectCards}}},[bytes.buffer]);
+          }
+        }
+        if(input.objective==='challengeLive'){
+          const result=await runChallengeSearch(jobData,payload,input,selection,ports,progress);
+          lastPreview={data:jobData,payload,input,previewData};
+          return {...result,unresolved,excluded,notes,notices,boardWarnings};
+        }
+        if(options.pc){
+          selection={...selection,pcGameCharts:true};
+          jobData=await dataFor(selection);
+        }
+        const chart=options.scoringMode==='chart'?selectedChart(jobData,options):null;
+        if(options.scoringMode==='chart'&&!chart)throw Error('The selected chart is unavailable in the local optimizer catalog.');
+        const gameOnly=chart?.gameOnly===true;
+        const websiteMobile=input.preferWebsiteMobile&&!options.pc;
+        const mobileRange=websiteMobile&&options.scoringMode==='generic'&&referenceRangeCharts(jobData,options).some(({chart})=>chart.gameOnly);
+        const wantsReviewed=input.reviewedMobile===true&&(!websiteMobile||gameOnly||mobileRange)&&['chart','generic'].includes(options.scoringMode)&&
+          ['score','event','eventPoints'].includes(input.objective)&&['best','holomem','next'].includes(options.goal);
+        const wantsMobileRating=input.reviewedMobile===true&&!options.pc&&input.objective==='holomemLb'&&
+          (!websiteMobile||(input.ratingLeaderIds??[options.leaderChar]).some(leader=>
+            referenceRatingCandidates(jobData,input,leader).some(({charts})=>charts.some(chart=>chart.gameOnly))))&&
+          ['best','holomem','next'].includes(options.goal);
+        if(gameOnly&&!options.pc&&!wantsReviewed)throw Error(gameChartCoverageError);
+        const createGpu=async()=>{
+          if(input.objective==='holomemLb'&&input.ratingLeaderIds?.length>1){
+            const {createGpuRatingPool}=await import('./gpu-rating-queue');
+            const fastHost=(navigator.hardwareConcurrency||4)>=6&&input.ratingLeaderIds.length>=4;
+            const lanes=[1,2,4].includes(input.gpuRatingLanes)?input.gpuRatingLanes:fastHost?4:2;
+            return createGpuRatingPool({...selection,priority:!!priority},jobData,lanes,message.gpuHost?(request,ports)=>
+              postMessage({type:'gpu-worker',request},ports):undefined,!!payload.boardOpt);
+          }
+          const {createGpuTeamOptimizer}=await import('./gpu-team-optimizer');
+          return createGpuTeamOptimizer(jobData,input.objective,undefined,!!priority||delegated);
+        };
+        const useGpu=async()=>{
+          if(delegated){
+            if(shardGpuData!==jobData){
+              shardGpuSearch?.close();
+              shardGpuSearch=await createGpu();
+              shardGpuData=jobData;
+            }
+            gpuSearch=shardGpuSearch;
+          }else if(!gpuSearch||gpuCatalog!==jobData||gpuPlanning!==!!payload.boardOpt){
+            gpuSearch?.close();
+            gpuSearch=await createGpu();
+            gpuCatalog=jobData;
+            gpuPlanning=!!payload.boardOpt;
+          }
           gpuSearches.set(selection,gpuSearch);
-        }
-      };
-      if(!options.pc&&!wantsReviewed&&!wantsMobileRating){
-        selection={...selection,websiteSongsOnly:true};
-        jobData=await dataFor(selection);
-      }
-      if(websiteMobile)input.mobileChartRange=!!(mobileRange||wantsMobileRating);
-      lastPreview={data:jobData,payload,input,previewData};
-      let compute;
-      if(input.useGpu){
-        progress(0,1,0,'Starting GPU search');
-        gpuSearch=await createGpu();
-        gpuSearches.set(selection,gpuSearch);
-        notify('search-backend',{backend:'gpu'});
-        progress(0,1,0,'Finding teams');
-      }else{
-        notify('search-backend',{backend:'cpu'});
-      }
-      if(selection.eventId){
-        const song=jobData.songs.find(row=>row.id===options.songId);
-        if(options.scoringMode!=='chart'||!song||!song.difficulties.some(chart=>chart.type===options.difficulty&&chart.seconds>0))
-          throw Error('Choose a playable song and difficulty for this event search.');
-        if(options.eventBonus&&!Object.hasOwn(jobData.eventBonus.songs,song.id))
-          throw Error('This song is outside the selected event. Choose an event song.');
-      }
-      if(unitMode){
-        const output=await searchLeaderTeams(jobData,payload,progress,async(payload,progress)=>{
-          const {options}=payload;
-          const next=options.goal==='next';
-          const focusCardIds=payload.extras.nextDeck??[];
-          const current=next?{...payload,options:{...options,cardPool:'owned',
-            goal:focusCardIds.length?'holomem':'best',focusCardIds}}:payload;
-          if(next)progress(0,1,0,'Finding your current best Unit Score');
-          const upgradeStart=gpuSearch ? .69 : .78;
-          const base=searchStage(progress,0,next ? upgradeStart : 1);
-          const searchEnd=current.boardOpt ? (gpuSearch ? .28 : .67) : .94;
-          const boardEnd=gpuSearch ? .81 : .82;
-          const candidates=await searchUnitScoreRows(jobData,current,selection,searchStage(base,0,searchEnd),ports);
-          base(0,1,searchEnd,'Checking slot orders');
-          const ordered=finalizeUnitScoreOrders(jobData,current,candidates.current);
-          const planned=current.boardOpt?await planUnitScoreRows(jobData,current,ordered,selection,
-            searchStage(base,searchEnd,boardEnd),ports):ordered;
-          const improveUnits=async(query,rows,report)=>{
-            const sorted=finalizeUnitScoreOrders(jobData,query,rows);
-            const count=Math.max(5,options.topN);
-            const [refined]=await finishBoardGroups(jobData,selection,ports,[{query,rows:sorted.slice(0,count)}],'unit',report);
-            const winners=finalizeUnitScoreOrders(jobData,query,refined);
-            return [...winners,...sorted.slice(count)];
-          };
-          const extra=candidates.extra?.length;
-          let ranked=current.boardOpt?await improveUnits(current,planned,
-            searchStage(base,boardEnd,extra ? .89 : .98,'Checking Board trades')):ordered;
-          // A forecast must not take a slot in the normal full-plan or
-          // refinement rounds. Fund the additional formations independently.
-          if(candidates.extra?.length){
-            const challengers=finalizeUnitScoreOrders(jobData,current,candidates.extra);
-            const jobs=challengers.map(row=>fixedBoardJob(current,row,false));
-            const responses=await runJobs(jobs,selection,searchStage(base,.89,.96,'Testing alternative teams'),ports);
-            const funded=challengers.map((row,index)=>{
-              const plan=responses[index]?.plan;
-              return plan?.saves?{...row,...plan.after,plan}:row;
-            });
-            const seen=new Set();
-            const improved=await improveUnits(current,funded,searchStage(base,.96,.99,'Checking final teams'));
-            ranked=[...ranked,...improved].sort(compareUnitScore).filter(row=>{
-              const key=gpuTeamKey(row);
-              if(seen.has(key))return false;
-              seen.add(key);
-              return true;
-            });
-          }
-          let result={results:ranked};
-          if(next){
-            progress(0,1,upgradeStart,'Finding Unit Score upgrades');
-            const currentUnitTeams=ranked.slice(0,5).map(({order,outfitId,displayUnitScore})=>({order,outfitId,displayUnitScore}));
-            const upgrades={...payload,currentUnitTeams,currentUnitPlan:ranked[0]?.plan};
-            const planner=gpuSearch??await cpuPlanner(jobData,'unitScore');
-            result=await planner.solveNext(upgrades,async()=>ranked,
-              (label,part)=>progress(0,1,upgradeStart+(.95-upgradeStart)*part,label),
-              (jobs,report)=>runJobs(jobs.map(payload=>({operation:'_hd_plan',payload})),selection,report,ports));
-            result={...result,results:payload.boardOpt?await improveUnits(payload,result.results,searchStage(progress,.95,.99,'Checking final upgrades')):
-              finalizeUnitScoreOrders(jobData,payload,result.results)};
-          }
-          const rows=result.results.slice(0,options.topN).map(team=>({...team,score:undefined,maxScore:undefined,unitScore:undefined}));
-          return {results:teamsForUi(data,rows,payload),baseline:result.baseline};
-        });
-        if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
-        notify('result',{...output,excluded,boardWarnings,compute});
-        return;
-      }
-      const runFallback=job=>runCpuJob(jobData,job.operation,job.payload);
-      const runBoard=async(responses,query,report=progress)=>{
-        if(hasBoardProtection(query.boardOpt)){
-          const candidates=collectBoardFinalists(responses,query.options).slice(0,Math.max(24,query.options.topN));
-          const plans=await planReferenceRows(query,candidates,selection,report,ports);
-          return candidates.map((row,index)=>plans[index]?{...row,...plans[index].after,plan:plans[index]}:row)
-            .sort((a,b)=>compareSongResults(a,b,query.options)).slice(0,query.options.topN);
-        }
-        return optimizeReferenceBoards(responses,query,{
-        workerCount:ports.length,
-        runJob:(slot,job)=>sendJob(ports[slot],{type:'shard',selection,...job},()=>{}),
-        runFallback,onProgress:report,
-        });
-      };
-      if(input.objective==='holomemLb'){
-        const driver={
-          reusePlans:!!gpuSearch,
-          finishBoards:(groups,report)=>finishBoardGroups(jobData,selection,ports,groups,'rating',
-            (done,total)=>report(done,total,.85+.15*done/total,'Checking Board trades')),
-          replanNeighbors:(query,rows)=>replanChartNeighbors(jobData,query,rows,selection,ports),
-          resetFreePlans:(query,rows)=>resetFreeRatingPlans(jobData,query,rows,selection,ports),
-          rankFundedTeams:gpuSearch?.rankFundedTeams,
-          ...(gpuSearch&&{refine:async jobs=>(await runJobs(jobs.map(({query,row,donorLayouts,quality})=>({
-            operation:'_hd_plan',payload:{...query,options:{...query.options,leaderMode:'fixed'},
-              team:row.order,outfitId:row.outfitId,leaderChar:row.leaderChar,seedBoards:row.plan.saves,
-              donorLayouts,generalist:true,qualityRefine:quality},
-          })),selection,()=>{},ports)).map(result=>result.plan)}),
-          solve:async(query,ratingProgress=progress,{rawJoint=false}={})=>{
-            const responses=await solveShards(query,selection,ratingProgress,ports);
-            if(gpuSearch){
-              const rows=responses[0]?.results??[];
-              return query.boardOpt||query.ratingScout?rows:gpuSearch.rankResults(query,rows);
-            }
-            if(query.limits.jointBoards)return rawJoint?collectBoardFinalists(responses,query.options):runBoard(responses,query);
-            return mergeReferenceResults(responses,query.options);
-          },
-          plan:(query,rows,ratingProgress=progress,{maxRows=rows.length,fullCount}={})=>
-            planReferenceRows(query,rows.slice(0,maxRows),selection,ratingProgress,ports,
-              gpuSearch?Math.min(5,fullCount??maxRows):fullCount),
-          onProgress:progress,
         };
-        const ratingInput={...input,ratingNow:input.ratingNow??Date.now()};
-        const displayRating=(rating,query,mobile)=>{
-          const displayRows=(rows,charts)=>withDisplayUnitScores(jobData,query,teamsForUi(jobData,mobile?rows.map(reviewedResultScores):rows,query,charts)).map(team=>{
-            if(!mobile)return team;
-            const reviewIndex=lastReview.rows.push(mobile.team(team))-1;
-            return {...team,reviewIndex};
+        const bindPriorityBoards=()=>{
+          if((!boardCache&&!delegated)||!payload.boardOpt)return;
+          if(delegated)shardPriority??=createPriorityBoardCache(data,480,message.baseline);
+          const cache=delegated?shardPriority:boardCache;
+          priorityBoards.set(selection,cache(payload,input.priorityCard,
+            [input.useGpu,input.reviewedMobile,selection.websiteSongsOnly,input.eventId,input.eventChapter,
+              !input.useGpu&&extendedCards(data,payload.account,options).length>0]));
+        };
+        const websiteOnly=async()=>{
+          if(withReferenceCharts(jobData)===jobData)return;
+          if(!options.pc&&input.objective!=='unitScore'){
+            const omitted=input.objective==='holomemLb'
+              ?new Set((input.ratingLeaderIds??[options.leaderChar]).flatMap(leader=>referenceRatingCandidates(jobData,input,leader)
+                .flatMap(({song,charts})=>charts.filter(chart=>chart.gameOnly).map(chart=>song.id+'_'+chart.type)))).size
+              :options.scoringMode==='generic'?referenceRangeCharts(jobData,options).filter(({chart})=>chart.gameOnly).length:0;
+            if(omitted)searchNotice(`The Mobile reference estimate excludes ${omitted} selected ${omitted===1?'chart':'charts'} outside its catalog.`);
+          }
+          selection={...selection,websiteSongsOnly:true};
+          jobData=await dataFor(selection);
+          // A different chart catalog requires its own cache keys.
+          bindPriorityBoards();
+          if(input.useGpu)await useGpu();
+        };
+        if(!options.pc&&!wantsReviewed&&!wantsMobileRating){
+          selection={...selection,websiteSongsOnly:true};
+          jobData=await dataFor(selection);
+        }
+        if(websiteMobile)input.mobileChartRange=!!(mobileRange||wantsMobileRating);
+        lastPreview={data:jobData,payload,input,previewData};
+        bindPriorityBoards();
+        if((boardCache||delegated)&&payload.boardOpt&&options.scoringMode==='generic'&&
+          input.objective==='score'&&(message.range||!input.priorityCard))
+          priorityRanges.set(payload.account.owned,{seed:message.range});
+        let compute;
+        if(input.useGpu){
+          progress(0,1,0,'Starting GPU search');
+          await useGpu();
+          emit('search-backend',{backend:'gpu'});
+          progress(0,1,0,'Finding teams');
+        }else{
+          emit('search-backend',{backend:'cpu'});
+        }
+        if(selection.eventId){
+          const song=jobData.songs.find(row=>row.id===options.songId);
+          if(options.scoringMode!=='chart'||!song||!song.difficulties.some(chart=>chart.type===options.difficulty&&chart.seconds>0))
+            throw Error('Choose a playable song and difficulty for this event search.');
+          if(options.eventBonus&&!Object.hasOwn(jobData.eventBonus.songs,song.id))
+            throw Error('This song is outside the selected event. Choose an event song.');
+        }
+        if(unitMode){
+          const remote=lane>0;
+          if(!remote&&priorityUnit?.boards&&payload.boardOpt)
+            priorityBoards.set(selection,priorityUnit.boards(payload,input.priorityCard));
+          // An off-team Bloom often leaves entire funded plans unchanged.
+          // Seed each worker once. It still checks every scenario and team
+          // key, including changes to the card's Connect strength.
+          const output=remote?
+            await sendJob(ports[lane-1],{type:'gpu-priority-shard',selection,payload,reward:input.priorityCard,
+              ...takeSeed(lane,input)},
+              (fraction,phase)=>progress(0,1,fraction,phase)):
+            await searchUnitTeams(jobData,payload,progress,selection,lane===0?[]:ports,priorityUnit,input.priorityCard,data);
+          if(lanes>1&&payload.boardOpt&&!input.priorityCard)baselineBoards=priorityUnit.boards.snapshot();
+          if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
+          return {...output,excluded,boardWarnings,compute};
+        }
+        const runFallback=job=>runCpuJob(jobData,job.operation,job.payload);
+        const runBoard=async(responses,query,report=progress)=>{
+          if(hasBoardProtection(query.boardOpt)){
+            const candidates=collectBoardFinalists(responses,query.options).slice(0,Math.max(24,query.options.topN));
+            const plans=await planReferenceRows(query,candidates,selection,report,ports);
+            return candidates.map((row,index)=>plans[index]?{...row,...plans[index].after,plan:plans[index]}:row)
+              .sort((a,b)=>compareSongResults(a,b,query.options)).slice(0,query.options.topN);
+          }
+          return optimizeReferenceBoards(responses,query,{
+            workerCount:ports.length,
+            planMemo:!gpuSearch&&priorityRangePlan(query)?priorityBoards.get(selection):undefined,
+            runJob:(slot,job)=>sendJob(ports[slot],{type:'shard',selection,...job},()=>{}),
+            runFallback,onProgress:report,
           });
-          const results=displayRows(rating.results,rating.scoringCharts);
-          const ratingGroups=rating.ratingGroups.map(group=>({...group,results:displayRows(group.results,[group])}));
-          if(!query.boardOpt?.preferFewerResetBoards)return {...rating,results,ratingGroups};
-          const winners=ratingGroups.length?ratingGroups.slice(0,3).map(g=>g.results[0]):results.slice(0,1);
-          const contributors=results[0]?.ratingContributors??rating.ratingContributors??[];
-          const ratingResets=winners.reduce((n,row)=>n+(row?.plan?.resetCount??0),0)+
-            contributors.reduce((n,chart)=>n+(chart.resetCount??0),0);
-          const owners=winners.flatMap(row=>(row?.plan?.changes??[]).filter(c=>c.resets.length).map(c=>c.owner));
-          const ratingResetMembers=new Set([...owners,...contributors.flatMap(chart=>chart.resetOwners??[])]).size;
-          return {...rating,results,ratingGroups,ratingContributors:contributors,ratingResets,ratingResetMembers};
         };
-        if(input.ratingLeaderIds){
-          const names=new Map(data.cards.map(card=>[card.characterId,card.character]));
-          const leaders=[...new Set(input.ratingLeaderIds)].filter(id=>names.has(id));
-          if(!leaders.length)throw Error('No Holomems match the leader filter.');
-          const total=leaders.length;
-          const requested=Number.isInteger(input.ratingQuickLimit)&&input.ratingQuickLimit>0?input.ratingQuickLimit:0;
-          const limit=Math.min(total,requested);
-          const batchPayload={...payload,options:{...options,leaderMode:'auto',outfitId:null}};
-          const runBatch=async mobile=>{
-            lastPreview={data:jobData,payload:batchPayload,input:mobile?input:{...input,preferWebsiteMobile:true,mobileChartRange:false},previewData};
-            lastReview=mobile?{engine:mobile.engine,rows:[]}:null;
-            const ratingLeaders=[];
-            const concurrency=gpuSearch?.leaderConcurrency??1;
-            const summary={ratingLeaders,leaderTotal:total,results:[],ratingGroups:[],byMax:options.sortBy==='max',
-              excluded,notes,notices,boardWarnings,scoringModel:mobile?(options.pc?'steam':'mobile'):'website'};
-            if(limit)summary.quickTop={limit:requested,screened:null};
-            notify('rating-batch',summary);
-            let finalists=leaders.map(leaderId=>({leaderId,candidateCharts:referenceRatingCandidates(jobData,ratingInput,leaderId)}));
-            const queryFor=leaderId=>({...batchPayload,options:{...batchPayload.options,leaderChar:leaderId}});
-            if(limit){
-              const screened=[];
-              const scout={
-                solve:query=>driver.solve(query,()=>{}),
-                plan:(query,rows)=>planReferenceRows(query,rows,selection,()=>{},ports,undefined,true),mobile,
-              };
-              let scanned=0;
-              progress(0,total,0,'Screening leaders');
-              // Each scout starts with just one job. Let idle Board lanes
-              // help here without increasing simultaneous full searches.
-              await eachLeader(finalists,gpuSearch?.scoutConcurrency??concurrency,async(row,index)=>{
-                if(row.candidateCharts.length)screened[index]={...row,
-                  forecast:await forecastRating(jobData,queryFor(row.leaderId),ratingInput,row.candidateCharts,scout)};
-                progress(++scanned,total,.2*scanned/total,`Screening leaders · ${scanned} of ${total}`);
-              });
-              finalists=shortlistRatingLeaders(screened.filter(Boolean),limit,input.ratingPlacementRows);
-              summary.quickTop.screened=total;
-              summary.leaderTotal=finalists.length;
-              notify('rating-batch',summary);
-            }
-            let completedWork=0;
-            const start=limit ? .2 : 0;
-            await eachLeader(finalists,concurrency,async({leaderId,candidateCharts})=>{
-              const name=names.get(leaderId);
-              let leaderProgress=0,previousStage;
-              const update=phase=>progress(ratingLeaders.length,finalists.length,
-                start+(1-start)*completedWork/finalists.length,phase);
-              const report=(done,jobs,fraction,phase)=>{
-                const next=Math.max(leaderProgress,Math.min(.99,fraction||0));
-                if(next===leaderProgress&&phase===previousStage)return;
-                completedWork+=next-leaderProgress;
-                leaderProgress=next;
-                previousStage=phase;
-                update(concurrency>1?`Searching leaders · ${ratingLeaders.length} of ${finalists.length} complete`:
-                  `${name}${phase?' · '+phase:''}`);
-              };
-              if(concurrency===1)update(name);
-              const row={leaderId,name};
-              if(candidateCharts.length){
-                const query=queryFor(leaderId);
-                const rating=await searchReferenceRating(jobData,query,{...ratingInput,leaderCharacterId:leaderId},{
-                  ...driver,candidateCharts,onProgress:report,prepareMobile:mobile?()=>mobile:undefined,
-                });
-                if(rating.results.length||rating.ratingGroups.length)Object.assign(row,displayRating(rating,query,mobile));
-                else row.status='No matching team';
-              }else row.status='No eligible charts';
-              ratingLeaders.push(row);
-              notify('rating-leader',{leader:row});
-              completedWork+=1-leaderProgress;
-              update(`Searching leaders · ${ratingLeaders.length} of ${finalists.length} complete`);
-            });
-            if(gpuSearch)summary.compute={backend:'gpu',...gpuSearch.metrics()};
-            notify('result',summary);
+        if(input.objective==='holomemLb'){
+          const driver={
+            reusePlans:!!gpuSearch,
+            finishBoards:(groups,report)=>finishBoardGroups(jobData,selection,ports,groups,'rating',
+              (done,total)=>report(done,total,.85+.15*done/total,'Checking Board trades')),
+            replanNeighbors:(query,rows)=>replanChartNeighbors(jobData,query,rows,selection,ports),
+            resetFreePlans:(query,rows)=>resetFreeRatingPlans(jobData,query,rows,selection,ports),
+            // A whole-run catalog change replaces and closes the old GPU
+            // engine. Resolve the queue at dispatch, just like solve and plan.
+            rankFundedTeams:gpuSearch?(...args)=>gpuSearch.rankFundedTeams(...args):undefined,
+            ...(gpuSearch&&{refine:async jobs=>(await runJobs(jobs.map(({query,row,donorLayouts,quality})=>({
+              operation:'_hd_plan',payload:{...query,options:{...query.options,leaderMode:'fixed'},
+                team:row.order,outfitId:row.outfitId,leaderChar:row.leaderChar,seedBoards:row.plan.saves,
+                donorLayouts,generalist:true,qualityRefine:quality},
+            })),selection,()=>{},ports)).map(result=>result.plan)}),
+            solve:async(query,ratingProgress=progress,{rawJoint=false}={})=>{
+              const responses=await solveShards(query,selection,ratingProgress,ports);
+              if(gpuSearch){
+                const rows=responses[0]?.results??[];
+                return query.boardOpt||query.ratingScout?rows:gpuSearch.rankResults(query,rows);
+              }
+              if(query.limits.jointBoards)return rawJoint?collectBoardFinalists(responses,query.options):runBoard(responses,query);
+              return mergeReferenceResults(responses,query.options);
+            },
+            plan:(query,rows,ratingProgress=progress,{maxRows=rows.length,fullCount}={})=>
+              planReferenceRows(query,rows.slice(0,maxRows),selection,ratingProgress,ports,
+                gpuSearch?Math.min(5,fullCount??maxRows):fullCount),
+            onProgress:progress,
           };
-          if(wantsMobileRating){
-            try{
-              const charts=new Map();
-              for(const leader of leaders)for(const {song,charts:candidates} of referenceRatingCandidates(jobData,ratingInput,leader)){
-                for(const chart of candidates){
-                  const key=song.id+'_'+chart.type;
-                  charts.set(key,{key,level:chart.level,notes:chart.notes});
+          const ratingInput={...input,ratingNow:input.ratingNow??Date.now()};
+          const displayRating=(rating,query,mobile)=>{
+            const displayRows=(rows,charts)=>withDisplayUnitScores(jobData,query,teamsForUi(jobData,mobile?rows.map(reviewedResultScores):rows,query,charts)).map(team=>{
+              if(!mobile)return team;
+              const reviewIndex=lastReview.rows.push(mobile.team(team))-1;
+              return {...team,reviewIndex};
+            });
+            const results=displayRows(rating.results,rating.scoringCharts);
+            const ratingGroups=rating.ratingGroups.map(group=>({...group,results:displayRows(group.results,[group])}));
+            if(!query.boardOpt?.preferFewerResetBoards)return {...rating,results,ratingGroups};
+            const winners=ratingGroups.length?ratingGroups.slice(0,3).map(g=>g.results[0]):results.slice(0,1);
+            const contributors=results[0]?.ratingContributors??rating.ratingContributors??[];
+            const ratingResets=winners.reduce((n,row)=>n+(row?.plan?.resetCount??0),0)+
+              contributors.reduce((n,chart)=>n+(chart.resetCount??0),0);
+            const owners=winners.flatMap(row=>(row?.plan?.changes??[]).filter(c=>c.resets.length).map(c=>c.owner));
+            const ratingResetMembers=new Set([...owners,...contributors.flatMap(chart=>chart.resetOwners??[])]).size;
+            return {...rating,results,ratingGroups,ratingContributors:contributors,ratingResets,ratingResetMembers};
+          };
+          if(input.ratingLeaderIds){
+            const names=new Map(data.cards.map(card=>[card.characterId,card.character]));
+            const leaders=[...new Set(input.ratingLeaderIds)].filter(id=>names.has(id));
+            if(!leaders.length)throw Error('No Holomems match the leader filter.');
+            const total=leaders.length;
+            const requested=Number.isInteger(input.ratingQuickLimit)&&input.ratingQuickLimit>0?input.ratingQuickLimit:0;
+            const limit=Math.min(total,requested);
+            const batchPayload={...payload,options:{...options,leaderMode:'auto',outfitId:null}};
+            const runBatch=async mobile=>{
+              lastPreview={data:jobData,payload:batchPayload,input:mobile?input:{...input,preferWebsiteMobile:true,mobileChartRange:false},previewData};
+              lastReview=mobile?{engine:mobile.engine,rows:[]}:null;
+              const ratingLeaders=[];
+              const concurrency=gpuSearch?.leaderConcurrency??1;
+              const summary={ratingLeaders,leaderTotal:total,results:[],ratingGroups:[],byMax:options.sortBy==='max',
+                excluded,notes,notices,boardWarnings,scoringModel:mobile?(options.pc?'steam':'mobile'):'website'};
+              if(limit)summary.quickTop={limit:requested,screened:null};
+              emit('rating-batch',summary);
+              let finalists=leaders.map(leaderId=>({leaderId,candidateCharts:referenceRatingCandidates(jobData,ratingInput,leaderId)}));
+              const queryFor=leaderId=>({...batchPayload,options:{...batchPayload.options,leaderChar:leaderId}});
+              if(limit){
+                const screened=[];
+                const scout={
+                  solve:query=>driver.solve(query,()=>{}),
+                  plan:(query,rows)=>planReferenceRows(query,rows,selection,()=>{},ports,undefined,true),mobile,
+                };
+                let scanned=0;
+                progress(0,total,0,'Screening leaders');
+                // Each scout starts with just one job. Let idle Board lanes
+                // help here without increasing simultaneous full searches.
+                await eachLeader(finalists,gpuSearch?.scoutConcurrency??concurrency,async(row,index)=>{
+                  if(row.candidateCharts.length)screened[index]={...row,
+                    forecast:await forecastRating(jobData,queryFor(row.leaderId),ratingInput,row.candidateCharts,scout)};
+                  progress(++scanned,total,.2*scanned/total,`Screening leaders · ${scanned} of ${total}`);
+                });
+                finalists=shortlistRatingLeaders(screened.filter(Boolean),limit,input.ratingPlacementRows);
+                summary.quickTop.screened=total;
+                summary.leaderTotal=finalists.length;
+                emit('rating-batch',summary);
+              }
+              let completedWork=0;
+              const start=limit ? .2 : 0;
+              await eachLeader(finalists,concurrency,async({leaderId,candidateCharts})=>{
+                const name=names.get(leaderId);
+                let leaderProgress=0,previousStage;
+                const update=phase=>progress(ratingLeaders.length,finalists.length,
+                  start+(1-start)*completedWork/finalists.length,phase);
+                const report=(done,jobs,fraction,phase)=>{
+                  const next=Math.max(leaderProgress,Math.min(.99,fraction||0));
+                  if(next===leaderProgress&&phase===previousStage)return;
+                  completedWork+=next-leaderProgress;
+                  leaderProgress=next;
+                  previousStage=phase;
+                  update(concurrency>1?`Searching leaders · ${ratingLeaders.length} of ${finalists.length} complete`:
+                    `${name}${phase?' · '+phase:''}`);
+                };
+                if(concurrency===1)update(name);
+                const row={leaderId,name};
+                if(candidateCharts.length){
+                  const query=queryFor(leaderId);
+                  const rating=await searchReferenceRating(jobData,query,{...ratingInput,leaderCharacterId:leaderId},{
+                    ...driver,candidateCharts,onProgress:report,prepareMobile:mobile?()=>mobile:undefined,
+                  });
+                  if(rating.results.length||rating.ratingGroups.length)Object.assign(row,displayRating(rating,query,mobile));
+                  else row.status='No matching team';
+                }else row.status='No eligible charts';
+                ratingLeaders.push(row);
+                emit('rating-leader',{leader:row});
+                completedWork+=1-leaderProgress;
+                update(`Searching leaders · ${ratingLeaders.length} of ${finalists.length} complete`);
+              });
+              if(gpuSearch)summary.compute={backend:'gpu',...gpuSearch.metrics()};
+              return summary;
+            };
+            if(wantsMobileRating){
+              try{
+                const charts=new Map();
+                for(const leader of leaders)for(const {song,charts:candidates} of referenceRatingCandidates(jobData,ratingInput,leader)){
+                  for(const chart of candidates){
+                    const key=song.id+'_'+chart.type;
+                    charts.set(key,{key,level:chart.level,notes:chart.notes});
+                  }
                 }
+                if(charts.size){
+                  const mobile=await prepareMobileRating(jobData,batchPayload,input,[...charts.values()],selection,ports);
+                  return await runBatch(mobile);
+                }
+              }catch(error){
+                if(!(error instanceof MobileCoverageError))throw error;
+                if(options.pc)throw steamCoverageError(error);
+                notes.push(mobileCoverageMessage(error));
+                meter.restart('Searching with score estimates',setup);
               }
-              if(charts.size){
-                const mobile=await prepareMobileRating(jobData,batchPayload,input,[...charts.values()],selection,ports);
-                await runBatch(mobile);
-                return;
-              }
+            }
+            await websiteOnly();
+            return runBatch(null);
+          }
+          let rating,mobile;
+          if(wantsMobileRating){
+            try {
+              rating=await searchReferenceRating(jobData,payload,ratingInput,{...driver,prepareMobile:async charts=>{
+                mobile=await prepareMobileRating(jobData,payload,input,charts,selection,ports);
+                return mobile;
+              }});
             }catch(error){
               if(!(error instanceof MobileCoverageError))throw error;
               if(options.pc)throw steamCoverageError(error);
+              mobile=null;
               notes.push(mobileCoverageMessage(error));
-              meter.restart('Searching with score estimates');
+              meter.restart('Searching with score estimates',setup);
             }
           }
-          await websiteOnly();
-          await runBatch(null);
-          return;
+          if(!rating){
+            await websiteOnly();
+            lastPreview={data:jobData,payload,input:{...input,preferWebsiteMobile:true,mobileChartRange:false},previewData};
+            const candidateCharts=referenceRatingCandidates(jobData,ratingInput,ratingInput.leaderCharacterId||options.leaderChar);
+            const key=!gpuSearch&&referenceRatingKey(payload,input,candidateCharts);
+            rating=!gpuSearch&&lastReferenceRating?.key===key?lastReferenceRating.result:
+              await searchReferenceRating(jobData,payload,ratingInput,{...driver,candidateCharts});
+            if(!gpuSearch)lastReferenceRating={key,result:rating};
+          }
+          if(mobile)lastReview={engine:mobile.engine,rows:[]};
+          if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
+          return {...displayRating(rating,payload,mobile),excluded,notes,notices,boardWarnings,compute,
+            scoringModel:mobile?(options.pc?'steam':'mobile'):'website'};
         }
-        let rating,mobile;
-        if(wantsMobileRating){
-          try {
-            rating=await searchReferenceRating(jobData,payload,ratingInput,{...driver,prepareMobile:async charts=>{
-              mobile=await prepareMobileRating(jobData,payload,input,charts,selection,ports);
-              return mobile;
-            }});
+        if(wantsReviewed){
+          try{
+            const mobile=await runReviewedMobile(jobData,payload,input,selection,progress,ports);
+            if(mobile){
+              if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
+              return {...mobile,scoringModel:options.pc?'steam':'mobile',unresolved,excluded,notes,notices,boardWarnings,compute};
+            }
+            if(options.pc)throw new MobileCoverageError('No eligible lineup has a verified Steam chart score.');
           }catch(error){
             if(!(error instanceof MobileCoverageError))throw error;
-            if(options.pc)throw steamCoverageError(error);
-            mobile=null;
-            notes.push(mobileCoverageMessage(error));
-            meter.restart('Searching with score estimates');
+            if(options.pc&&!missingSteamCoverage(error))throw steamCoverageError(error);
+            if(gameOnly&&!options.pc)throw Error(`${gameChartCoverageError} ${mobileCoverageMessage(error)}`);
+            notes.push(options.pc?pcEstimateNotice:mobileCoverageMessage(error));
+            meter.restart(options.pc?'Searching with PC estimates':'Searching with score estimates',setup);
           }
         }
-        if(!rating){
-          await websiteOnly();
-          lastPreview={data:jobData,payload,input:{...input,preferWebsiteMobile:true,mobileChartRange:false},previewData};
-          const key=referenceRatingKey(payload,input);
-          rating=!gpuSearch&&lastReferenceRating?.key===key?lastReferenceRating.result:
-            await searchReferenceRating(jobData,payload,ratingInput,driver);
-          if(!gpuSearch)lastReferenceRating={key,result:rating};
-        }
-        if(mobile)lastReview={engine:mobile.engine,rows:[]};
-        if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
-        notify('result',{...displayRating(rating,payload,mobile),excluded,notes,notices,boardWarnings,compute,
-          scoringModel:mobile?(options.pc?'steam':'mobile'):'website'});
-        return;
-      }
-      if(wantsReviewed){
-        try{
-          const mobile=await runReviewedMobile(jobData,payload,input,selection,progress,ports);
-          if(mobile){
-            if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
-            notify('result',{...mobile,scoringModel:options.pc?'steam':'mobile',unresolved,excluded,notes,notices,boardWarnings,compute});
-            return;
-          }
-          if(options.pc)throw new MobileCoverageError('No eligible lineup has a verified Steam chart score.');
-        }catch(error){
-          if(!(error instanceof MobileCoverageError))throw error;
-          if(options.pc&&!missingSteamCoverage(error))throw steamCoverageError(error);
-          if(gameOnly&&!options.pc)throw Error(`${gameChartCoverageError} ${mobileCoverageMessage(error)}`);
-          notes.push(options.pc?pcEstimateNotice:mobileCoverageMessage(error));
-          meter.restart(options.pc?'Searching with PC estimates':'Searching with score estimates');
-        }
-      }
-      if(gameOnly&&!options.pc)throw Error(gameChartCoverageError);
-      const perNote=wantsReviewed&&!options.pc&&!websiteMobile&&input.objective==='score'&&options.scoringMode==='generic';
-      if(!options.pc&&!perNote)await websiteOnly();
-      if(options.scoringMode==='generic'&&(options.pc||jobData!==previewData)&&referenceRangeCharts(jobData,options).length===0)
-        throw Error('Verified Mobile scoring is unavailable for this chart range with the selected setup.');
-      lastPreview={data:jobData,payload,input:{...input,pcEstimate:options.pc,preferWebsiteMobile:true,mobileChartRange:false},previewData};
-      const seconds=options.eventPoints?await eventSongSeconds(jobData,options):null;
-      async function referenceFinalists(request,report){
-        const query={...request,options:{...request.options,topN:Math.max(6,request.options.topN)}};
-        const planning=query.boardOpt&&query.options.goal!=='next';
-        const split=planning ? .27 : .72;
-        const responses=await solveShards(query,selection,searchStage(report,0,split,query.options.goal==='next'?'Checking upgrades':'Finding teams'),ports);
-        const boards=searchStage(report,split,.73,'Planning Boards');
-        const merged=mergeReferenceResults(responses,query.options);
-        let seeds;
-        if(gpuSearch){
-          seeds=await gpuSearch.rankResults(query,responses[0]?.results??[]);
-          if(query.boardOpt&&query.options.goal!=='next'){
-            seeds=seeds.slice(0,Math.max(8,query.options.topN));
-            const plans=await planReferenceRows(query,seeds,selection,boards,ports,Math.min(6,seeds.length));
-            seeds=seeds.map((row,index)=>plans[index]?{...row,...plans[index].after,plan:plans[index]}:row);
-          }
-        }else if(query.limits.jointBoards)seeds=await runBoard(responses,query,boards);
-        else seeds=responses.flatMap(response=>response.results??[]);
-        const rows=await finalizeReferenceOrders(jobData,request,seeds,searchStage(report,.73,planning ? .78 : .96,'Checking slot orders'),ports,selection,perNote);
-        const resources=perNote&&request.boardOpt?await rangeResources():null;
-        if(planning)report(0,1,.78,'Testing alternative lineups');
-        const alternatives=options.eventPoints||options.pc?[]:await replanChartNeighbors(jobData,request,rows,selection,ports,
-          searchStage(report,.78,.87,'Testing alternative lineups'));
-        const checked=alternatives.map(row=>finalizeReferenceSetup(jobData,request,row,resources));
-        const combined=rows.concat(checked);
-        const trades=searchStage(report,planning ? .87 : .96,.995,'Checking final Boards');
-        if(request.boardOpt)trades(0,combined.length,0);
-        const refined=request.boardOpt&&!options.pc&&!options.eventPoints&&combined.length>1?
-          (await finishBoardGroups(jobData,selection,ports,[{query:request,rows:combined}],perNote?'range':'chart',trades))[0]:
-          refineBoardRows(jobData,request,combined,{
-          payout:options.eventPoints?row=>referenceEventPoints(row,seconds,input.liveBoost,input.holoPassport):undefined,
-          verify:row=>finalizeReferenceSetup(jobData,request,row,resources),
-        });
-        const winners=checked.length?mergeReferenceResults([{results:refined}],request.options).results:refined;
-        return {rows:winners,baseline:merged.baseline,evaluated:responses.length};
-      }
-      const output=await searchLeaderTeams(jobData,payload,progress,async(payload,progress)=>{
-        const {options}=payload;
-        const compareCurrent=options.goal==='next'&&input.objective==='score';
-        let {rows,baseline,evaluated}=await referenceFinalists(payload,searchStage(progress,0,compareCurrent ? .66 : 1));
-        if(compareCurrent&&baseline>0){
-          const focusCardIds=payload.extras.nextDeck??[];
-          const current=await referenceFinalists({...payload,limits:{...payload.limits,jointBoards:!!payload.boardOpt},
-            options:{...options,cardPool:'owned',goal:focusCardIds.length?'holomem':'best',focusCardIds,topN:1}},
-            searchStage(progress,.66,1,'Checking current team'));
-          baseline=current.rows[0]?.[options.sortBy==='max'?'maxScore':'score']??null;
-        }
-        if(options.eventPoints){
-          const cards=new Map(jobData.cards.map(card=>[card.id,card]));
-          rows=rows.map(row=>{
-            const perCard=referenceEventCardBonuses(jobData.epBonus,row.order.map(id=>cards.get(id)),
-              id=>row.pulls?.find(pull=>pull.id===id)?.bloom??payload.account.owned[id]?.bloom??0);
-            const plan=row.plan;
-            const displayPlan=plan&&[plan.before,plan.after].every(side=>Number.isFinite(side?.epPermil))?
-              {...plan,presentationBefore:referenceEventPoints(plan.before,seconds,input.liveBoost,input.holoPassport),
-                presentationAfter:referenceEventPoints(plan.after,seconds,input.liveBoost,input.holoPassport)}:plan;
-            return {...row,...referenceEventPoints(row,seconds,input.liveBoost,input.holoPassport),
-              ...(displayPlan?{plan:displayPlan}:{}),eventCardBonuses:perCard.reduce((sum,value)=>sum+value,0)===row.epPermil?perCard:null};
+        if(gameOnly&&!options.pc)throw Error(gameChartCoverageError);
+        const perNote=wantsReviewed&&!options.pc&&!websiteMobile&&input.objective==='score'&&options.scoringMode==='generic';
+        if(!options.pc&&!perNote)await websiteOnly();
+        if(options.scoringMode==='generic'&&(options.pc||jobData!==previewData)&&referenceRangeCharts(jobData,options).length===0)
+          throw Error('Verified Mobile scoring is unavailable for this chart range with the selected setup.');
+        lastPreview={data:jobData,payload,input:{...input,pcEstimate:options.pc,preferWebsiteMobile:true,mobileChartRange:false},previewData};
+        const seconds=options.eventPoints?input.priorityEvent?.seconds??await eventSongSeconds(jobData,options):null;
+        async function referenceFinalists(request,report){
+          const query={...request,options:{...request.options,topN:Math.max(6,request.options.topN)}};
+          const planning=query.boardOpt&&query.options.goal!=='next';
+          const split=planning ? .27 : .72;
+          const responses=await solveShards(query,selection,searchStage(report,0,split,query.options.goal==='next'?'Checking upgrades':'Finding teams'),ports);
+          const boards=searchStage(report,split,.73,'Planning Boards');
+          const merged=mergeReferenceResults(responses,query.options);
+          let seeds;
+          if(gpuSearch){
+            seeds=await gpuSearch.rankResults(query,responses[0]?.results??[]);
+            if(query.boardOpt&&query.options.goal!=='next'){
+              seeds=seeds.slice(0,Math.max(8,query.options.topN));
+              const plans=await planReferenceRows(query,seeds,selection,boards,ports,Math.min(6,seeds.length));
+              seeds=seeds.map((row,index)=>plans[index]?{...row,...plans[index].after,plan:plans[index]}:row);
+            }
+          }else if(query.limits.jointBoards)seeds=await runBoard(responses,query,boards);
+          else seeds=responses.flatMap(response=>response.results??[]);
+          // The native lineup and Board phases use the full worker pool.
+          // Six Mobile finalists take two waves on three scorers. A fourth
+          // and fifth copy of the note tables don't reduce that wave count.
+          const replayPorts=perNote&&priorityBoards.has(selection)&&!gpuSearch?ports.slice(0,3):ports;
+          const rows=await finalizeReferenceOrders(jobData,request,seeds,searchStage(report,.73,planning ? .78 : .96,'Checking slot orders'),replayPorts,selection,perNote);
+          if(planning)report(0,1,.78,'Testing alternative lineups');
+          const alternatives=options.eventPoints||options.pc?[]:await replanChartNeighbors(jobData,request,rows,selection,ports,
+            searchStage(report,.78,.87,'Testing alternative lineups'));
+          const localReplay=alternatives.length||rows.length<=1||!replayPorts.length;
+          const resources=perNote&&request.boardOpt&&localReplay?await rangeResources():null;
+          const checked=alternatives.map(row=>finalizeReferenceSetup(jobData,request,row,resources));
+          const combined=rows.concat(checked);
+          const trades=searchStage(report,planning ? .87 : .96,.995,'Checking final Boards');
+          if(request.boardOpt)trades(0,combined.length,0);
+          // Keep the split primary/reserve trade route for small slates.
+          const tradePorts=request.boardOpt?.infiniteMaterials&&ports.length>=2*combined.length?ports:replayPorts;
+          const refined=request.boardOpt&&!options.pc&&!options.eventPoints&&combined.length>1?
+            (await finishBoardGroups(jobData,selection,tradePorts,[{query:request,rows:combined}],perNote?'range':'chart',trades))[0]:
+            refineBoardRows(jobData,request,combined,{
+            payout:options.eventPoints?row=>referenceEventPoints(row,seconds,input.liveBoost,input.holoPassport):undefined,
+            verify:row=>finalizeReferenceSetup(jobData,request,row,resources),
           });
+          const winners=checked.length?mergeReferenceResults([{results:refined}],request.options).results:refined;
+          return {rows:winners,baseline:merged.baseline,evaluated:responses.length};
         }
-        const results=withDisplayUnitScores(jobData,payload,teamsForUi(data,rows.slice(0,options.topN),payload));
-        return {results,baseline,reviewedCount:0,evaluated};
-      });
-      if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
-      notify('result',{...output,scoringModel:output.results[0]?.rangeCoverage?.perNote?'mobile-per-note-estimate':
-        options.pc?'game-pc-estimate':'website',
-        unresolved,excluded,notes,notices,boardWarnings,compute});
+        const output=await searchLeaderTeams(jobData,payload,progress,async(payload,progress)=>{
+          const {options}=payload;
+          const compareCurrent=options.goal==='next'&&input.objective==='score';
+          let {rows,baseline,evaluated}=await referenceFinalists(payload,searchStage(progress,0,compareCurrent ? .66 : 1));
+          if(compareCurrent&&baseline>0){
+            const focusCardIds=payload.extras.nextDeck??[];
+            const current=await referenceFinalists({...payload,limits:{...payload.limits,jointBoards:!!payload.boardOpt},
+              options:{...options,cardPool:'owned',goal:focusCardIds.length?'holomem':'best',focusCardIds,topN:1}},
+              searchStage(progress,.66,1,'Checking current team'));
+            baseline=current.rows[0]?.[options.sortBy==='max'?'maxScore':'score']??null;
+          }
+          if(options.eventPoints){
+            const cards=new Map(jobData.cards.map(card=>[card.id,card]));
+            rows=rows.map(row=>{
+              const perCard=referenceEventCardBonuses(jobData.epBonus,row.order.map(id=>cards.get(id)),
+                id=>row.pulls?.find(pull=>pull.id===id)?.bloom??payload.account.owned[id]?.bloom??0);
+              const plan=row.plan;
+              const displayPlan=plan&&[plan.before,plan.after].every(side=>Number.isFinite(side?.epPermil))?
+                {...plan,presentationBefore:referenceEventPoints(plan.before,seconds,input.liveBoost,input.holoPassport),
+                  presentationAfter:referenceEventPoints(plan.after,seconds,input.liveBoost,input.holoPassport)}:plan;
+              return {...row,...referenceEventPoints(row,seconds,input.liveBoost,input.holoPassport),
+                ...(displayPlan?{plan:displayPlan}:{}),eventCardBonuses:perCard.reduce((sum,value)=>sum+value,0)===row.epPermil?perCard:null};
+            });
+          }
+          const results=withDisplayUnitScores(jobData,payload,teamsForUi(data,rows.slice(0,options.topN),payload));
+          return {results,baseline,reviewedCount:0,evaluated};
+        });
+        if(gpuSearch)compute={backend:'gpu',...gpuSearch.metrics()};
+        return {...output,scoringModel:output.results[0]?.rangeCoverage?.perNote?'mobile-per-note-estimate':
+          options.pc?'game-pc-estimate':'website',
+          unresolved,excluded,notes,notices,boardWarnings,compute};
+      }
     }
   }catch(error){notify('error',{message:error instanceof Error?error.message:String(error),activationComparison:error?.activationComparison,
     ...(error?.name==='OptimizerGpuError'?{code:'gpu'}:{})});}
   finally{
-    gpuSearch?.close();
-    for(const port of ports)port.close();
+    if(message.type==='search'){
+      priorityReplay=undefined;
+      searchCatalog=undefined;
+    }
+    if(message.type!=='priority-trial'){
+      gpuSearch?.close();
+      for(const port of ports)port.close();
+    }
   }
 });

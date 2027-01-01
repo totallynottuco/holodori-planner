@@ -1,9 +1,11 @@
-import {createReferenceScoreContext,evaluateReferenceTeam,referenceTeamScoreBonus,referenceMobileEffectWarnings,referenceUnitScore,
-  referenceUnitSkillInputs} from './reference-rating-math';
+import {createReferenceScoreContext,evaluateReferenceTeam,referenceUnitBonusTotal,referenceMobileEffectWarnings,referenceUnitScore,
+  referenceUnitSkillInputs,unitOrderInvariant} from './reference-rating-math';
 import {finalistOrders} from './finalist-orders.js';
-import {createFinalistContext,finalistRoster} from './finalist-context.js';
+import {finalistRoster} from './finalist-context.js';
 import {boardPlanningBaseline} from './board-protection';
 import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
+
+export {referenceUnitScreenValue as evaluateUnitScoreValue} from './reference-rating-math';
 
 const powerComponents=['parameters','board','passive','memory','powerUp','leader'];
 const lineupKey=order=>order.map(card=>card.id).sort().join('|');
@@ -15,8 +17,8 @@ export function referenceUnitScoreInput(context,order,outfitId,leaderChar,prepar
     const {members,eOutfit}=referenceUnitSkillInputs(context,order,outfitId,leaderChar);
     return {team,power,members,outfitBonus:eOutfit};
   }
-  const bonus=referenceTeamScoreBonus(context,order,outfitId,leaderChar);
-  return {team,power,bonus:bonus.total};
+  const bonus=referenceUnitBonusTotal(context,order,outfitId,leaderChar);
+  return {team,power,bonus};
 }
 
 export function evaluateUnitScore(context,order,outfitId,leaderChar) {
@@ -24,10 +26,10 @@ export function evaluateUnitScore(context,order,outfitId,leaderChar) {
   return {...team,displayUnitScore:referenceUnitScore(power,bonus)};
 }
 
-export function unitScoreContext(data,payload,boards=payload.account.boards,ranks=payload.account.ranks,prepared) {
+export function unitScoreContext(data,payload,boards=payload.account.boards,ranks=payload.account.ranks,prepared,changedOwner) {
   const {account}=payload;
   const options={...payload.options,scoringMode:'unit',songId:null,eventBonus:false,eventPoints:false};
-  return createReferenceScoreContext(data,account.owned,boards,ranks,options,account.dreamRank,prepared);
+  return createReferenceScoreContext(data,account.owned,boards,ranks,options,account.dreamRank,prepared,changedOwner);
 }
 
 // Results and editable previews must value the same complete formation,
@@ -73,18 +75,30 @@ export function finalizeUnitScoreOrders(data,payload,rows) {
   const cards=new Map(data.cards.map(card=>[card.id,card]));
   const baseBoards=boardPlanningBaseline(payload.account.boards,payload.boardOpt);
   const options={...payload.options,scoringMode:'unit',songId:null,eventBonus:false,eventPoints:false};
+  // Share the account context within this batch. A projected pull changes
+  // its own stats and Connect effects and must keep a separate context.
+  const {account}=payload;
+  let baseline;
   return rows.map(row=>{
-    const context=createFinalistContext(data,payload,row,cards,options);
+    const owned=finalistRoster(payload,row,cards);
+    const before=owned===account.owned?(baseline??=unitScoreContext(data,payload,baseBoards)):
+      createReferenceScoreContext(data,owned,baseBoards,account.ranks,options,account.dreamRank);
+    const saves=row.plan?.saves??row.boards??baseBoards;
+    const ranks=row.plan?.ranks??account.ranks;
+    const context=saves===baseBoards&&ranks===account.ranks?before:
+      createReferenceScoreContext(data,owned,saves,ranks,options,account.dreamRank,before);
     let winner,winningOrder;
-    for(const order of finalistOrders(row.order.map(id=>cards.get(id)))){
+    const proposed=row.order.map(id=>cards.get(id));
+    const invariant=unitOrderInvariant(context,proposed,row.outfitId,row.leaderChar);
+    for(const order of finalistOrders(proposed)){
       const result=evaluateUnitScore(context,order,row.outfitId,row.leaderChar);
       if(!winner||result.displayUnitScore>winner.displayUnitScore){winner=result;winningOrder=order;}
+      if(invariant)break;
     }
     const warnings=referenceMobileEffectWarnings(context,winningOrder,row.outfitId,row.leaderChar);
     const result={...row,...winner,effectWarnings:warnings,
       ...('value' in row?{value:winner.displayUnitScore}:{})};
     if(row.plan){
-      const before=createFinalistContext(data,payload,row,cards,options,baseBoards,payload.account.ranks);
       result.plan={...row.plan,before:evaluateUnitScore(before,winningOrder,row.outfitId,row.leaderChar),
         after:{...row.plan.after,...winner,...('value' in row.plan.after?{value:winner.displayUnitScore}:{})}};
     }
@@ -92,7 +106,7 @@ export function finalizeUnitScoreOrders(data,payload,rows) {
   }).sort(compareUnitScore);
 }
 
-export function searchUnitScore(data,payload,seeds,{progress=()=>{},screeningContext}={}) {
+export function searchUnitScore(data,payload,seeds,{progress=()=>{},screeningContext,memo}={}) {
   const {options,account,boardOpt}=payload;
   const context=screeningContext??unitScoreContext(data,payload,boardPlanningBaseline(account.boards,boardOpt));
   const available=data.cards.filter(card=>account.owned[card.id]?.owned&&isTeamCardEligible(card,options));
@@ -107,17 +121,34 @@ export function searchUnitScore(data,payload,seeds,{progress=()=>{},screeningCon
   if(!outfits.length)return [];
   const eligible=(order,outfit)=>!options.leaderNoOverlap||!order.some(card=>card.characterId===outfit.characterId);
   const bestByLineup=new Map(),tested=new Set();
+  const score=memo?.(context,evaluateUnitScore);
+  // One card order can be tested against every outfit. Keep its identity
+  // separate from the identity of the unordered five-card set.
+  let last,ids,sequence,key;
   function inspect(order,id,outfit) {
     if(order.length!==5||!eligible(order,outfit))return;
-    const key=lineupKey(order);
-    const evaluation=order.map(card=>card.id).join('|')+'#'+id;
+    if(last!==order){
+      last=order;
+      ids=order.map(card=>card.id);
+      sequence=ids.join('|');
+      key=ids.slice().sort().join('|');
+    }
+    const evaluation=sequence+'#'+id;
     if(tested.has(evaluation))return;
     tested.add(evaluation);
-    const team=evaluateUnitScore(context,order,id,outfit.characterId);
+    const leaderChar=outfit.characterId;
+    const team=score?{order:ids,outfitId:id,leaderChar,displayUnitScore:score(order,id,leaderChar)}:
+      evaluateUnitScore(context,order,id,leaderChar);
     const best=bestByLineup.get(key);
     if(Number.isFinite(team.displayUnitScore)&&(!best||compareUnitScore(team,best)<0))bestByLineup.set(key,team);
   }
   const bestTeams=()=>[...bestByLineup.values()].sort(compareUnitScore);
+  function winners(){
+    const top=bestTeams().slice(0,finalists);
+    // A cached integer is enough to rank the pool. Recompute full breakdowns
+    // only for the rows being passed to the Board planner.
+    return score?top.map(row=>evaluateUnitScore(context,row.order.map(id=>cards.get(id)),row.outfitId,row.leaderChar)):top;
+  }
   function refineOutfits(teams) {
     for(const team of teams){
       const order=team.order.map(id=>cards.get(id));
@@ -158,7 +189,7 @@ export function searchUnitScore(data,payload,seeds,{progress=()=>{},screeningCon
     progress(0,1,0,'Checking every eligible lineup');
     for(const order of smallPool)for(const [id,outfit] of outfits)inspect(order,id,outfit);
     progress(1,1,1,'Checking every eligible lineup');
-    return bestTeams().slice(0,finalists);
+    return winners();
   }
   const power=new Map(available.map(card=>[card.id,Object.values(context.stats.get(card.id)).reduce((sum,value)=>sum+value,0)]));
   const byPower=[...available].sort((a,b)=>power.get(b.id)-power.get(a.id));
@@ -218,5 +249,5 @@ export function searchUnitScore(data,payload,seeds,{progress=()=>{},screeningCon
   }
   refineOutfits(bestTeams().slice(0,finalists*2));
   progress(2,2,1,'Optimizing Unit Score');
-  return bestTeams().slice(0,finalists);
+  return winners();
 }

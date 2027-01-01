@@ -263,7 +263,7 @@
 .holo-team-input.holo-encore-power-up { min-block-size: 1.875rem; font-size: .75rem; }
 .holo-encore-fact-person { display: inline-flex; align-items: center; justify-content: end; gap: .25rem; }
 .holo-encore-facts > div:last-child { border-bottom: 0; }
-.holo-encore-search-progress { display: grid; gap: .375rem; min-width: 0; width: 100%; padding-block: .125rem; container: search-meter / inline-size; }
+.holo-encore-search-progress { display: grid; gap: .375rem; min-width: 0; width: 100%; padding-block: .125rem; scroll-margin-block: 2rem; container: search-meter / inline-size; }
 .holo-encore-search-status { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: baseline; gap: .25rem .75rem; }
 @container search-meter (max-width: 24rem) {
   .holo-encore-search-status { grid-template-columns: minmax(0,1fr); }
@@ -271,6 +271,7 @@
 .holo-encore-search-status > [role="status"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .holo-encore-search-time { display:flex; flex-wrap:wrap; align-items:baseline; gap:.125rem .75rem; margin-left:auto; font-variant-numeric:tabular-nums; }
 .holo-encore-search-time > * { white-space:nowrap; }
+.holo-encore-search-eta { color: #dfd2ff; font-weight: 600; }
 .holo-encore-search-percent { min-width: 3ch; text-align: right; color: #dfd2ff; }
 .holo-encore-meter {
   appearance: none; display: block; width: 100%; height: .5rem; overflow: hidden;
@@ -505,6 +506,7 @@
   gap: .5rem .75rem;
 }
 .holo-encore-run-fields > .holo-team-field { flex: 0 1 7.5rem; max-width: 100%; }
+.holo-encore-run-fields > .holo-team-field.holo-priority-run { flex-basis: max-content; }
 .holo-encore-run-fields:has(.holo-encore-leader-limit) > .holo-team-field:first-child { flex-basis: 6.5rem; }
 .holo-encore-run-fields > .holo-team-field:has(.holo-encore-sort) { flex-basis: 14rem; }
 .holo-encore-run-fields > .holo-team-field:has(.holo-encore-leader-limit) { flex-basis: 13rem; }

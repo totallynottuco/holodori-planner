@@ -7,7 +7,7 @@ import {searchReviewedMobile} from './reviewed-mobile-search';
 import {createReferenceScoreContext,evaluateReferenceTeam,referenceChartBatch,referenceChartMatcher,withReferenceChart} from './reference-rating-math';
 import {searchReferenceRating} from './reference-holomem-rating';
 import {evaluateUnitScore,finalizeUnitScoreOrders,unitScoreContext} from './unit-score-search';
-import {mobileChartEvaluator} from './mobile-chart-average';
+import {averageChartRows,mobileChartEvaluator} from './mobile-chart-average';
 import sparksFixture from '../../evidence/team-optimizer/reference/score-synthetic-search.json';
 
 const ids=['card-00028-5-uniq-0121-00','card-00015-5-uniq-0120-00','card-04003-5-uniq-0122-00',
@@ -221,7 +221,10 @@ it('averages actual chart timelines and applies a singer-specific Board effect o
   const context=createReferenceScoreContext(data,payload.account.owned,{[leader]:{nodes:['Y-001'],cards:{}}},
     payload.account.ranks,{...payload.options,scoringMode:'generic',songId:null},30);
   const evaluate=mobileChartEvaluator(context,charts);
-  for(const order of [team,[...team].reverse()]){
+  const orders=[team,[...team].reverse()];
+  const all=evaluate.orders(orders,outfitId,leader);
+  for(const order of orders){
+    expect(all[orders.indexOf(order)]).toEqual(evaluate(order,outfitId,leader));
     const rows=charts.map(({song,chart})=>evaluateReferenceTeam(withReferenceChart(context,song,chart),order,outfitId,leader));
     expect(rows.map(row=>row.breakdown.songBonus)).toEqual(charts.map(({song})=>song===solo?5:0));
     const mean=key=>rows.reduce((sum,row)=>sum+row[key],0)/rows.length;
@@ -252,6 +255,10 @@ it('replays conditional Board layouts in a batch exactly as each chart scores in
           evaluateReferenceTeam(withReferenceChart(layout,song,chart),team,outfitId,activeLeader));
         expect(batch([0,1,2,3],team,outfitId,activeLeader,undefined)).toEqual(expected);
         expect(boardBatch([0,1,2,3],team,outfitId,activeLeader,undefined)).toEqual(expected);
+        const weights=[.1,.2,.3,.4];
+        const aggregate=boardBatch([0,1,2,3],team,outfitId,activeLeader,undefined,true,weights);
+        expect(aggregate).toEqual({...averageChartRows(expected,weights),
+          songBonuses:expected.map(chart=>chart.breakdown.songBonus)});
         const windows:unknown[]=[],independent:unknown[]=[];
         boardBatch([1,3],team,outfitId,activeLeader,(skills:unknown,base:number)=>windows.push({skills,base}));
         batch([1,3],team,outfitId,activeLeader,(skills:unknown,base:number)=>independent.push({skills,base}));

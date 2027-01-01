@@ -1,0 +1,73 @@
+.holo-priority-results {
+  --rating-list-min: 25rem;
+  --rating-list-width: 34%;
+  font-variant-numeric: tabular-nums;
+}
+.holo-priority-toolbar,
+.holo-priority-odds,
+.holo-priority-detail,
+.holo-priority-identity,
+.holo-priority-comparison > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .375rem .75rem;
+}
+.holo-priority-toolbar, .holo-priority-detail { justify-content: space-between; }
+.holo-priority-toolbar .holo-team-input { min-block-size: 2rem; }
+.holo-priority-toolbar .holo-priority-limit { width: 4rem; }
+.holo-priority-odds > span, .holo-priority-comparison > div > * { white-space: nowrap; }
+.holo-priority-odds strong { color: #cfbaff; }
+.holo-priority-list {
+  container: priority-list / inline-size;
+  max-height: min(34rem, 65vh);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scroll-padding-top: 2rem;
+}
+.holo-priority-list .holo-rating-row {
+  grid-template-columns: 1.5rem 3.5rem minmax(0, 1fr) 3.5rem 4.75rem 1.75rem;
+  column-gap: .25rem;
+  padding-inline: .25rem;
+}
+.holo-priority-list .holo-rating-label {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #0d132b;
+}
+.holo-priority-list .holo-priority-card { grid-column: 1 / -2; }
+.holo-priority-art {
+  display: block;
+  flex: none;
+  width: 3.5rem;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+}
+.holo-priority-name { display: grid; min-width: 0; }
+.holo-priority-name > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.holo-priority-kind { text-align: center; white-space: nowrap; }
+.holo-priority-gain { display: grid; text-align: end; white-space: nowrap; }
+.holo-priority-results .text-green-300 { color: #67e8b4; }
+.holo-priority-exclude {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  cursor: pointer;
+}
+.holo-priority-exclude > svg { width: 1rem; height: 1rem; }
+.holo-priority-exclude:hover { color: #fda4af; background: rgb(253 164 175 / .12); }
+.holo-priority-exclude:focus-visible { outline: 2px solid #a98bf5; }
+.holo-priority-identity { gap: .5rem; flex-wrap: nowrap; min-width: 0; overflow-wrap: anywhere; }
+.holo-priority-comparison > div { gap: .375rem; }
+@container rating-results (max-width: 54rem) {
+  .holo-priority-results > .holo-rating-columns { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+  .holo-priority-list { max-height: min(19rem, 48vh); }
+}
+@container priority-list (max-width: 22rem) {
+  .holo-priority-list .holo-rating-row { grid-template-columns: 1.5rem minmax(0, 1fr) 3.5rem 4.75rem 1.75rem; }
+  .holo-priority-card .holo-priority-art { display: none; }
+  .holo-priority-list .holo-rating-name-column { grid-column: 2; }
+}

@@ -12,15 +12,21 @@ function boardKeepTargets(data) {
   return [...targets].map(([id,name])=>({id,name}));
 }
 
-export function buildOptimizerWorkspace({data,events,unlocks,bundledCardIds,bundledSongIds,eventArt,eventTitles,updated,gameArtwork,gameSongs=[],gameReleaseId,nextSongRelease}) {
+export function buildOptimizerWorkspace({data,events,unlocks,bundledCardIds,bundledSongIds,eventArt,eventTitles,updated,gameArtwork,gameSongs=[],gameReleaseId,nextSongRelease,optimizerSongRules}) {
   const names=new Map(data.cards.map(card=>[card.characterId,card.character]));
   const cardIds=new Set(data.cards.map(card=>card.id));
   const songIds=new Set(data.songs.map(song=>song.id));
   const songDetails=new Map(gameSongs.map(song=>[song.id,song]));
   const eventSongs=new Set(events.flatMap(event=>event.songIds??Object.keys(event.songs??{})));
+  function songUnlock(id) {
+    const rule=unlocks[id],official=optimizerSongRules?.[id];
+    if(!official||rule?.autoGiven===official.autoGiven)return rule;
+    // The game feed only supplies preset ownership. Retain the other unlock paths.
+    return {mainQuestUnlock:null,holomemUnlock:null,...rule,autoGiven:official.autoGiven};
+  }
   return {
     songs:data.songs.map(song=>({id:song.id,title:song.title,rateTarget:song.rateTarget,characterIds:song.characterIds,
-      singerType:song.singerType,startTime:song.startTime,unlock:unlocks[song.id]??song.gameUnlock,
+      singerType:song.singerType,startTime:song.startTime,unlock:songUnlock(song.id),
       charts:song.difficulties.map(chart=>({key:song.id+'_'+chart.type,difficulty:chart.type,difficultyLevel:chart.level,totalNotes:chart.notes,seconds:chart.seconds,
         ...(chart.gameOnly?{gameOnly:true,pcEstimate:!!chart.pcCurve}:{})}))})),
     previewSongs:gameSongs.filter(song=>!songIds.has(song.id)&&Number.isSafeInteger(song.startTime)).map(song=>({

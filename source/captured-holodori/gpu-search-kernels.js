@@ -419,7 +419,9 @@ export async function createGpuDispatcher(gpu=globalThis.navigator?.gpu) {
   };
   const available=new Map();
   let cachedBytes=0;
-  const cacheLimit=64*1024*1024;
+  // Each independent worker owns a device. Keep the recurring trade and
+  // readback buffers hot without retaining every historical dispatch size.
+  const cacheLimit=16*1024*1024;
 
   async function dispatch(compute,inputs,words,groups){
     if(lost)throw lostError();
@@ -477,7 +479,7 @@ export async function createGpuDispatcher(gpu=globalThis.navigator?.gpu) {
       }
     }
   }
-  return {pipeline,dispatch,close(){device.destroy();}};
+  return {pipeline,dispatch,close(){lost=true;available.clear();cachedBytes=0;device.destroy();}};
 }
 
 export async function createGpuSearchKernels(gpu,dispatcher) {
@@ -648,7 +650,59 @@ function fitsOutfit(outfit,lineup){
   });
 }
 
-export async function shortlistGpuTeams(kernels,data,payload,context,score,{limit=24,width=16,boardScores=[],rounds=3,activeProjection=true,statProposals=true,report}={}){
+// Five ten-bit indexes fit exactly in a JavaScript number. Larger catalogs
+// use the full index sequence to avoid collisions.
+const orderCode=(order,compact)=>compact?
+  (((order[0]*1024+order[1])*1024+order[2])*1024+order[3])*1024+order[4]:order.join(',');
+
+// A reward can change just one attribute pool. Cache reductions independently
+// so all other pools can be merged without another dispatch or readback.
+// The same card may have a different roster index on the next trial.
+function sweepStore(settings,catalog){
+  if(!settings)return null;
+  if(settings.cache?.catalog!==catalog){
+    settings.cache={catalog,index:new Map(catalog.map((card,i)=>[card.id,i])),
+      selected:new Map(),charts:new Map(),entries:new Map(),size:0,maxRows:settings.maxRows};
+  }
+  return settings.cache;
+}
+
+async function statSweep(kernels,key,roster,features,slots,metric){
+  const {cache}=roster;
+  const hit=cache.entries.get(key);
+  if(hit){
+    cache.entries.delete(key);
+    cache.entries.set(key,hit);
+    return hit;
+  }
+  const result=await kernels.searchTeams(features,slots,metric);
+  const cardId=i=>roster.cards[i].id;
+  const catalogIndex=i=>roster.indexes[i];
+  // Five 10-bit catalog positions fit exactly in one JS number. Only
+  // expand winning orders, remapping them to this trial's roster indexes.
+  const encode=order=>roster.compact?orderCode(order.map(catalogIndex),true):order.map(cardId);
+  // Preserve all compositions, including the first occurrence of a weak
+  // entry. It still determines insertion order if a later sweep improves it.
+  const teams=result.teams.map(row=>{
+    const indexes=row.order.map(catalogIndex);
+    const order=roster.compact?orderCode(indexes,true):row.order.map(cardId);
+    const key=orderCode(indexes.sort((a,b)=>a-b),roster.compact);
+    return {order,lastOrder:row.lastOrder&&encode(row.lastOrder),power:row.power,key};
+  });
+  const reduced={examined:result.examined,teams};
+  if(teams.length<=16000&&!cache.entries.has(key)){
+    cache.entries.set(key,reduced);
+    cache.size+=teams.length;
+    while(cache.size>cache.maxRows||cache.entries.size>64){
+      const oldest=cache.entries.keys().next().value;
+      cache.size-=cache.entries.get(oldest).teams.length;
+      cache.entries.delete(oldest);
+    }
+  }
+  return reduced;
+}
+
+export async function shortlistGpuTeams(kernels,data,payload,context,score,{limit=24,width=16,boardScores=[],rounds=3,activeProjection=true,statProposals=true,unitValue,report}={}){
   const timing={sweep:0,initialScore:0,swapScore:0,activeScore:0};
   let started=performance.now();
   const {account,options}=payload;
@@ -682,8 +736,14 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
   const eligibleOutfits=eligibleGpuOutfits(data,payload);
   if(!eligibleOutfits.length)return {examined:0,teams:[]};
   const broadOutfits=!options.leaderChar&&eligibleOutfits.length>12;
-  const scored=new Map(),currentScored=new Map(),orders=new Map();
+  // The integer screen already caches exact results. Its callers only
+  // need the winner per lineup and per outfit, never every losing pairing.
+  const unitOnly=unitValue&&options.scoringMode!=='chart'&&!options.lbCharts?.length&&!boardScores.length;
+  const integerScore=unitOnly&&unitValue;
+  const scored=new Map(),currentScored=integerScore?scored:new Map(),orders=new Map();
   const evaluated=new Map(),bestByOutfit=new Map(),activeOrders=new Map();
+  const compact=cards.length<=1024;
+  const composition=order=>orderCode(order.slice().sort((a,b)=>a-b),compact);
   const compare=(a,b)=>b.potential-a.potential||b.potentialTieScore-a.potentialTieScore||
     b.potentialOtherScore-a.potentialOtherScore||compareObjectives(a,b);
   function screenOutfits(){
@@ -698,18 +758,26 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
         powers.set(card.id,powers.get(card.id)+teamPower*options.challengeStage.bonusPermil/1000);
     }
     const candidates=cards.filter(card=>!fixed.has(card.characterId));
+    const rankedPools=new Map();
     const match=(row,card)=>row.type==='DECK_CARD_ATTRIBUTE'?card.attribute===row.attr:
       row.type==='DECK_CARD_CHARACTER_GROUPING'?card.groupingIds.includes(row.grouping):true;
     function build(outfit,weighted){
       if(options.leaderNoOverlap&&fixed.has(outfit.characterId))return null;
-      const points=card=>{
-        const stats=context.stats.get(card.id);
-        return powers.get(card.id)+(weighted?outfit.effects.reduce((sum,effect)=>
-          sum+(outfitStatFields[effect.type]?stats[outfitStatFields[effect.type]]*effect.permil/1000:0),0):0);
-      };
-      const pool=candidates.filter(card=>!options.leaderNoOverlap||card.characterId!==outfit.characterId)
-        .map(card=>({card,points:points(card)})).sort((a,b)=>b.points-a.points);
+      // Many outfits have the same stat weights. Triggers and leader
+      // exclusion only affect selection from the stable ranking.
+      const weights=weighted?outfit.effects.filter(effect=>outfitStatFields[effect.type]):[];
+      const key=JSON.stringify(weights.map(({type,permil})=>[type,permil]));
+      let pool=rankedPools.get(key);
+      if(!pool){
+        pool=candidates.map(card=>{
+          const stats=context.stats.get(card.id);
+          const bonus=weights.reduce((sum,effect)=>sum+stats[outfitStatFields[effect.type]]*effect.permil/1000,0);
+          return {card,points:powers.get(card.id)+bonus};
+        }).sort((a,b)=>b.points-a.points);
+        rankedPools.set(key,pool);
+      }
       const lineup=base.slice(),used=new Set(fixed);
+      if(options.leaderNoOverlap)used.add(outfit.characterId);
       const take=choice=>{
         lineup.push(choice.card);
         used.add(choice.card.characterId);
@@ -757,7 +825,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     // outfits, even when their winning order is outside the power sweep.
     for(const {entry:[id,outfit],trials} of selected){
       for(const {order,row} of trials.values()){
-        const key=order.map(card=>byId.get(card.id)).sort((a,b)=>a-b).join(',');
+        const key=composition(order.map(card=>byId.get(card.id)));
         record(key,evaluate(order,id,outfit.characterId,row));
       }
     }
@@ -799,11 +867,19 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     return {...row,potential:best.value,potentialTieScore:best.tieScore??best.tie??best.score??0,
       potentialOtherScore:best.otherScore??0};
   }
-  function evaluate(lineup,outfitId,leader,precomputed){
-    const key=lineup.map(card=>card.id).join(',')+'|'+outfitId;
-    if(evaluated.has(key))return evaluated.get(key);
+  function evaluate(lineup,outfitId,leader,precomputed,code){
+    // Each outfit reranks the same ordered swaps. Index those trials once
+    // per outfit, preserving their original order on tied chart scores.
+    let trials;
+    if(!unitOnly){
+      trials=evaluated.get(outfitId);
+      if(!trials)evaluated.set(outfitId,trials=new Map());
+      code??=orderCode(lineup.map(card=>byId.get(card.id)),compact);
+      const hit=trials.get(code);
+      if(hit)return hit;
+    }
     const result=precomputed??projectedScore(lineup,outfitId,leader);
-    evaluated.set(key,result);
+    if(trials)trials.set(code,result);
     const best=bestByOutfit.get(outfitId);
     if((!best||compare(result,best)<0)&&fitsOutfit(data.costumes[outfitId],lineup))bestByOutfit.set(outfitId,result);
     return result;
@@ -822,7 +898,32 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
   }
   function record(key,team){
     if(!scored.has(key)||compare(team,scored.get(key))<0)scored.set(key,team);
-    if(!currentScored.has(key)||compareObjectives(team,currentScored.get(key))<0)currentScored.set(key,team);
+    if(!integerScore&&(!currentScored.has(key)||compareObjectives(team,currentScored.get(key))<0))currentScored.set(key,team);
+  }
+  function scoreOutfits(order,code=orderCode(order,compact)){
+    const lineup=order.map(i=>cards[i]),key=composition(order);
+    let winner=scored.get(key),ids;
+    for(const [outfitId,outfit] of outfits){
+      const leaderChar=outfit.characterId;
+      if(options.leaderNoOverlap&&lineup.some(card=>card.characterId===leaderChar))continue;
+      if(!integerScore){
+        record(key,evaluate(lineup,outfitId,leaderChar,undefined,code));
+        continue;
+      }
+      // With a single integer objective both rankings are identical. Check
+      // every pairing but allocate rows only for winners. Strict comparisons
+      // retain the original first outfit and slot order on a tie.
+      const value=integerScore(lineup,outfitId,leaderChar);
+      const best=bestByOutfit.get(outfitId);
+      const winsOutfit=(!best||value>best.value)&&fitsOutfit(outfit,lineup);
+      const winsOrder=!winner||value>winner.value;
+      if(!winsOutfit&&!winsOrder)continue;
+      ids??=lineup.map(card=>card.id);
+      const row={order:ids,outfitId,leaderChar,value,score:0,potential:value,potentialTieScore:0,potentialOtherScore:0};
+      if(winsOutfit)bestByOutfit.set(outfitId,row);
+      if(winsOrder)winner=row;
+    }
+    if(integerScore&&winner)scored.set(key,winner);
   }
   let examined=0;
   const lenses=[[0,0,0],...[...attributes.values()].map(value=>[value,0,0]),[0,150,0],
@@ -838,7 +939,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     }
   }
   const outfitOrders=new Map();
-  for(const [attribute,performance,required] of lenses){
+  const sweeps=lenses.map(([attribute,performance,required])=>{
     const preferred=stats.map((row,id)=>({id,value:(row[1]+row[3]*performance/100)*(attribute&&row[2]===attribute?1.45:1)}))
       .sort((a,b)=>b.value-a.value).map(({id})=>id);
     const pool=preferred.filter(id=>!locked.some(fixed=>stats[id][0]===stats[fixed][0]));
@@ -846,27 +947,89 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     const needed=Math.max(0,required-locked.filter(id=>stats[id][2]===attribute).length);
     const slots=Array.from({length:5},(_,slot)=>locked[slot]==null?
       (slot-locked.length<needed?requiredPool:pool).slice(0,width):[locked[slot]]);
-    const result=await kernels.searchTeams(stats,slots,{attribute,performance,deduplicate:true});
+    return {attribute,performance,required,slots};
+  });
+  const statPools=statProposals&&rounds>0&&locked.length<5&&!payload.ratingScout?
+    outfitStatPools(outfits,cards,stats,skillWeights,locked,context,Math.min(width,14)):null;
+  // A new card outside a sweep, or a Bloom which still misses every
+  // participating slot, cannot change its GPU reductions. Key by ordered
+  // slot membership and actual kernel inputs, independent of roster indexes.
+  const cache=sweepStore(kernels.teamSweeps,data.cards);
+  const roster=cache&&{cards,cache,indexes:cards.map(card=>cache.index.get(card.id)),compact:data.cards.length<=1024};
+  const sweepCache=cache?.selected;
+  // Attribute ordinals also depend on roster order. The kernel sees only
+  // whether the preferred attribute matches, never the ordinal itself.
+  const slotKey=(slots,features,attribute,performance)=>JSON.stringify([performance,
+    slots.map(slot=>slot.map(i=>[roster.indexes[i],features[i][1],
+      !!attribute&&features[i][2]===attribute,features[i][3]]))]);
+  if(sweepCache){
+    for(const sweep of sweeps)sweep.key=slotKey(sweep.slots,stats,sweep.attribute,sweep.performance);
+    if(statPools)for(const pool of statPools.values())pool.key=slotKey(pool.slots,pool.features,0,pool.weight);
+  }
+  const sweepKey=sweepCache&&JSON.stringify([limit,sweeps.map(({key,required})=>[key,required]),
+    statPools&&[...statPools].map(([key,pool])=>[key,pool.key])]);
+  const reused=sweepCache&&sweepCache.get(sweepKey);
+  for(const {attribute,performance,required,slots,key:poolKey} of reused?[]:sweeps){
+    const metric={attribute,performance,deduplicate:true};
+    const result=sweepCache?await statSweep(kernels,poolKey,roster,stats,slots,metric):await kernels.searchTeams(stats,slots,metric);
     examined+=result.examined;
-    for(const {order,power,lastOrder} of result.teams){
-      const key=[...order].sort((a,b)=>a-b).join(',');
+    const candidates=required?new Map():null;
+    for(const {order,power,lastOrder,key:cachedKey} of result.teams){
+      const key=cachedKey??[...order].sort((a,b)=>a-b).join(',');
       const normalized=power/(performance?1.5:1);
-      if(!orders.has(key)||normalized>orders.get(key).power)orders.set(key,{order,power:normalized});
-      if(required){
-        const lens=attribute+':'+performance+':'+required;
-        const candidates=outfitOrders.get(lens)??new Map();
-        candidates.set(key,{order:lastOrder??order,power});
-        outfitOrders.set(lens,candidates);
-      }
+      if(!orders.has(key)||normalized>orders.get(key).power)orders.set(key,{key,order,power:normalized});
+      if(candidates)candidates.set(key,{key,order:lastOrder??order,power});
+    }
+    // The lens is unique. Its local cut is independent of later sweeps.
+    if(candidates){
+      const lens=attribute+':'+performance+':'+required;
+      outfitOrders.set(lens,selection(lens,candidates));
     }
   }
-  if(statProposals&&rounds>0&&locked.length<5&&!payload.ratingScout){
-    for(const [key,{slots,features,weight}] of outfitStatPools(outfits,cards,stats,skillWeights,locked,context,Math.min(width,14))){
-      const sweep=await kernels.searchTeams(features,slots,{performance:weight,deduplicate:true});
+  if(!reused&&statPools){
+    for(const [key,{slots,features,weight,key:poolKey}] of statPools){
+      const metric={performance:weight,deduplicate:true};
+      const sweep=sweepCache?await statSweep(kernels,poolKey,roster,features,slots,metric):await kernels.searchTeams(features,slots,metric);
       examined+=sweep.examined;
       const choices=new Map();
-      for(const {order,power} of sweep.teams)choices.set(order.slice().sort((a,b)=>a-b).join(','),{order,power});
-      outfitOrders.set('stat:'+key,choices);
+      for(const {order,power,key:cachedKey} of sweep.teams){
+        const id=cachedKey??order.slice().sort((a,b)=>a-b).join(',');
+        choices.set(id,{key:id,order,power});
+      }
+      outfitOrders.set('stat:'+key,selection('stat:'+key,choices));
+    }
+  }
+  function selection(lens,candidates){
+    const gated=lens.startsWith('attribute:')||lens.startsWith('group:')||lens.startsWith('stat:');
+    const ordered=[...candidates.values()].sort((a,b)=>b.power-a.power);
+    const keep=ordered.slice(0,gated?24:limit*4);
+    if(lens.startsWith('group:')&&!merged){
+      const pair=({order})=>order.slice(0,2).map(id=>stats[id][0]).sort((a,b)=>a-b).join('|');
+      const seen=new Set(keep.map(pair));
+      for(const entry of ordered){
+        const key=pair(entry);
+        if(seen.has(key))continue;
+        keep.push(entry);seen.add(key);
+        if(keep.length>=36)break;
+      }
+    }
+    return keep;
+  }
+  const selectedOrders=new Map(reused?.orders);
+  if(reused)examined+=reused.examined;
+  else{
+    for(const {key,order} of [...orders.values()].sort((a,b)=>b.power-a.power).slice(0,limit*12))
+      selectedOrders.set(key,order);
+    orders.clear();
+    for(const [lens,winners] of outfitOrders){
+      for(const {order,key} of winners){
+        if(!lens.startsWith('stat:')||!selectedOrders.has(key))selectedOrders.set(key,order);
+      }
+    }
+    outfitOrders.clear();
+    if(sweepCache){
+      sweepCache.set(sweepKey,{examined,orders:[...selectedOrders]});
+      if(sweepCache.size>24)sweepCache.delete(sweepCache.keys().next().value);
     }
   }
   if(options.scoringMode==='chart'){
@@ -874,12 +1037,33 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     const pool=weighted.map((_,id)=>id).filter(id=>!locked.some(fixed=>stats[id][0]===stats[fixed][0]))
       .sort((a,b)=>weighted[b][1]-weighted[a][1]);
     const slots=Array.from({length:5},(_,slot)=>locked[slot]==null?pool.slice(0,width):[locked[slot]]);
-    const result=await kernels.searchTeams(weighted,slots,{deduplicate:true});
-    examined+=result.examined;
-    const skillOrders=new Map();
-    for(const row of result.teams)skillOrders.set(row.order.slice().sort((a,b)=>a-b).join(','),
-      {order:row.lastOrder??row.order,power:row.power});
-    outfitOrders.set('skill',skillOrders);
+    // The chart-only skill and partner pools never compete with other
+    // pools before their local cut. Save just their retained orders, after
+    // resolving first/last permutations and the generation-pair diversity rule.
+    async function chartSweep(lens,slots,performance=0){
+      const id=cache&&JSON.stringify([lens,limit,merged,slotKey(slots,weighted,0,performance)]);
+      let kept=cache?.charts.get(id);
+      if(!kept){
+        const result=await kernels.searchTeams(weighted,slots,{deduplicate:true,performance});
+        const compositions=new Map();
+        for(const row of result.teams){
+          const indexes=cache?row.order.map(i=>roster.indexes[i]):row.order.slice();
+          const key=orderCode(indexes.sort((a,b)=>a-b),roster?.compact);
+          const order=lens.startsWith('challenge:')?row.order:row.lastOrder??row.order;
+          compositions.set(key,{key,order,power:row.power});
+        }
+        const orders=selection(lens,compositions).map(({key,order})=>
+          [key,cache?order.map(i=>cards[i].id):order]);
+        kept={examined:result.examined,orders};
+        if(cache&&orders.length<=512){
+          cache.charts.set(id,kept);
+          if(cache.charts.size>96)cache.charts.delete(cache.charts.keys().next().value);
+        }
+      }
+      examined+=kept.examined;
+      for(const [key,order] of kept.orders)selectedOrders.set(key,order);
+    }
+    await chartSweep('skill',slots);
     // Retain strong proposals at each attainable bonus-member count. A
     // weaker individual card can make an entire Challenge Live lineup win.
     if(options.challengeStage){
@@ -890,11 +1074,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       for(let count=1;count<=Math.min(open,available);count++){
         const slots=[...locked.map(i=>[i]),...Array.from({length:open},(_,i)=>
           (i<count?bonusPool:pool).slice(0,width))];
-        const sweep=await kernels.searchTeams(weighted,slots,{deduplicate:true});
-        examined+=sweep.examined;
-        const candidates=new Map();
-        for(const {order,power} of sweep.teams)candidates.set(order.slice().sort((a,b)=>a-b).join(','),{order,power});
-        outfitOrders.set('challenge:'+count,candidates);
+        await chartSweep('challenge:'+count,slots);
       }
     }
     if(boardScores.length||payload.boardOpt&&!payload.ratingScout){
@@ -928,48 +1108,26 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
         if(new Set(partners.map(id=>stats[id][0])).size<2||locked.length>3)continue;
         const slots=Array.from({length:5},(_,slot)=>locked[slot]===undefined?
           (slot-locked.length<2?partners:core):[locked[slot]]);
-        const result=await kernels.searchTeams(weighted,slots,{deduplicate:true,performance});
-        examined+=result.examined;
-        const compositions=new Map();
-        for(const row of result.teams)compositions.set(row.order.slice().sort((a,b)=>a-b).join(','),
-          {order:row.lastOrder??row.order,power:row.power});
-        outfitOrders.set(key,compositions);
+        await chartSweep(key,slots,performance);
       }
     }
   }
   timing.sweep+=performance.now()-started;
   report?.(.36);
   started=performance.now();
-  const selectedOrders=new Map();
-  for(const {order} of [...orders.values()].sort((a,b)=>b.power-a.power).slice(0,limit*12))
-    selectedOrders.set(order.slice().sort((a,b)=>a-b).join(','),order);
-  for(const [lens,candidates] of outfitOrders){
-    const gated=lens.startsWith('attribute:')||lens.startsWith('group:')||lens.startsWith('stat:');
-    const ordered=[...candidates.values()].sort((a,b)=>b.power-a.power);
-    const keep=ordered.slice(0,gated?24:limit*4);
-    if(lens.startsWith('group:')&&!merged){
-      const pair=({order})=>order.slice(0,2).map(id=>stats[id][0]).sort((a,b)=>a-b).join('|');
-      const seen=new Set(keep.map(pair));
-      for(const entry of ordered){
-        const key=pair(entry);
-        if(seen.has(key))continue;
-        keep.push(entry);seen.add(key);
-        if(keep.length>=36)break;
+  // Only the stat proposals are reusable. Rerank them and expand swaps
+  // against *every* eligible card, including the newly acquired one.
+  for(const selected of selectedOrders.values()){
+    let order=selected;
+    if(typeof selected==='number'){
+      let code=selected;
+      order=new Array(5);
+      for(let i=4;i>=0;i--){
+        order[i]=byId.get(data.cards[code%1024].id);
+        code=Math.floor(code/1024);
       }
-    }
-    for(const {order} of keep){
-      const key=order.slice().sort((a,b)=>a-b).join(',');
-      if(!lens.startsWith('stat:')||!selectedOrders.has(key))selectedOrders.set(key,order);
-    }
-  }
-  for(const order of selectedOrders.values()){
-    const lineup=order.map(id=>cards[id]);
-    const key=order.slice().sort((a,b)=>a-b).join(',');
-    for(const [outfitId,outfit] of outfits){
-      if(options.leaderNoOverlap&&lineup.some(card=>card.characterId===outfit.characterId))continue;
-      const team=evaluate(lineup,outfitId,outfit.characterId);
-      record(key,team);
-    }
+    }else if(sweepCache)order=selected.map(id=>byId.get(id));
+    scoreOutfits(order);
   }
   timing.initialScore+=performance.now()-started;
   report?.(.52);
@@ -985,7 +1143,12 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       [...bestByOutfit.values()].filter(row=>row.outfitId!==ranked[0]?.outfitId&&
         data.costumes[row.outfitId]?.triggers?.length&&row.value>=ranked[0].value*.9&&untested(row))
         .sort(compare)[0]:undefined;
-    const leaders=[...new Set([...ranked.filter(untested).slice(0,specialist?5:6),...(specialist?[specialist]:[])])];
+    const leaders=[];
+    for(const row of ranked){
+      if(untested(row))leaders.push(row);
+      if(leaders.length===(specialist?5:6))break;
+    }
+    if(specialist&&!leaders.includes(specialist))leaders.push(specialist);
     const swaps=[],candidates=[];
     for(const leader of leaders){
       expanded.add(leader.order.join(','));
@@ -994,8 +1157,11 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       for(const [slot,id] of order.entries()){
         if(locked.includes(id))continue;
         const occupied=new Set(order.filter((_,position)=>position!==slot).map(index=>stats[index][0]));
-        const available=stats.flatMap(([member],index)=>occupied.has(member)||
-          options.leaderNoOverlap&&cards[index].characterId===outfit.characterId?[]:[index]);
+        const available=[];
+        for(let index=0;index<stats.length;index++){
+          if(occupied.has(stats[index][0])||options.leaderNoOverlap&&cards[index].characterId===outfit.characterId)continue;
+          available.push(index);
+        }
         if(kernels.searchSwaps){
           for(const card of available){
             const trial=order.slice();
@@ -1013,16 +1179,10 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     const result=swaps.length?await kernels.searchSwaps(stats,swaps):{teams:candidates,examined:0};
     examined+=result.examined;
     for(const {order} of result.teams){
-      const orderKey=order.join(',');
+      const orderKey=orderCode(order,compact);
       if(tested.has(orderKey))continue;
       tested.add(orderKey);
-      const key=[...order].sort((a,b)=>a-b).join(',');
-      const lineup=order.map(index=>cards[index]);
-      for(const [outfitId,outfit] of outfits){
-        if(options.leaderNoOverlap&&lineup.some(card=>card.characterId===outfit.characterId))continue;
-        const team=evaluate(lineup,outfitId,outfit.characterId);
-        record(key,team);
-      }
+      scoreOutfits(order,orderKey);
     }
     report?.(.52+.44*(round+1)/rounds);
     // The full Board search independently revisits nearby lineups around
@@ -1050,7 +1210,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       diversity.add(card.characterId);
       return true;
     }).slice(0,20).map(({card})=>card);
-    const keyFor=lineup=>lineup.map(card=>byId.get(card.id)).sort((a,b)=>a-b).join(',');
+    const keyFor=lineup=>composition(lineup.map(card=>byId.get(card.id)));
     const seeds=new Set(ranked.sort(compare).slice(0,3));
     const fromBoard=cards.filter(card=>supportByCard.get(card.id)?.actRateUp>0).map(card=>{
       const current=context.board.get(card.characterId),projected=activeContext.board.get(card.characterId);
@@ -1133,7 +1293,8 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
       if(row)row.activeBoardGain=gain;
     }
   }
-  const current=[...currentScored.values()].sort(compareObjectives).slice(0,Math.ceil(limit/3));
+  ranked.sort(compare);
+  const current=(integerScore?ranked:[...currentScored.values()].sort(compareObjectives)).slice(0,Math.ceil(limit/3));
   const teams=new Map();
   const lineupKey=row=>row.order.slice().sort().join(',');
   // A composition often qualifies through several passes. Keep its best
@@ -1147,7 +1308,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     const previous=teams.get(key);
     if(!previous||compare(row,previous)<0)teams.set(key,row);
   };
-  for(const row of [...ranked.sort(compare).slice(0,limit-current.length),...current]){
+  for(const row of [...ranked.slice(0,limit-current.length),...current]){
     add(row);
   }
   // Preserve outfit diversity even if one outfit wins most base-board
@@ -1157,7 +1318,7 @@ export async function shortlistGpuTeams(kernels,data,payload,context,score,{limi
     for(const [outfit,best] of bestByOutfit){
       if(!data.costumes[outfit]?.triggers?.length||best.value<ranked[0]?.value*.9)continue;
       const distinct=new Set([lineupKey(best)]);
-      for(const row of [...evaluated.values()].filter(row=>row.outfitId===outfit).sort(compare)){
+      for(const row of [...evaluated.get(outfit).values()].sort(compare)){
         const key=lineupKey(row);
         if(distinct.has(key)||!fitsOutfit(data.costumes[outfit],row.order.map(id=>cards[byId.get(id)])))continue;
         add(row);

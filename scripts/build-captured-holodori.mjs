@@ -604,11 +604,41 @@ const result=await build({entryPoints:{main:path.join(stage,'entry.js'),'team-op
   });
   build.onLoad({filter:/vendor[/\\]data[/\\]account\.json$/},async({path:filename})=>{
     const data=JSON.parse(await fs.readFile(filename,'utf8'));
+    // Contiguous level tables need only the parameter per level. Leave any
+    // future non-contiguous tables or rows with extra fields intact.
+    for(const [group,rows] of Object.entries(data.cardLevelBases)){
+      if(rows.every((r,i)=>r.level===i+1&&Number.isFinite(r.parameterBaseValue)&&Object.keys(r).length===2))
+        data.cardLevelBases[group]=rows.map(r=>r.parameterBaseValue);
+    }
     const ids=[...new Set(Object.values(data.cardConnectEffectIds))];
     const index=new Map(ids.map((id,i)=>[id,i]));
     for(const card of Object.keys(data.cardConnectEffectIds))
       data.cardConnectEffectIds[card]=index.get(data.cardConnectEffectIds[card]);
+    // Many Board nodes share their complete rules, effects and costs.
+    // Intern identical JSON tails, leaving unfamiliar row layouts intact.
+    // Decode each occurrence independently so nested objects never alias.
+    const nodeRules=new Map();
+    for(const group of Object.values(data.nodeGroups)){
+      group.variants=group.variants.map(row=>{
+        const [a,b,c]=Object.keys(row);
+        if(a!=='id'||b!=='number'||c!=='characterIds')return row;
+        const {id,number,characterIds,...rules}=row;
+        const key=JSON.stringify(rules);
+        if(!nodeRules.has(key))nodeRules.set(key,nodeRules.size);
+        return [id,number,characterIds,nodeRules.get(key)];
+      });
+    }
     return {loader:'js',contents:`const data=${JSON.stringify(data)}, ids=${JSON.stringify(ids)};
+      const nodeRules=${JSON.stringify([...nodeRules.keys()])};
+      for(const group of Object.values(data.nodeGroups)){
+        group.variants=group.variants.map(row=>{
+          if(!Array.isArray(row))return row;
+          const [id,number,characterIds,index]=row;
+          return {id,number,characterIds,...JSON.parse(nodeRules[index])};
+        });
+      }
+      for(const [group,rows] of Object.entries(data.cardLevelBases))
+        if(typeof rows[0]==='number')data.cardLevelBases[group]=rows.map((parameterBaseValue,i)=>({level:i+1,parameterBaseValue}));
       const effects=data.cardConnectEffectIds;
       for(const card of Object.keys(effects))effects[card]=ids[effects[card]];
       export default data;`};
@@ -750,7 +780,9 @@ await fs.copyFile(path.join(root,'source/captured-holodori/card-stats.css'),path
 await fs.copyFile(path.join(root,'source/captured-holodori/achievements.css'),path.join(out,'captured/achievements.css'));
 await fs.copyFile(path.join(root,'source/captured-holodori/account-progress.css'),path.join(out,'captured/account-progress.css'));
 await fs.copyFile(path.join(root,'source/captured-holodori/holomem-board.css'),path.join(out,'captured/holomem-board.css'));
-await fs.copyFile(path.join(root,'source/captured-holodori/team-optimizer.css'),path.join(out,'captured/team-optimizer.css'));
+const optimizerStyles=await Promise.all(['team-optimizer','card-priority-picker','card-priority-results']
+  .map(name=>fs.readFile(path.join(root,'source/captured-holodori',name+'.css'),'utf8')));
+await fs.writeFile(path.join(out,'captured/team-optimizer.css'),optimizerStyles.join('\n'));
 await fs.copyFile(path.join(root,'source/captured-holodori/holomem-leaderboard.css'),path.join(out,'captured/holomem-leaderboard.css'));
 await fs.copyFile(path.join(root,'source/captured-holodori/desktop-settings.css'),path.join(out,'captured/desktop-settings.css'));
 await fs.mkdir(path.join(out,'img/flags'),{recursive:true});

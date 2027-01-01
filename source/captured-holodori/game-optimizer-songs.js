@@ -3,10 +3,18 @@ import {decodeOptimizerChart,OPTIMIZER_CHART_DIFFICULTIES} from '../hololive/ven
 const comboCurve = Array.from({length:11},(_,i)=>[i*100,i*10]);
 const catalogPcNoteWeights = [1000,1000,1000,100,100,1000,1000];
 
-export function nextGameOptimizerSongRelease(resources, now = Date.now()) {
+const releaseTime = (resources, song) => resources?.previewSongStarts?.[song.id] ?? song.startTime ?? 0;
+
+export function nextGameOptimizerSongRelease(resources, now = Date.now(), referenceSongs = []) {
   let next = Infinity;
   for (const time of Object.values(resources?.previewSongStarts??{})) {
     if (time > now && time < next) next = time;
+  }
+  // Either catalog can learn about a new song first. Use the same release
+  // boundary here as in the overlay, including when the two dates differ.
+  for (const song of referenceSongs) {
+    const time = releaseTime(resources,song);
+    if (Number.isSafeInteger(time) && time > now && time < next) next = time;
   }
   return next;
 }
@@ -41,8 +49,7 @@ function compactChart(pack, summary, song, pcDenominator, fallbackChart) {
  * original curves separately for a whole-run fallback, including in worker shards. */
 export function overlayGameOptimizerSongs(reference, resources, now = Date.now()) {
   if (!resources?.revision) return reference;
-  const songs = new Map(reference.songs.filter(song=>
-    (resources.previewSongStarts?.[song.id]??song.startTime??0)<=now).map(song=>[song.id,song]));
+  const songs = new Map(reference.songs.filter(song=>releaseTime(resources,song)<=now).map(song=>[song.id,song]));
   const pcSupported = catalogPcNoteWeights.every((weight,index)=>resources.pack.pcNoteWeightsPermil.get(index+1)===weight);
   let changed = songs.size !== reference.songs.length;
   for (const row of resources.songs) {
@@ -70,21 +77,26 @@ export function overlayGameOptimizerSongs(reference, resources, now = Date.now()
         chartCoefficients.set(summary.difficulty,{level:summary.difficultyLevel,notes:summary.totalNotes,
           value:(1+song.scoreCoefficientPermil*(entry.difficultyLevel-5)/1000)*entry.chartScoreCoefficientPermyriad/10000});
     }
+    if (!existing && !additions.length) continue;
     const addedKinds = new Set(additions.map(chart=>chart.type));
     const official = resources.optimizerSongRules?.[row.id];
-    const base = existing ?? {id:row.id,title:row.title,startTime,comboCurve,
-      characterIds:song.characterIds,singerType:song.singerType.toUpperCase(),rateTarget:official?.rateTarget??false,
-      ...(official?.autoGiven?{gameUnlock:{autoGiven:true,mainQuestUnlock:null,holomemUnlock:null}}:{})};
+    const rateTarget = official?.rateTarget ?? (existing ? existing.rateTarget : false);
+    const singerType = song.singerType.toUpperCase();
+    const metadataMatches = existing && existing.startTime===startTime && existing.title===row.title &&
+      existing.singerType===singerType && existing.rateTarget===rateTarget &&
+      existing.characterIds?.length===song.characterIds.length &&
+      song.characterIds.every((id,index)=>existing.characterIds[index]===id);
     const difficulties=[...existing?.difficulties.filter(chart=>!addedKinds.has(chart.type))??[],...additions].map(chart=>{
       const factor=chartCoefficients.get(chart.type);
       if(!factor||factor.level!==chart.level||factor.notes!==chart.notes||
         (chart.coefficient===factor.value&&(chart.pcCoefficient??factor.value)===factor.value)) return chart;
       return {...chart,coefficient:factor.value,pcCoefficient:factor.value};
     });
-    if(!additions.length && difficulties.every((chart,i)=>chart===existing?.difficulties[i])) continue;
+    if(metadataMatches && !additions.length && difficulties.every((chart,i)=>chart===existing.difficulties[i])) continue;
     changed = true;
     difficulties.sort((a,b)=>OPTIMIZER_CHART_DIFFICULTIES.indexOf(a.type)-OPTIMIZER_CHART_DIFFICULTIES.indexOf(b.type));
-    songs.set(row.id,{...base,difficulties});
+    songs.set(row.id,{...(existing??{id:row.id,comboCurve}),title:row.title,startTime,
+      characterIds:song.characterIds,singerType,rateTarget,difficulties});
   }
   return changed?{...reference,songs:[...songs.values()]}:reference;
 }

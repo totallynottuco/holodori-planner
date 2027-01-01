@@ -12,7 +12,7 @@ function topIndices(indices,limit,valueOf,tieBreak=()=>0) {
     .sort((a,b)=>b.value-a.value||tieBreak(a.index,b.index)).slice(0,limit).map(row=>row.index);
 }
 
-export async function optimizeReferenceBoards(responses,payload,{workerCount,runJob,runFallback,onProgress=()=>{},outputLimit=payload.options.topN}) {
+export async function optimizeReferenceBoards(responses,payload,{workerCount,runJob,runFallback,planMemo,onProgress=()=>{},outputLimit=payload.options.topN}) {
   const candidates=collectBoardFinalists(responses,payload.options);
   if(!candidates.length)return [];
   const {account,options,boardOpt}=payload;
@@ -42,6 +42,12 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     return {operation:'_hd_plan',payload:{account,options,team:team.order,leaderChar:team.leaderChar,
       outfitId,boardOpt:{...boardOpt,litePlan:lite}}};
   }
+  // Look up a plan only after its slot is assigned. A hit follows exactly
+  // the same completion path as a worker reply. Neighbor discovery always
+  // runs against the trial's actual roster and the latest exclusions.
+  function runPlan(request,dispatch){
+    return planMemo?planMemo.job(request,dispatch):dispatch();
+  }
   function results() {
     const hasPlans=plans.some(Boolean);
     return candidates.map((row,index)=>({row,plan:plans[index]}))
@@ -54,7 +60,8 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
     const indices=candidates.flatMap((row,index)=>row.source==='reserve'?[]:[index]);
     let done=0,total=indices.length+Math.min(fullLimit,indices.length);
     const plan=async(index,lite)=>{
-      try{keepPlan(index,(await runFallback(planRequest(index,lite)))?.plan,lite);}
+      const request=planRequest(index,lite);
+      try{keepPlan(index,(await runPlan(request,()=>runFallback(request)))?.plan,lite);}
       catch{/* The reference keeps any earlier successful plan. */}
       done++;
       onProgress(done,total,done/total,'Planning Boards');
@@ -119,7 +126,8 @@ export async function optimizeReferenceBoards(responses,payload,{workerCount,run
         operation:'_hd_neighbors',payload:{account,options,boardOpt,teams:[candidates[job.index].order],
           boards:[job.boards],exclude:job.exclude,perSeed:12},
       };
-      Promise.resolve().then(()=>runJob(slot,request)).then(
+      const send=()=>runJob(slot,request);
+      Promise.resolve().then(()=>job.kind==='plan'?runPlan(request,send):send()).then(
         response=>complete(slot,job,response),()=>failSlot(slot,job),
       ).catch(reject);
     }

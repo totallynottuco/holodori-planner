@@ -1,3 +1,6 @@
+import {prioritySearchCount,upgradeWorkerLimit,criticalSearchMemory} from './card-priority';
+import {priorityPickerState,priorityPool,priorityControls,priorityPicker} from './card-priority-picker';
+import {priorityResults} from './card-priority-results';
 import {formatNumber,parseNumber,formatDate,formatDateTime} from './regional-formats.js';
 import {clientSkillScoreRatio} from '../hololive/vendor/shared/live-skill-arithmetic';
 import {game,resourceImage} from './game';
@@ -26,7 +29,7 @@ import {teamCardFit} from './optimizer-card-fit';
 import {createTeamCardPreview} from './optimizer-card-fit-ui';
 import {previewSoundtrack,rememberPreviewSoundtrack} from './optimizer-preview-audio.js';
 import {createPreviewHitPlayback} from './optimizer-preview-hit-playback.js';
-import {loadChartHitEvents} from './optimizer-chart-hit-events.js';
+import {chartLane,chartWidth,loadChartHitEvents} from './optimizer-chart-hit-events.js';
 import {preloadPreviewHitSounds,previewHitSoundTypes} from './optimizer-preview-hit-sounds.js';
 import {loadChartArtwork,chartArtworkCrop,chartArtworkPoint,chartArtworkViewBox,chartArtworkWindows} from './optimizer-chart-artwork.js';
 import {activeGachaCurrencies,nextAcquisitionChoices,quoteCardAcquisitions} from './acquisition-exchanges.js';
@@ -38,6 +41,7 @@ export {prepareOptimizerWorkspace};
 
 const workers = new WeakMap();
 const searchWorkers = new WeakMap();
+const memoryChecks = new WeakMap();
 const lineupWorkers = new WeakMap();
 const placementOrigins = new WeakMap();
 const outfitSwipes = new WeakMap();
@@ -186,13 +190,13 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
     beforeUnmount(){clearInterval(this.timer);},
     render(){
       const {phase,fraction,elapsed,remaining}=this.sample;
-      const pct=formatNumber(fraction,{style:'percent'});
-        const eta=remaining!=null?'About '+clockText(remaining)+' left':fraction>=.9?'Finishing…':'Estimating…';
+      const pct=fraction>0&&fraction<.01?'<'+formatNumber(.01,{style:'percent'}):formatNumber(fraction,{style:'percent'});
+      const eta=remaining==null?'Estimating time left…':'Est. '+clockText(remaining)+' left';
       return h('div',{class:'holo-encore-search-progress'},[
         h('div',{class:'holo-encore-search-status text-sm text-gray-400'},[
           h('span',{role:'status',title:phase},phase),
           h('div',{class:'holo-encore-search-time'},[
-            h('span',{},clockText(elapsed)+' elapsed'),h('span',{},eta),
+            h('span',{},clockText(elapsed)+' elapsed'),h('span',{class:'holo-encore-search-eta'},eta),
             h('strong',{class:'holo-encore-search-percent','aria-hidden':'true'},pct),
           ]),
         ]),
@@ -487,6 +491,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       return {
         ...loadOptimizerPreferences(localStorage,this.profileKey||window.__seelieApp?.account||'main'),
         catalog:workspace?.catalog??null,optimizerSource:workspace?.source??null,ratingExtraSongs:[],updatedJackets:null,
+        ...priorityPickerState(),prioritySelection:'',priorityUndo:'',priorityCustom:false,
         picker:null,pickerVisible:false,query:'',previewLineup:null,outfitPreviewId:null,outfitDraftTraining:{},outfitMedia:{},outfitStageReady:false,searching:false,progress:null,result:null,error:'',
         searchFailure:null,lineupActivationComparison:null,resultCardFit:null,resultBoardGuide:null,
         previewTeam:null,reviewDetails:null,detailRequest:0,previewChartKey:'',previewPc:false,previewSection:null,
@@ -498,6 +503,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       };
     },
     computed:{
+      isPriority(){return this.mode==='next'&&this.nextMode==='priority';},
+      priorityCardIds(){return priorityPool(this);},
       previewCards(){return this.previewLineup?.cards??[];},
       previewCard(){return this.previewLineup?this.previewCards[this.previewLineup.position]:null;},
       useGpu(){return window.__seelieApp?.settings?.optimizer_use_gpu===true;},
@@ -508,7 +515,11 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         return this.profile?.account?.ownedCostumeIds??[];
       },
       savedLineup(){return this.savedLineups.find(row=>row.id===this.savedLineupId);},
-      missingLineupCards(){return this.savedLineup?this.savedLineup.cardIds.filter(id=>!this.ownedById.has(id)):[];},
+      missingLineupCards(){
+        const row=this.savedLineup;
+        if(!row)return [];
+        return [...new Set(row.priorityCard?[...row.cardIds,row.priorityCard.id]:row.cardIds)].filter(id=>!this.ownedById.has(id));
+      },
       canRecalculateLineup(){
         const pool=this.savedLineup?.cardAssumptions?.cardPool;
         return !!this.savedLineup&&(!!this.ownedCards.length||!!this.savedLineup.plannedCards||pool==='allCustom'||pool==='allMaxed');
@@ -610,7 +621,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       unitMode(){return this.objective==='unitScore';},
       activeLeaderId(){return this.ratingBatch?'':this.ratingMode?this.ratingCharacterId:this.leaderCharacterId;},
       allowLeaderLimit(){
-        return !this.ratingMode&&!this.activeLeaderId&&this.activeLeaderMode!=='fixed'&&
+        return !this.isPriority&&!this.ratingMode&&!this.activeLeaderId&&this.activeLeaderMode!=='fixed'&&
           (this.activeLeaderMode!=='holomem'||this.lockedCardIds.length>1);
       },
       leaderLimit(){return this.allowLeaderLimit?this.teamsPerLeader:0;},
@@ -768,14 +779,18 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       },
       needsChart(){return this.eventMode;},
       searchBlocker(){
-        const rosterReady = this.mode==='next' ? this.candidates.length>0 : this.candidateMembers.size>=5;
+        const rosterReady = this.mode==='next'&&!this.isPriority ? this.candidates.length>0 : this.candidateMembers.size>=5;
         if(!this.supportedObjectives.has(this.objective))return ['target','Choose an available objective.'];
         if(this.protectedBoardSetup?.error)return ['boards',this.protectedBoardSetup.error];
         if(this.boardBudget?.error)return ['boards',this.boardBudget.error];
         if(this.boardBudget?.quote&&!this.boardBudget.quote.fits)return ['boards','The starting Boards exceed the shared budget. Check the shortfall in Boards.'];
         if(this.mode!=='best'&&this.lockedCardIds.some(id=>!isTeamCardEligible(this.catalog?.cardDetails[id],this)))
           return ['lineup','Unlock the excluded cards or include their rarity.'];
-        if(this.mode==='next'&&!this.useOwned){
+        if(this.isPriority){
+          if(!this.priorityCardIds.length)return ['lineup','No eligible upgrades. Check the card pool, Bloom limits and filters.'];
+          if(this.priorityCardIds.every(id=>this.priorityExcluded.includes(id)))return ['lineup','All eligible cards are excluded. Restore a card to rank it.'];
+          if(!rosterReady)return ['lineup','Select five different Holomems for the starting roster.'];
+        }else if(this.mode==='next'&&!this.useOwned){
           const outfit=this.activeOutfitAssumption;
           const hasBloomUpgrade=this.nextBlooms&&this.candidates.some(id=>{
             const max=this.catalog.cardDetails[id]?.maxBloom??0;
@@ -859,6 +874,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       });
     },
     deactivated(){
+      this.priorityPickerOpen=false;
       if(this.previewLineup)this.previewLineup.visible=false;
       if(this.pickerVisible)this.closePicker();
     },
@@ -909,7 +925,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       },
       refreshOptimizerCatalog(){
         void this.refreshJackets();
-        if(this.searching||this.pickerVisible||this.previewLineup||this.catalogLoading){this.catalogRefreshPending=true;return;}
+        if(this.searching||this.pickerVisible||this.priorityPickerOpen||this.previewLineup||this.catalogLoading){this.catalogRefreshPending=true;return;}
         this.catalogRefreshPending=false;
         this.loadCatalog();
       },
@@ -991,6 +1007,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         this.searchBackend = null;
       },
       stopSearchWorkers(){
+        clearTimeout(memoryChecks.get(this));
+        memoryChecks.delete(this);
         for(const {worker,port} of searchWorkers.get(this)??[]){worker.terminate();port?.close();}
         searchWorkers.delete(this);
       },
@@ -1007,7 +1025,26 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           worker.postMessage(request,inputs);
         }catch{fail();}
       },
-      createSearchPorts(parallelTeams, gpuBoards=false){
+      monitorSearchMemory(worker,available){
+        // Keep the check outside the busy search worker so Cancel and the
+        // low-memory stop both release the entire pool, including its GPU jobs.
+        if(workers.get(this)!==worker||!this.searching)return false;
+        if(criticalSearchMemory(available)){
+          this.stopWorker();
+          this.error='Search stopped because Windows is low on memory. Close other apps and try again.';
+          return false;
+        }
+        if(available!=null){
+          const check=setTimeout(async()=>{
+            const free=await window.__holodoriDesktop.optimizerMemoryMiB();
+            // A completed search may already have reused its coordinator.
+            if(memoryChecks.get(this)===check)this.monitorSearchMemory(worker,free);
+          },2000);
+          memoryChecks.set(this,check);
+        }
+        return true;
+      },
+      createSearchPorts(parallelTeams,gpuBoards,input,available){
         const pool=[];
         const ports=[];
         searchWorkers.set(this,pool);
@@ -1015,7 +1052,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           const cores=Math.min(16,Math.max(1,(navigator.hardwareConcurrency||4)-1));
           const memory=navigator.deviceMemory;
           const capacity=memory===undefined?Math.min(8,cores):memory<=2?1:memory<=4?Math.min(2,cores):cores;
-          const maxWorkers=gpuBoards||!parallelTeams?4:capacity;
+          const maxWorkers=input.options.goal==='next'?upgradeWorkerLimit(input,capacity,available,navigator):
+            gpuBoards||!parallelTeams?4:capacity;
           const count=Math.min(maxWorkers,capacity,this.challengeMode?this.challengeStage.songIds.length:Infinity);
           for(let index=0;index<count;index++){
             const worker=new Worker(workerUrl,{type:'module'});
@@ -1037,8 +1075,14 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           return [];
         }
       },
+      setPriorityExcluded(ids){this.change('priorityExcluded',[...new Set(ids)]);},
+      setPriorityLimit(value){this.change('priorityLimit',value);},
       clearResult(){
-        if(this.searching)this.stopWorker();
+        this.prioritySelection='';
+        this.priorityUndo='';
+        this.priorityCustom=false;
+        // Release the search catalog and shared preview baselines with the results.
+        if(this.searching||this.result?.priority)this.stopWorker();
         this.result = null;
         this.ratingLeader=null;
         this.ratingChart=null;
@@ -1088,6 +1132,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         const previous=this[key];
         const previousEvent=key==='eventId'?this.event?.id:undefined;
         this[key] = value;
+        if(key==='priorityLimit'&&[5,10,20,0].includes(value))this.priorityCustom=false;
+        if(key==='nextMode'&&value==='teams'&&this.nextAcquisition==='custom')this.nextAcquisition='any';
         if(key==='boardMaxResets'&&value!==null)this.boardResetLimit=value;
         if(key==='mode' && value!=='holomem'){
           if(this.leaderMode==='holomem')this.leaderMode='auto';
@@ -1106,7 +1152,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         }
         if(['mode','pool','plannedPool','objective','rosterSource'].includes(key))this.reconcile();
         this.saveOptions();
-        if(key==='leaderPickerInvitedOnly'||key==='ratingInvitedOnly'||key==='ratingRowsLimit')return;
+        if(key==='priorityExcluded'||key==='priorityLimit'||key==='leaderPickerInvitedOnly'||key==='ratingInvitedOnly'||key==='ratingRowsLimit')return;
         this.inputsChanged();
       },
       saveOptions(){saveOptimizerPreferences(localStorage,this.profileId,this);},
@@ -1132,6 +1178,11 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       },
       openCardFit(team,slot,opener){
         if(!team.cardIds[slot])return;
+        if(team.priorityCard&&team.cardIds.length>5){
+          // An off-team acquisition in the materials list is not a sixth skill slot.
+          if(slot>=5)return;
+          team={...team,cardIds:team.cardIds.slice(0,5),lineup:team.lineup.slice(0,5)};
+        }
         const saved=this.picker==='saved-lineups'||this.picker==='saved-lineup'||this.planTeam?.saved;
         const index=saved?this.catalog.cardFit:this.resultCardFit??this.catalog.cardFit;
         // Keep the original slot for training and skill checks, even with holes in the editor.
@@ -1324,6 +1375,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         const charts=team.scoringCharts??(team.ratingSongs?.length?team.ratingSongs:group?[group]:setup.charts);
         const boards=setup.boardMode==='none'?{}:team.plan?.saves??team.boards??setup.boards;
         return {...setup,outfitAssumption:setup.outfitAssumption?.outfitId===team.outfitId?setup.outfitAssumption:undefined,
+          ...(team.priorityCard?{priorityCard:team.priorityCard}:{}),
           cardIds:team.cardIds,lineup:team.lineup,leaderChar:team.leaderChar,
           outfitId:team.outfitId??null,boards,boardRanks:team.plan?.ranks,charts:charts.map(({songId,difficulty})=>({songId,difficulty}))};
       },
@@ -1403,6 +1455,12 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       },
       openTeamPlan(team){
         window.__holodoriDesktop.flushEdits();
+        // Include an off-lineup outfit, Connect or Power-Up goal in the
+        // Planner preview only. The saved formation still has five slots.
+        const reward=team.priorityCard;
+        if(reward&&!team.cardIds.includes(reward.id)){
+          team={...team,cardIds:[...team.cardIds,reward.id],lineup:[...team.lineup,reward]};
+        }
         this.planTeam={profile:this.profileId,team,saved:this.picker==='saved-lineup'};
         this.planError='';
         this.openPicker('plan-team');
@@ -1620,14 +1678,33 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           boardBudget:boardOpt?clone(this.boardBudget):null,
            boards:boardMode==='none'?{}:boardPlanningBaseline(startingBoards,boardOpt)};
         this.progress=runClock(JSON.stringify([this.useGpu,this.mode,this.objective,pc,boardMode,
-          this.effectivePool,this.ratingMode&&this.ratingMerge,this.ratingBatch?this.ratingLeaderIds.length:0,
-          this.ratingScope==='quick'?this.ratingQuickCount:null,chart?.key,this.topN,this.lockedCardIds.length,this.leaderLimit]));
+          this.effectivePool,this.rosterSource,options.leaderMode,!!options.outfitId,options.excludeThreeStars,options.excludeFourStars,
+          this.ratingMode&&[this.ratingMerge,this.ratingDifficulty,this.ratingSongCount,this.ratingTeamsPerSong,
+            this.ratingBatch?this.ratingLeaderIds.length:0,this.ratingScope==='quick'?this.ratingQuickCount:null],
+          this.challengeMode&&this.challengeStage.id,chart?.key??[options.anyDiffMin,options.anyDiffMax,options.anyDiffTypes],
+          this.topN,this.lockedCardIds.length,this.leaderLimit,
+          this.isPriority&&[this.priorityDepth,this.priorityCardIds.length,this.priorityKind,this.priorityLimit]]),undefined,localStorage);
         this.searching = true;
+        // The full-width results area can be below both setup columns.
+        // Reveal the timer once, without moving focus away from Cancel.
+        this.$nextTick(async()=>{
+          // A window resize transitions the shell's scroll area. Use its
+          // final dimensions, and reselect the meter if live rows arrived.
+          const transitions=[];
+          for(let el=this.$refs.encoreResults;el;el=el.parentElement){
+            for(const animation of el.getAnimations()){
+              if(animation.transitionProperty)transitions.push(animation.finished);
+            }
+          }
+          if(transitions.length)await Promise.allSettled(transitions);
+          if(this.searching&&workers.get(this)===worker&&this.activeStep==='run')
+            this.$refs.encoreResults?.querySelector('.holo-encore-search-progress')?.scrollIntoView({block:'nearest',inline:'nearest'});
+        });
         // Next Unit Score starts with the exact same sharded search as Best team.
-        const parallelTeams=this.mode!=='next'||this.unitMode;
+        const parallelTeams=this.mode!=='next'||this.unitMode||this.isPriority;
         const useGpu=this.useGpu;
         const standaloneGpu=useGpu&&(!!boardOpt||this.challengeMode);
-        const nextAcquisition=this.mode==='next'&&this.nextAcquisition!=='any'?{
+        const nextAcquisition=this.mode==='next'&&['available','affordable'].includes(this.nextAcquisition)?{
           mode:this.nextAcquisition,at:Date.now(),balances:clone(this.gachaPoints),
         }:undefined;
         const message={type:'search',input:{
@@ -1650,25 +1727,30 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           powerUpPreset:this.powerUpPreset,
           lockedCardIds:this.mode==='best'?[]:[...this.lockedCardIds],leaderCharacterId:this.activeLeaderId || undefined,
           useBoards:this.effectiveBoards!=='none',boardOpt,resultLimit:this.topN,
+          ...(this.isPriority?{priority:{ids:[...this.priorityCardIds],kind:this.priorityKind,depth:this.priorityDepth,
+            limit:this.priorityLimit,region:leaderboardRegions[ratingPlacementRegion],excluded:[...this.priorityExcluded]}}:{}),
           ...(this.mode==='next' ? {nextDeck:[...this.lockedCardIds],nextEntry:{level:this.nextLevel,bloom:this.nextBloom},
             nextCount:this.nextCount,nextBlooms:this.nextBlooms,nextAcquisition} : {}),
         }};
         try{
-          const [source,standings]=await Promise.all([
+          const sharedGpu=useGpu&&this.ratingBatch&&this.ratingLeaderIds.length>1;
+          const monitorMemory=sharedGpu||message.input.options.goal==='next';
+          const [source,standings,available]=await Promise.all([
             window.__holodoriDesktop.optimizerCatalogSource(clone(this.optimizerSource)??null),
             ratingPlacementRegion?this.ratingPlacementSnapshot(ratingPlacementRegion,message.input.ratingLeaderIds):null,
+            monitorMemory?window.__holodoriDesktop.optimizerMemoryMiB?.():null,
           ]);
           if(workers.get(this)!==worker)return;
+          if(monitorMemory&&!this.monitorSearchMemory(worker,available))return;
           message.source=source;
           if(standings){
             this.resultContext.ratingPlacementStandings=standings;
-            if(message.input.ratingQuickLimit)message.input.ratingPlacementRows=Object.fromEntries(
+            if(message.input.ratingQuickLimit||this.isPriority)message.input.ratingPlacementRows=Object.fromEntries(
               message.input.ratingLeaderIds.filter(id=>standings[id]?.rows.length).map(id=>[id,standings[id].rows]));
           }
           if(nextAcquisition)nextAcquisition.catalog=message.source?.exchangeCatalog;
-          const sharedGpu=useGpu&&this.ratingBatch&&this.ratingLeaderIds.length>1;
           if(sharedGpu)message.gpuHost=true;
-          worker.postMessage(message,sharedGpu||useGpu&&!standaloneGpu?[]:this.createSearchPorts(parallelTeams,standaloneGpu));
+          worker.postMessage(message,sharedGpu||useGpu&&!standaloneGpu?[]:this.createSearchPorts(parallelTeams,standaloneGpu,message.input,available));
         }catch{
           if(workers.get(this)!==worker)return;
           this.stopWorker();
@@ -1803,12 +1885,12 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         ]):null,
       ];
       const nextCardAssumptions=()=>h('div',{class:'holo-lineup-next'},[
-        this.useOwned?h('div',{class:'holo-lineup-assumptions'},[
+        this.useOwned&&(!this.isPriority||this.priorityKind!=='bloom')?h('div',{class:'holo-lineup-assumptions'},[
           lineupRange('nextLevel','New card Level',1,80,{fallback:80,automatic:'Max'}),
           lineupRange('nextBloom','New card Bloom',0,5),
         ]):null,
-        number('nextCount','Upgrades per team',1,29),
-        h('div',{class:'holo-lineup-flags'},[
+        this.isPriority?null:number('nextCount','Upgrades per team',1,29),
+        this.isPriority?null:h('div',{class:'holo-lineup-flags'},[
           flag('nextBlooms','Include Bloom upgrades'),
         ]),
       ]);
@@ -2415,6 +2497,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
                     state.error='';state.message='';
                   };
                   const connectChoices=()=>Object.entries({...this.resultContext?.connectPool,...team.boardCards,
+                    ...(team.priorityCard?{[team.priorityCard.id]:team.priorityCard.bloom}:{}),
                     ...Object.fromEntries(team.cardIds.map((id,index)=>[id,team.lineup[index].bloom]))}).flatMap(([id,bloom])=>{
                     if(pinnedCards.has(id))return [];
                     const card=connectCard({cardId:id,potentialUpgradeCount:bloom},id);
@@ -2929,7 +3012,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
             const type=types[i];
             if(laneMode){
               if(type===5)continue;
-              const lane=(state.lanes[i]>>>4)-2,width=state.lanes[i]&15;
+              const lane=chartLane(state.lanes[i])-2,width=chartWidth(state.lanes[i]);
               const y=viewTime(seconds);
               eventMarks.set(type,(eventMarks.get(type)??'')+`M${(16+lane*17).toFixed(2)} ${y.toFixed(2)}h${Math.max(1,width*17-1)}`);
             }else eventMarks.set(type,(eventMarks.get(type)??'')+`M${viewX(seconds).toFixed(2)} 72v8`);
@@ -3277,7 +3360,10 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       const trainingTable = (rows,team) => h('table',{class:'holo-team-plan-table'},[
         h('thead',{},[h('tr',{},['Card','Level','SP','Bloom'].map(label=>h('th',{scope:'col',key:label},label)))]),
         h('tbody',{},rows.map((row,slot)=>h('tr',{key:row.id,'data-card-id':row.id},[
-          h('th',{scope:'row'},[fitButton(team,slot,[
+          h('th',{scope:'row'},[slot>=5?h('span',{class:'holo-team-plan-card'},[
+            image(cardThumbnail(row.id),null,28,28),h('span',{},[this.cardName(row.id),
+              h('small',{class:'text-purple-300'},'Card Priority'+(row.hidden?' · Hidden from materials':''))]),
+          ]):fitButton(team,slot,[
             image(cardThumbnail(row.id),null,28,28),
             h('span',{},[this.cardName(row.id),row.available&&(row.unowned||row.hidden)?
               h('small',{class:'text-gray-300'},[row.unowned?'Card needed':null,row.hidden?'Hidden from materials':null].filter(Boolean).join(' · ')):null]),
@@ -3366,6 +3452,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
             h('span',{class:'text-gray-300'},row.boardMode==='none'?'Boards ignored':'Saved Board setup'),
           ]),
           outfitAssumptionSummary(row.outfitAssumption),
+          row.priorityCard?caption('Card Priority · '+this.cardName(row.priorityCard.id)+' · Lv. '+row.priorityCard.level+' · Bloom '+row.priorityCard.bloom):null,
           h('ol',{class:'holo-team-lineup holo-saved-lineup-cards','aria-label':'Saved card order'},lineupCards(row)),
           this.snapshot?caption(`${reached} / 5 card targets reached · ${this.missingLineupCards.length?`${this.missingLineupCards.length} cards to acquire`:'All cards owned'}`):null,
           h('div',{class:'holo-team-options holo-saved-lineup-edit'},[
@@ -3812,10 +3899,14 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           ]),
         ])];
       };
+      const priorityUi={h,vnode,Dialog,Search,button,icon,image,cardThumbnail,cardRarityIcons,choices,caption,action,primary,disabled};
+      const priorityCount=this.isPriority?this.priorityCardIds.length:0;
+      const priorityFinalists=prioritySearchCount(priorityCount,this.priorityLimit);
       const panels={
         build:[
               choices('rosterSource','Card source',[['owned','Use Owned Cards'],['planned','Use Planned Cards']]),
               buildChoices(),
+              this.mode==='next'?choices('nextMode','Next upgrades',[['priority','Card Priority'],['teams','Team upgrades']]):null,
         ],
         target:[
               objectiveChoices(),
@@ -3893,17 +3984,19 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
                   caption(poolHints[this.effectivePool]),
                 ...(this.customPool?lineupAssumptions():[]),
                 this.mode==='next'?h('div',{class:'holo-lineup-next'},[
-                  h('span',{class:'holo-team-label font-semibold'},'Acquisition'),
-                  choices('nextAcquisition','Acquisition',nextAcquisitionChoices),
-                  details('Exchange balances',[h('div',{class:'holo-encore-inline-fields'},
+                  ...(this.isPriority?priorityControls(this,priorityUi):[
+                    h('span',{class:'holo-team-label font-semibold'},'Acquisition'),
+                    choices('nextAcquisition','Acquisition',nextAcquisitionChoices),
+                  ]),
+                  !this.isPriority||['available','affordable'].includes(this.nextAcquisition)?details('Exchange balances',[h('div',{class:'holo-encore-inline-fields'},
                     activeGachaCurrencies(this.eventClock,this.optimizerSource?.exchangeCatalog).map(([point,currency])=>{
                       const amount=this.gachaPoints[point];
                       return field(currency,h('input',{class:inputClass,type:'text',inputmode:'numeric','aria-label':currency,
                         value:amount==null?'':formatNumber(BigInt(amount)),placeholder:'Unknown',disabled,
                         onChange:event=>this.updateGachaBalance(point,event)}));
-                    })),this.gachaError?h('p',{class:'text-red-400',role:'alert'},this.gachaError):null]),
+                    })),this.gachaError?h('p',{class:'text-red-400',role:'alert'},this.gachaError):null]):null,
                 ]):null,
-                this.mode==='next'&&(this.effectivePool!=='allMaxed'||this.activeOutfitAssumption)?nextCardAssumptions():null,
+                this.mode==='next'&&(this.isPriority?this.useOwned&&this.priorityKind!=='bloom':this.effectivePool!=='allMaxed'||this.activeOutfitAssumption)?nextCardAssumptions():null,
               ]),
               this.mode==='best' ? null : h('div',{class:'holo-team-options'},[
                 searchChoice('cards','Lock cards',`Lock cards · ${this.lockedCardIds.length} / 5`,!this.candidates.length),
@@ -3929,7 +4022,15 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         run:[
               this.ratingMode?flag('ratingMerge','Use one team across songs'):null,
               h('div',{class:'holo-encore-run-fields'},[
-                !this.ratingMode||this.ratingMerge ? number('topN','Teams to show',1,25) : null,
+                this.isPriority?h('div',{class:'holo-team-field holo-priority-run'},[
+                  h('span',{class:'holo-team-label font-semibold'},'Cards to show'),
+                  choices('priorityLimit','Cards to show',[[5,'5'],[10,'10'],[20,'20'],[0,'All'],
+                    ...([0,5,10,20].includes(this.priorityLimit)?[]:[[this.priorityLimit,count(this.priorityLimit)]])]),
+                ]):!this.ratingMode||this.ratingMerge ? number('topN','Teams to show',1,25) : null,
+                this.isPriority&&this.boardOpt&&priorityFinalists<priorityCount?h('div',{class:'holo-team-field holo-priority-run'},[
+                  h('span',{class:'holo-team-label font-semibold'},'Board search'),
+                  choices('priorityDepth','Board search',[['quick','Quick'],['thorough','Thorough']]),
+                ]):null,
                 this.allowLeaderLimit?h('div',{class:'holo-team-field'},[
                   h('span',{class:'holo-team-label font-semibold'},'Teams per leader'),
                   choices('teamsPerLeader','Teams per leader',[[0,'Unlimited'],[1,'1'],[2,'2'],[3,'3']],
@@ -3940,20 +4041,23 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
                   choices('sortBy','Search sorting',[['avg','Average score'],['max','Max score']],
                     value=>value==='max'&&!chart&&!this.ratingMode&&!this.challengeMode,chart||this.ratingMode||this.challengeMode?this.sortBy:'avg','holo-encore-sort'),
                 ]):null,
-                this.ratingMode?number('ratingSongCount','Suggested songs',1,10):null,
-                this.ratingMode&&!this.ratingMerge?number('ratingTeamsPerSong','Teams per song',1,5):null,
+                this.ratingMode?number('ratingSongCount','Suggested songs',this.isPriority?3:1,10,this.isPriority?Math.max(3,this.ratingSongCount):this.ratingSongCount):null,
+                !this.isPriority&&this.ratingMode&&!this.ratingMerge?number('ratingTeamsPerSong','Teams per song',1,5):null,
               ]),
+              this.isPriority&&this.boardOpt&&priorityFinalists<priorityCount?caption(this.priorityDepth==='quick'?
+                'Screen current Boards and potential swaps, then optimize '+count(priorityFinalists)+' cards.':
+                'Optimize Boards separately for all '+count(priorityCount)+' cards.'):null,
         ],
       };
       const blocker=this.searchBlocker;
       const runAction=disabled?button('Cancel',this.stopWorker):
-        button(this.ratingBatch?'Rank leaders':'Find best teams',this.searchTeams,{class:primary,disabled:!this.canSearch});
+        button(this.isPriority?'Rank cards':this.ratingBatch?'Rank leaders':'Find best teams',this.searchTeams,{class:primary,disabled:!this.canSearch});
       const stepNotes={
-        build:modeTitle,
+        build:this.isPriority?'Card Priority':modeTitle,
         target:this.unitMode?objectiveTitle:`${objectiveTitle} · ${chartTitle}`,
         lineup:`${this.lockedCardIds.length&&this.mode!=='best'?`${this.lockedCardIds.length} locked · `:''}${poolTitle}`,
         boards:boardTitle,
-        run:disabled?'Searching':this.resultsChanged?'Setup changed':this.result?'Results ready':this.ratingMode&&!this.ratingMerge?
+        run:disabled?'Searching':this.resultsChanged?'Setup changed':this.result?'Results ready':this.isPriority?this.priorityLimit?'Top '+count(this.priorityLimit)+' cards':'All cards':this.ratingMode&&!this.ratingMerge?
           `${this.ratingSongCount} songs`:`${this.topN} teams`+(this.leaderLimit?` · ${this.leaderLimit} per leader`:''),
       };
       const workflow = h('div',{class:'holo-team-settings holo-encore-steps','aria-label':'Search setup'},steps.map(([id,label],index)=>{
@@ -3991,9 +4095,9 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
       const inputList = entries => h('dl',{class:'holo-encore-facts'},entries.filter(Boolean).map(([label,value])=>
         h('div',{key:label},[h('dt',{},label),h('dd',{},[value])])));
       const briefChoices=[
-        ['Build',modeTitle],this.unitMode?null:['Objective',objectiveTitle],['Lineup',stepNotes.lineup],
+        ['Build',stepNotes.build],this.unitMode?null:['Objective',objectiveTitle],['Lineup',stepNotes.lineup],
         this.mode==='next'&&this.nextAcquisition!=='any'?
-          ['Acquisition',nextAcquisitionChoices.find(([id])=>id===this.nextAcquisition)?.[1]]:null,
+          ['Acquisition',this.nextAcquisition==='custom'?(this.priorityThrough?'Through '+this.cardName(this.priorityThrough):'Custom pool'):nextAcquisitionChoices.find(([id])=>id===this.nextAcquisition)?.[1]]:null,
         ['Leader',leader?h('span',{class:'holo-encore-fact-person'},[portrait(leader.id,18),leader.name]):
           this.ratingBatch?`${count(this.ratingLeaderIds.length)} leaders`:this.ratingMode?'Not selected':
             this.leaderLimit?`Automatic · ${this.leaderLimit} per leader`:'Automatic'],['Boards',boardTitle],
@@ -4011,7 +4115,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
             (this.useGpu?'GPU enabled':'CPU')],
           this.result?.scoringModel?['Scoring model',this.result.scoringModel==='mobile'?'Mobile game model':
             this.result.scoringModel==='challenge-mobile'?'Mobile Challenge Live':
-            this.result.scoringModel==='mobile-per-note-estimate'?
+            this.result.scoringModel==='mobile-per-note-estimate'?this.result.priority?'Mobile per-note estimate':
               ('Mobile per-note estimate ('+count(this.result.results[0].rangeCoverage.perNote)+' of '+count(this.result.results[0].chartCount)+' charts)'):
             this.result.scoringModel==='steam'?'Steam game model':
             this.result.scoringModel==='game-pc-estimate'?'PC estimate':'Mobile reference estimate']:null,
@@ -4051,7 +4155,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           h('section',{ref:'encoreResults',tabindex:-1,class:'holo-team-results','aria-label':'Team search results'},this.result ? [
             h('div',{class:`holo-team-results-heading${batchRows?' holo-rating-results-head rounded bg-gray-800':''}`},[
               h('div',{class:'holo-rating-results-title'},[
-                h('h2',{class:'font-semibold'},quick?`Quick Top ${quick.limit}`:batchRows?'Holomem Rating leaderboard':unitUpgrades?'Best Unit Score upgrades':
+                h('h2',{class:'font-semibold'},this.result.priority?'Card Priority':quick?`Quick Top ${quick.limit}`:batchRows?'Holomem Rating leaderboard':unitUpgrades?'Best Unit Score upgrades':
                   resultObjective==='unitScore'?'Best Unit Score teams':
                   resultObjective==='holomemLb'?'Holomem Rating':resultMode==='next'?'Best next cards':'Your best teams'),
                 batchRows?h('p',{class:'text-xs text-gray-400',role:'status'},quick?quick.screened===null?`Screening ${count(this.result.leaderTotal)} leaders`:
@@ -4068,7 +4172,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
             ]),
             this.resultsChanged?h('p',{class:'text-xs text-gray-400',role:'status'},'These results use your previous search setup. Run again to apply changes.'):null,
             this.result.scoringModel==='game-pc-estimate'?caption('PC estimate · Verified scoring is incomplete for this setup.'):null,
-            !batchRows&&resultObjective==='holomemLb'?h('div',{class:'holo-rating-single-total text-xs text-gray-400',role:'status'},[
+            !this.result.priority&&!batchRows&&resultObjective==='holomemLb'?h('div',{class:'holo-rating-single-total text-xs text-gray-400',role:'status'},[
               `${count(this.result.ratingTotal)} ${this.result.byMax?'max rating':'rating'}`,
               placementBadge(singleRatingLeader,this.result.ratingTotal),
               this.ratingStandings[singleRatingLeader]?.rows.length?h('span',{},placementRegion):null,
@@ -4082,9 +4186,16 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
             ]):null,
             resultBaseline ?
               caption(`Current best · ${count(this.result.baseline)} ${unitUpgrades?'Unit Score':'estimated average song score'}`) : null,
+            this.result.priority?priorityResults(this,{h,button,icon,cardThumbnail,inputClass,
+              inspect:row=>[
+                ['available','affordable'].includes(this.resultContext?.nextAcquisition)?
+                  upgrades({upgrades:[{id:row.id,new:row.isNew,copies:1}]}):null,
+                ...(row.ratingGroups?.length?ratingGroups(row.ratingGroups):renderRows([row.team])),
+              ],
+            }):null,
             stageSongChoices(),...rows,
             ...(batchRows?[leaderboard()]:ratingGroups(this.result.ratingGroups??[])),
-            !batchRows&&!rows.length&&!this.result.ratingGroups?.length ? caption(resultMode==='next'&&this.resultContext?.nextAcquisition!=='any'?
+            !this.result.priority&&!batchRows&&!rows.length&&!this.result.ratingGroups?.length ? caption(resultMode==='next'&&this.resultContext?.nextAcquisition!=='any'?
               'No upgrade team matched this acquisition filter.':unitUpgrades&&resultBaseline?
                 'No upgrades improved your current best Unit Score.':'No supported team matched these options.') : null,
           ] : [h('div',{class:'holo-team-result-placeholder bg-gray-800 rounded'},[
@@ -4094,6 +4205,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
             this.activeStep!=='run'?button(disabled?'View search':'Go to Run',()=>this.goToStep('run',true)):null,
           ])]),
           ]),
+          priorityPicker(this,priorityUi),
           vnode(Dialog,{visible:this.pickerVisible,'onUpdate:visible':visible=>{if(!visible)this.closePicker();},
             onShow:this.focusPickerSearch,onAfterHide:this.finishPicker,
             inert:this.previewLineup?.visible?'':null,closeOnEscape:!this.previewLineup,

@@ -1,4 +1,4 @@
-import {createReferenceScoreContext,evaluateReferenceTeam,isReferenceRatingSong,referenceChartBatch,referenceComboAverage,referenceMobileEffectWarnings,withReferenceChart} from './reference-rating-math.js';
+import {createReferenceScoreContext,evaluateReferenceTeam,isReferenceRatingSong,referenceChartBatch,referenceComboAverage,referenceMobileEffectWarnings,referenceSongBonus,withReferenceChart} from './reference-rating-math.js';
 import {finalistOrders} from './finalist-orders.js';
 import {finishReviewedOrder} from './reviewed-mobile-search.js';
 import {finalLineupBoardPlan} from './final-lineup-board-plan.js';
@@ -339,32 +339,48 @@ export async function searchReferenceRating(data,payload,input,{solve,plan,refin
       orders:rotations(plan.after.order.map(id=>cards.get(id)))});
   }
   onProgress(1,work,seedShare,'Screening eligible charts');
-  // Resolve the account once per order for the full chart list. Retain the
-  // chart-first traversal below so tied difficulties keep the same priority.
-  const screenedOrders=new Map();
+  // Score the same five rotations with the finalist permutation engine. Each
+  // scorer is local to the trial, lineup and Board layout, including any pulls.
+  // Limit its resident chart formations even for leaders with many songs.
+  function scoreRotations(team,orders,keys,averageOnly){
+    if(!mobile.orders)return orders.map(order=>mobile.score({...team,order},keys,averageOnly));
+    const scores=orders.map(()=>[]);
+    for(let start=0;start<keys.length;start+=16){
+      const score=mobile.orders(team,keys.slice(start,start+16));
+      for(const [i,order] of orders.entries())scores[i].push(...score(order));
+    }
+    return scores;
+  }
   if(mobile){
     const keys=candidates.flatMap(({song,charts})=>charts.map(chart=>mobileKey(song,chart)));
-    for(const {row,orders} of screeningTeams)for(const order of orders){
-      const team={...row,...(!nextMode&&{plan:undefined}),order:order.map(card=>card.id)};
-      screenedOrders.set(order,mobile.score(team,keys,!byMax));
+    for(const team of screeningTeams){
+      const seed=nextMode?team.row:{...team.row,plan:undefined};
+      team.mobileScores=scoreRotations(seed,team.orders.map(order=>order.map(card=>card.id)),keys,!byMax);
     }
   }
   let chartIndex=0;
   for(const candidate of candidates){
+    let winningContext;
     for(const chart of candidate.charts){
-      for(const {row,context,orders} of screeningTeams){
-        const chartContext = withReferenceChart(context,candidate.song,chart);
-        for(const order of orders){
-          const evaluated = evaluateReferenceTeam(chartContext,order,row.outfitId,leader);
-          const value=mobile?screenedOrders.get(order)[chartIndex][mobileMetric]:evaluated[scoreKey];
+      for(const {row,context,orders,mobileScores} of screeningTeams){
+        const chartContext = mobile?null:withReferenceChart(context,candidate.song,chart);
+        for(const [i,order] of orders.entries()){
+          const value=mobile?mobileScores[i][chartIndex][mobileMetric]:
+            evaluateReferenceTeam(chartContext,order,row.outfitId,leader)[scoreKey];
           if(value>candidate.referenceScore){
             candidate.referenceScore=value;
-            candidate.songBonus=evaluated.breakdown.songBonus;
+            winningContext=context;
             candidate.chart=chart;
           }
         }
       }
       chartIndex++;
+    }
+    // Board headroom depends only on the winning layout's song triggers and
+    // leader. Replaying an entire reference timeline cannot affect this bonus.
+    if(winningContext){
+      const view=withReferenceChart(winningContext,candidate.song,candidate.chart);
+      candidate.songBonus=referenceSongBonus(view,view.songEffects,leader);
     }
   }
   const screened = [];
@@ -534,8 +550,9 @@ export async function searchReferenceRating(data,payload,input,{solve,plan,refin
     const indices=charts.map((_,i)=>i);
     const maxima=new Map(charts.map(chart=>[chart.type,0]));
     let best=row,challenge;
-    for(const order of orders){
-      const scores=mobile?mobile.score({...row,order:order.map(card=>card.id)},keys,false):
+    const rotations=mobile&&scoreRotations(row,orders.map(order=>order.map(card=>card.id)),keys,false);
+    for(const [position,order] of orders.entries()){
+      const scores=mobile?rotations[position]:
         batch(indices,order,outfitId,leader,undefined,false);
       for(const i of indices){
         const chart=charts[i],result=mobile?{reviewedScore:scores[i]}:scores[i];

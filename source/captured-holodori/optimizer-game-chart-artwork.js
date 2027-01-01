@@ -1,4 +1,5 @@
 import {chartArtworkMeasurePoint,chartMeasure} from './optimizer-chart-artwork.js';
+import {chartLane,chartWidth} from './optimizer-chart-hit-events.js';
 
 const styles={
   hit:['#9fc6ff','#4378e4'],
@@ -62,8 +63,8 @@ export function renderGameChartArtwork(chart){
   for(let i=0;i<times.length;i++){
     const type=types[i];
     if(type===5)continue;
-    const lane=lanes[i]>>>4,width=lanes[i]&15;
-    if(lane<2||width<1||lane+width>nLanes+2)continue;
+    const lane=chartLane(lanes[i]),width=chartWidth(lanes[i]);
+    if(lane<2||width<=0||lane+width>nLanes+2)continue;
     const point=chartArtworkMeasurePoint(layout,chartMeasure(layout,times[i]/1e6));
     const x=point.x+(lane-2)*laneWidth+1,noteWidth=width*laneWidth-2;
     const isFlick=type===2||type===7;

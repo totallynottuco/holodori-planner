@@ -39,11 +39,32 @@ type Team = {
 const decimal = ({ numerator, denominator }: { numerator: string; denominator: string }) =>
   Number(BigInt(numerator) * 1000n / BigInt(denominator)) / 1000;
 
+// Signed chart geometry belongs to the immutable pack. Do not decode and
+// validate every note again when a trial changes only the account.
+const decodedPacks = new WeakMap<object, { notes: TimelineNoteCache, charts: Map<string, OptimizerDecodedChart> }>();
+
+type Total = {
+  low: number; high: number; average: number; maximum: number; overallPower: number;
+  estimatedModifiers?: string[]; activationComparison: ReturnType<typeof formationActivationRates> | null; chartCount?: number;
+};
+type RangeSnapshot = {
+  signature: string; nextLayout: number;
+  layouts: Map<string, number>; scores: Map<string, Total>; orders: Map<string, Map<string, Total>>;
+};
+type RangeMemo = Omit<RangeSnapshot, 'signature'> & {
+  options: string; links?: ConnectLinks; connects?: SearchConnects; cards: CardRarity[];
+};
+const rangeMemos = new WeakMap<object, RangeMemo>();
+function remember<T>(cache: Map<string, T>, key: string, value: T, limit: number) {
+  if (cache.size >= limit) cache.delete(cache.keys().next().value!);
+  cache.set(key, value);
+}
+
 /** Score each exact order, outfit and Board scenario using the recovered Mobile routines. */
 export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil: number | undefined,
   selectedCharts: SelectedChart[], source?: MobileScoringSource, cards: CardRarity[] = progressionManifest.cards,
   connectCards?: ConnectLinks, connects?: SearchConnects) {
-  const { pack, data, denominators, account: reviewedAccount } = await loadOptimizerResources(source);
+  const { pack, data, denominators, account: reviewedAccount, releaseId } = await loadOptimizerResources(source);
   const connectLevel2BloomByGroup = Object.fromEntries(Object.entries(data.bloomEffects).map(([id, rows]) => {
     const upgrades = rows.filter(row => row.type === 'SKILL_TREE_CONNECT_EFFECT_LEVEL_UP');
     if (upgrades.length > 1 || upgrades.some(row => row.value !== 2)) throw Error(`Unsupported Connect upgrade in ${id}`);
@@ -58,9 +79,46 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     const row = pack.rowsByKey.get(key);
     return !row || row[2] !== level || row[5] !== notes || !denominators.get(key);
   })) return null;
-  const charts = selectedCharts.map(({ key }) => decodeOptimizerChart(pack, key, options.pc ? 'pc' : 'mobile'));
+  let decoded = decodedPacks.get(pack);
+  if (!decoded) decodedPacks.set(pack, decoded = { notes: new TimelineNoteCache(), charts: new Map() });
+  const noteCache = decoded.notes;
+  const charts = selectedCharts.map(({ key }) => {
+    const id = (options.pc ? 'pc:' : 'mobile:') + key;
+    let chart = decoded.charts.get(id);
+    if (!chart) decoded.charts.set(id, chart = decodeOptimizerChart(pack, key, options.pc ? 'pc' : 'mobile'));
+    return chart;
+  });
   const chartsByKey = new Map(charts.map(chart => [chart.key, chart]));
-  const noteCache = new TimelineNoteCache();
+  // Per-worker, bounded reuse across single-card trials. The score entry is
+  // specific to the ordered chart range, both catalogs and the full formation.
+  function rangeMemo() {
+    if (!reviewedAccount || options.scoringMode !== 'generic' || charts.length < 2) return;
+    const key = JSON.stringify([options.pc, options.memories, memoryPermil, charts.map(chart => chart.key)]);
+    let memo = rangeMemos.get(pack);
+    if (!memo || memo.options !== key || memo.cards !== cards || memo.links !== connectCards || memo.connects !== connects)
+      rangeMemos.set(pack, memo = { options: key, links: connectCards, connects, cards,
+        nextLayout: 0, layouts: new Map(), scores: new Map(), orders: new Map() });
+    return memo;
+  }
+  const memo = rangeMemo();
+  // The coordinator can transfer its baseline once. Do not send decoded
+  // notes, the roster or the static catalog to every helper with each trial.
+  function signature(state: RangeMemo) {
+    return JSON.stringify([state.options, releaseId ?? 'bundled', pack.index.metadata.integrity,
+      cards.map(card => [card.id,card.rarity]), connectCards, connects]);
+  }
+  function snapshotRange(): RangeSnapshot | undefined {
+    if (memo) return { signature: signature(memo), nextLayout: memo.nextLayout,
+      layouts: new Map(memo.layouts), scores: new Map(memo.scores), orders: new Map(memo.orders) };
+  }
+  function seedRange(seed?: RangeSnapshot) {
+    if (!memo || !seed || memo.nextLayout || seed.signature !== signature(memo)) return false;
+    memo.nextLayout = seed.nextLayout;
+    memo.layouts = new Map(seed.layouts);
+    memo.scores = new Map(seed.scores);
+    memo.orders = new Map(seed.orders);
+    return true;
+  }
   const cardRarities = new Map(cards.map(card => [card.id, card]));
   function cardState(id: string, entry: Entry) {
     const state = createDefaultCardState(id, id);
@@ -173,6 +231,31 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     return profile;
   }
 
+  // Other cards influence a score only via the roster bonus and Board
+  // Connects. Require an explicit bonus, and include even off-team Connects.
+  function teamKey(team: Team, profile: ReturnType<typeof profileFor>, composition = false) {
+    const bonus = team.powerUpOverride ?? observed.upgradePermyriad;
+    if (!memo || !Number.isFinite(bonus)) return;
+    const layout = JSON.stringify(Object.values(profile.account.boards).map(board => [
+      board.characterId, board.characterLevel, board.unlockedNodeIds,
+      Object.entries(board.connectAssignments).map(([slot, id]) => {
+        // The solver still validates and saves each actual card. A scoring
+        // hit only needs the same footprint and exact post-Bloom boost.
+        const effect = id && resolveBoardConnectEffect(id, profile.cards[id]?.bloomStage ?? 0);
+        return effect ? [slot, effect.extentGroupId, effect.effectPermilUp] : [slot, id];
+      }),
+    ]));
+    let layoutId = memo.layouts.get(layout);
+    if (layoutId === undefined) layoutId = memo.nextLayout++;
+    else memo.layouts.delete(layout);
+    remember(memo.layouts, layout, layoutId, 192);
+    const lineup = composition ? team.order.slice().sort() : team.order;
+    return JSON.stringify([layoutId, bonus, team.leaderChar, team.outfitId, lineup.map(id => {
+      const state = profile.cards[id];
+      return [id, state.level, state.bloomStage, state.trainingStage];
+    })]);
+  }
+
   function timelineFor(team: Team, profile: ReturnType<typeof profileFor>, chart: OptimizerDecodedChart) {
     const bonuses=team.powerUpOverride===undefined?observed:{...observed,upgradePermyriad:team.powerUpOverride};
     return resolveChartTimeline(profile, {
@@ -226,13 +309,79 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     return chart;
   }
 
-  // The lifetime of this scorer is one finalist's 120 permutations. Never
-  // share it between different layouts, outfits, progression or acquisitions.
-  function orderScorer(seed: Team, keys: string[]) {
-    const profile = profileFor(seed);
+  // Parameter evaluation reads song identity only through Board song
+  // conditions and MUSIC_CHARACTER branches. Classify those predicates once
+  // per setup. Timing, coefficient, note weights and LIFE remain chart-local.
+  function songGroups(seed: Team, profile: ReturnType<typeof profileFor>) {
+    if (charts.length < 8) return (chart: OptimizerDecodedChart) => chart.music_id;
+    type Song = (typeof data.songs)[string];
+    const conditions = new Map<string, (song: Song) => boolean | null>();
+    const skill = (definition: (typeof data.passiveSkills)[string] | undefined) => {
+      for (const level of definition?.levels ?? []) for (const branch of level.branches) {
+        const id = branch.triggerGroupId;
+        if (!id) continue;
+        for (const trigger of data.triggers[id] ?? []) if (trigger.type === 'MUSIC_CHARACTER') {
+          conditions.set(JSON.stringify(trigger.characterIds),
+            song => song.characterIds.some(member => trigger.characterIds.includes(member)));
+        }
+      }
+    };
+    const outfit = accountCostumesById.get(seed.outfitId);
+    if (outfit?.leaderSkillId) skill(data.leaderSkills[outfit.leaderSkillId]);
+    for (const id of seed.order) {
+      const card = data.cards[id];
+      if (!card) throw Error(`Missing scoring metadata for lineup card ${id}`);
+      skill(data.activeSkills[card.activeSkillId]);
+      skill(data.specialSkills[card.specialSkillId]);
+      skill(data.passiveSkills[card.passiveSkillId]);
+    }
+    const blooms = profile.cards === base.cards ? scoringOptions.roster.blooms :
+      new Map(Object.values(profile.cards).map(card => [card.cardId, card.bloomStage]));
+    for (const board of Object.values(profile.account.boards)) {
+      for (const { effect } of scoringOptions.boardEffects(board, blooms)) {
+        if (effect.liveActiveSkillId) skill(data.activeSkills[effect.liveActiveSkillId]);
+        if (effect.passiveCondition) conditions.set(JSON.stringify([board.characterId, effect.passiveCondition]),
+          song => boardSongCondition(effect, board.characterId, song, data));
+      }
+    }
+    const groups = new Map<string, string>();
+    return ({ music_id: id }: OptimizerDecodedChart) => {
+      const hit = groups.get(id);
+      if (hit !== undefined) return hit;
+      const song = data.songs[id];
+      if (!song) throw Error(`Unknown song ${id}`);
+      let key = song.singerType === 'all' && !song.characterIds.length ? '?' : '';
+      for (const test of conditions.values()) {
+        const result = test(song);
+        key += result === null ? '?' : result ? '1' : '0';
+      }
+      groups.set(id, key);
+      return key;
+    };
+  }
+
+  function forSong(formation: TeamParameterReport, id: string): TeamParameterReport {
+    return formation.selection.songId === id ? formation : {
+      ...formation, selection: { ...formation.selection, songId: id }, song: data.songs[id],
+    };
+  }
+
+  function formationReader(team: Team, profile: ReturnType<typeof profileFor>) {
+    const group = songGroups(team, profile), formations = new Map<string, TeamParameterReport>();
+    return (chart: OptimizerDecodedChart) => {
+      const key = group(chart);
+      let result = formations.get(key);
+      if (!result) formations.set(key, result = formationFor(team, profile, chart));
+      return forSong(result, chart.music_id);
+    };
+  }
+
+  // The lifetime of a formation is one finalist's 120 permutations on
+  // identical song conditions. Each chart gets its own compiled timeline.
+  function prepareOrders(seed: Team, profile: ReturnType<typeof profileFor>) {
     const bits = new Map(seed.order.map((id, index) => [id, 1 << index]));
-    const perChart = keys.map(key => {
-      const chart = requireChart(key);
+    const group = songGroups(seed, profile);
+    function build(chart: OptimizerDecodedChart) {
       const cutoffs: { mask: number; take: number }[] = [];
       const initial = formationFor(seed, profile, chart, (ids, take) => {
         const mask = ids.reduce((m, id) => m | bits.get(id)!, 0);
@@ -255,7 +404,6 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
         return key;
       }
       const formations = new Map<string, TeamParameterReport>([[recipients(seed.order), initial]]);
-      const cache = createOrderScoreCache();
       // Only SP timing changes within a recipient set. Identical SP effects
       // in exchanged slots have identical windows, including conditional gates.
       const groups = new Map<string, number>();
@@ -265,6 +413,15 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
         if (!groups.has(key)) groups.set(key, groups.size + 1);
         return [skill.ownerId, groups.get(key)!] as const;
       }));
+      return { recipients, formations, special };
+    }
+    const models = new Map<string, ReturnType<typeof build>>();
+    function scoreOrder(chart: OptimizerDecodedChart) {
+      const id = group(chart);
+      let model = models.get(id);
+      if (!model) models.set(id, model = build(chart));
+      const { recipients, formations, special } = model;
+      const cache = createOrderScoreCache(), byRecipient = new Map<string, TeamParameterReport>();
       const results = new Map<string, ReturnType<typeof scoreChart>>();
       return (order: string[]) => {
         const selected = recipients(order);
@@ -275,19 +432,29 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
         const cached = results.get(signature);
         if (cached) return cached;
         const team = { ...seed, order };
-        let formation = formations.get(selected);
+        let formation = byRecipient.get(selected);
         if (!formation) {
-          formation = formationFor(team, profile, chart);
-          formations.set(selected, formation);
+          let candidate = formations.get(selected);
+          if (!candidate) formations.set(selected, candidate = formationFor(team, profile, chart));
+          byRecipient.set(selected, formation = forSong(candidate, chart.music_id));
         }
         const score = scoreChart(team, profile, chart, false, false, formation, cache);
         results.set(signature, score);
         return score;
       };
-    });
-    return withAccount((order: string[]) => {
+    }
+    function validate(order: string[]) {
       if (order.length !== 5 || new Set(order).size !== 5 || order.some(id => !bits.has(id)))
         throw Error('Invalid slot permutation for this lineup.');
+    }
+    return { scoreOrder, validate };
+  }
+
+  function orderScorer(seed: Team, keys: string[]) {
+    const { scoreOrder, validate } = prepareOrders(seed, profileFor(seed));
+    const perChart = keys.map(key => scoreOrder(requireChart(key)));
+    return withAccount((order: string[]) => {
+      validate(order);
       return perChart.map(score => score(order));
     });
   }
@@ -317,16 +484,34 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
   }
 
   return {
+    snapshotRange, seedRange,
     orderScorer: withAccount(orderScorer),
     // Run Any Song chart-first so only one chart's compiled formations
     // need to stay resident, even across a full catalog of difficulties.
     scoreOrders: withAccount((seed: Team, orders: string[][]) => {
+      const profile = profileFor(seed);
+      const { scoreOrder, validate } = prepareOrders(seed, profile);
+      orders.forEach(validate);
+      // Any seed order can reach the same 120 permutations. Keep the
+      // resulting totals indexed by exact slot order within that composition.
+      const key = teamKey(seed, profile, true);
+      const exactKey = key && key + JSON.stringify(seed.order);
+      const hit = key && (memo?.orders.get(key) ?? memo?.orders.get(exactKey!));
+      if (hit && orders.every(order => hit.has(JSON.stringify(order)))) {
+        return new Map(orders.map(order => [order, structuredClone(hit.get(JSON.stringify(order))!)]));
+      }
       const totals = orders.map(accumulator);
       for (const chart of charts) {
-        const score = orderScorer(seed, [chart.key]);
-        for (let i = 0; i < orders.length; i++) totals[i].add(score(orders[i])[0]);
+        const score = scoreOrder(chart);
+        for (let i = 0; i < orders.length; i++) totals[i].add(score(orders[i]));
       }
-      return new Map(orders.map((order, i) => [order, totals[i].result()]));
+      const result = new Map(orders.map((order, i) => [order, totals[i].result()]));
+      // Multiple modifier labels can depend on the seed's discovery order.
+      if (memo && key && orders.length <= 120) {
+        const cacheKey = [...result.values()].some(row => (row.estimatedModifiers?.length ?? 0) > 1) ? exactKey! : key;
+        remember(memo.orders, cacheKey, new Map(orders.map(order => [JSON.stringify(order), structuredClone(result.get(order)!)])), 64);
+      }
+      return result;
     }),
     startingBoardIssue: withAccount(startingBoardIssue),
     previewSimulation: withAccount((team: Team, key: string) => {
@@ -370,15 +555,25 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     }),
     scoreCharts: withAccount((team: Team, keys: string[], averageOnly: boolean = false, compareRates: boolean = false) => {
       const profile = profileFor(team);
-      return keys.map(key => scoreChart(team, profile, requireChart(key), averageOnly, compareRates));
+      const formation = keys.length > 1 ? formationReader(team, profile) : undefined;
+      return keys.map(key => {
+        const chart = requireChart(key);
+        return scoreChart(team, profile, chart, averageOnly, compareRates, formation?.(chart));
+      });
     }),
     score: withAccount((team: Team, compareRates: boolean = false) => {
       const profile = profileFor(team);
+      const key = teamKey(team, profile);
+      const hit = key && memo?.scores.get(key);
+      if (hit) return structuredClone(hit);
       const total = accumulator();
+      const formation = charts.length > 1 ? formationReader(team, profile) : undefined;
       for (const chart of charts) {
-        total.add(scoreChart(team, profile, chart, false, compareRates && charts.length === 1));
+        total.add(scoreChart(team, profile, chart, false, compareRates && charts.length === 1, formation?.(chart)));
       }
-      return total.result();
+      const result = total.result();
+      if (memo && key) remember(memo.scores, key, structuredClone(result), 3072);
+      return result;
     }),
     details: withAccount((team: Team, key?: string) => {
       if (options.scoringMode !== 'chart') return null;

@@ -1,3 +1,4 @@
+import {createTimelineMemo} from './reference-timeline-cache.js';
 import {boardPlanningBaseline,preservesBoardProtection} from './board-protection';
 import {compareEffort} from './board-refinement-budget';
 import {refineSingerBoards} from './singer-board-refinement';
@@ -11,6 +12,7 @@ import {createReferenceScoreContext,evaluateReferenceTeam,referenceChartMatcher,
   referenceMobileEffectWarnings,referenceRangeCharts,referenceBoardSongMatches,referenceSongBonus} from './reference-rating-math';
 import {averageChartRows,boardRangeCharts} from './mobile-chart-average';
 import {evaluateUnitScore} from './unit-score-search';
+import {boardTrialData} from './unit-score-board-search';
 
 const noChanges={changes:[],resetCount:0};
 const primary=options=>options.sortBy==='max'?'maxScore':'score';
@@ -23,19 +25,6 @@ export function rangeBoardKey(ctx,order,leader,songs){
     return [referenceSongBonus(ctx,effects,leader),effects.filter(e=>e.kind!=='songBonus')];
   });
   return JSON.stringify([ctx.globalBoard,ctx.boardLeader.get(leader),order.map(c=>ctx.board.get(c.characterId)),conditions]);
-}
-
-// Share decoded, unchanged Boards between trials, never between different
-// rosters. A projected Bloom can change the same card's Connect footprint.
-function layoutData(data){
-  const cache=new WeakMap();
-  return {...data,boardOwners:Object.keys(data.boards),boardEffects(owner,save,roster,rank,read){
-    const previous=save&&cache.get(save);
-    if(previous?.owner===owner)return previous.effects;
-    const effects=[read('always'),read('leader'),read('song')];
-    if(save)cache.set(save,{owner,effects});
-    return effects;
-  }};
 }
 
 function initialPlan(row,account,opt,data){
@@ -98,6 +87,9 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
     });
   }
   const match=charts?.length?referenceChartMatcher(data,charts):null;
+  // Most material trades change power, not the skill timeline. Reuse its
+  // exact windows across those trials, scoped to this one finalist group.
+  const timelines=match?createTimelineMemo(1024):undefined;
   const indices=charts?.map((_,i)=>i);
   const key=primary(options),other=key==='score'?'maxScore':'score';
   const songs=charts?.length?[...new Set(charts.map(c=>c.song))]:data.songs.filter(s=>s.id===options.songId);
@@ -111,7 +103,7 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
     if(!original?.ranks||!original.saves||!original.changes)return row;
     const owned=finalistRoster(payload,row,cards);
     const roster={...options.boardConnectEntries,...owned};
-    const local=layoutData(data);
+    const local=boardTrialData(data);
     const {leaderChar,outfitId}=row;
     let base;
     // A funded layout can be evaluated, completed, trimmed and replayed.
@@ -131,7 +123,7 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
       let result;
       if(unit)result=evaluateUnitScore(ctx,order,outfitId,leaderChar);
       else if(match){
-        const scores=match.batch(ctx)(indices,order,outfitId,leaderChar);
+        const scores=match.batch(ctx)(indices,order,outfitId,leaderChar,undefined,timelines);
         if(merged){
           const ordered=scores.map((score,i)=>({i,score})).sort((a,b)=>compareSongResults(a.score,b.score,options));
           const ratingSongs=ordered.map(({i,score})=>({songId:charts[i].song.id,difficulty:charts[i].chart.type,

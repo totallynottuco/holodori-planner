@@ -33,11 +33,6 @@ function walkBoard({root,neighbors},purchased,dreamRank) {
   return {active,queue};
 }
 
-function boardGraph(nodes,save,dreamRank) {
-  const geometry=geometryFor(nodes,dreamRank);
-  return {...geometry,...walkBoard(geometry,new Set(save.nodes),dreamRank)};
-}
-
 export function boardState(nodes,save,dreamRank) {
   const geometry=geometryFor(nodes,dreamRank);
   // Reachability depends on purchases, not socket assignments. Some editors
@@ -147,8 +142,19 @@ function pathCosts(path) {
   return {points:sum(path,node=>node.pts),materials};
 }
 
-function moveValue(move) {
-  return move.priority/(1+move.points+sum(Object.values(move.materials),value=>value)/20);
+// A trial changes at most a few immutable Boards. Reuse the decoded effects
+// only within this formation, where rank and all Connect strengths are fixed.
+export function boardTrialData(data){
+  const cache=new WeakMap();
+  const boardOwners=Object.keys(data.boards);
+  const boardOwnerIndices=new Map(boardOwners.map((id,index)=>[id,index]));
+  return {...data,boardOwners,boardOwnerIndices,boardEffects(owner,save,roster,rank,read){
+    const previous=save&&cache.get(save);
+    if(previous?.owner===owner)return previous.effects;
+    const effects=[read('always'),read('leader'),read('song')];
+    if(save)cache.set(save,{owner,effects});
+    return effects;
+  }};
 }
 
 export function improveUnitScoreBoards(data,payload,team) {
@@ -160,12 +166,51 @@ export function improveUnitScoreBoards(data,payload,team) {
   if(boardOpt.allInvited)for(const id of Object.keys(data.boards))ranks[id]??=1;
   if(boardOpt.maxBoardPoints)for(const id of Object.keys(ranks))ranks[id]=data.boardPointLadder.length-1;
   const allowed=new Set(boardOpt.branches);
-  const owners=Object.keys(ranks).filter(id=>data.boards[id]);
+  const owners=Object.keys(ranks).filter(id=>data.boards[id]).map(owner=>({
+    owner,budget:boardPointsAtRank(data.boardPointLadder,ranks[owner]),
+    sockets:new WeakMap(),
+  }));
   let saves=boardOpt.ignoreExisting?{}:account.boards;
   let current=team;
-  const starting=saves,bought={};
+  const starting=saves,bought={},empty={nodes:[],cards:{}};
+  const local=boardTrialData(data);
+  let base=unitScoreContext(local,payload,saves,ranks);
   const connectRoster={...payload.options.boardConnectEntries,...account.owned};
-  const ownedConnects=Object.keys(connectRoster).filter(id=>connectRoster[id]?.owned&&data.connects[id]);
+  const ownedConnects=[],patterns=new Map();
+  for(const [cardId,entry] of Object.entries(connectRoster)){
+    const card=data.connects[cardId];
+    if(!entry?.owned||!card)continue;
+    const strength=card.levels[card.level2Bloom&&entry.bloom>=card.level2Bloom?1:0]?.permil;
+    if(!strength)continue;
+    const key=strength+':'+card.extent.join('|');
+    if(!patterns.has(key))patterns.set(key,{strength,offsets:card.extent.map(([x,y])=>position(x,y))});
+    ownedConnects.push({cardId,pattern:patterns.get(key)});
+  }
+  // Coverage only changes on a node purchase. Keep every physical card in
+  // roster order and recheck where it is placed after every successful move.
+  function coverage({owner,sockets},{active,queue},node){
+    let slots=sockets.get(active);
+    if(!slots)sockets.set(active,slots=new Map());
+    if(slots.has(node))return slots.get(node);
+    const cells=new Map(),weights=new Map(),moves=[];
+    for(const other of queue)if(affectsTeam(other,owner,order,team.leaderChar))
+      cells.set(position(other.x-node.x,other.y-node.y),other);
+    if(cells.size){
+      for(const pattern of patterns.values()){
+        const affected=pattern.offsets.map(key=>cells.get(key)).filter(Boolean);
+        if(!affected.length)continue;
+        const key=pattern.strength+':'+affected.map(other=>other.id).sort().join(',');
+        const value=pattern.strength*sum(affected,other=>other.value*(skillKinds.has(other.kind)?8:1))/1000;
+        weights.set(pattern,{key,value});
+      }
+      for(const {cardId,pattern} of ownedConnects){
+        const effect=weights.get(pattern);
+        if(effect)moves.push({cardId,...effect});
+      }
+    }
+    slots.set(node,moves);
+    return moves;
+  }
   function affordable(materials) {
     return boardOpt.infiniteMaterials||Object.entries(materials).every(([id,cost])=>
       (bought[id]??0)+cost<=(boardOpt.materials[id]??0));
@@ -177,31 +222,23 @@ export function improveUnitScoreBoards(data,payload,team) {
     const candidates=[];
     const placed=new Map(Object.entries(saves).flatMap(([owner,board])=>
       Object.entries(board.cards).map(([socket,id])=>[id,{owner,socket}])));
-    for(const owner of owners){
-      const save=saves[owner]??{nodes:[],cards:{}};
-      const graph=boardGraph(data.boards[owner],save,account.dreamRank);
-      if(save.nodes.some(id=>!graph.byId.has(id)))continue;
-      const budget=boardPointsAtRank(data.boardPointLadder,ranks[owner]);
-      const spent=sum(save.nodes,id=>graph.byId.get(id).pts);
+    for(const info of owners){
+      const {owner,budget}=info;
+      const save=saves[owner]??empty;
+      const graph=boardState(data.boards[owner],save,account.dreamRank);
+      if(!graph)continue;
+      const {spent}=graph;
       const frontier=[],visited=new Set(graph.active);
-      for(const id of graph.active){
-        const node=graph.byId.get(id);
+      for(const node of graph.queue){
         if(node.socket){
           const seen=new Set();
-          for(const cardId of ownedConnects){
-            if(cardId===save.cards[id])continue;
+          for(const {cardId,key,value} of coverage(info,graph,node)){
+            if(cardId===save.cards[node.id])continue;
             const prior=placed.get(cardId);
             if(prior&&!Object.hasOwn(ranks,prior.owner))continue;
-            const card=data.connects[cardId];
-            const affected=card.extent.map(([x,y])=>graph.byPosition.get(position(node.x+x,node.y+y)))
-              .filter(other=>other&&graph.active.has(other.id)&&affectsTeam(other,owner,order,team.leaderChar));
-            if(!affected.length)continue;
-            const strength=card.levels[card.level2Bloom&&connectRoster[cardId].bloom>=card.level2Bloom?1:0]?.permil??0;
-            const key=prior?cardId:strength+':'+affected.map(other=>other.id).sort().join(',');
-            if(!strength||seen.has(key))continue;
-            seen.add(key);
-            candidates.push({owner,save,budget,spent,path:[],points:0,materials:{},socket:id,cardId,prior,
-              priority:strength*sum(affected,other=>other.value*(skillKinds.has(other.kind)?8:1))/1000});
+            if(!prior&&seen.has(key))continue;
+            if(!prior)seen.add(key);
+            candidates.push({owner,save,path:[],materials:{},socket:node.id,cardId,prior,value});
           }
         }
         for(const next of graph.neighbors(node))if(!visited.has(next.id))frontier.push([next]);
@@ -216,15 +253,16 @@ export function improveUnitScoreBoards(data,payload,team) {
         if(affectsTeam(node,owner,order,team.leaderChar)){
           const priority=sum(path,item=>affectsTeam(item,owner,order,team.leaderChar)
             ? item.value*(skillKinds.has(item.kind)?8:item.kind.endsWith('Permil')?12:1):0);
-          candidates.push({owner,save,budget,spent,path,...costs,priority});
+          const value=priority/(1+costs.points+sum(Object.values(costs.materials),amount=>amount)/20);
+          candidates.push({owner,save,path,materials:costs.materials,value});
         }
         if(path.length<3)for(const next of graph.neighbors(node))if(!visited.has(next.id))frontier.push([...path,next]);
       }
     }
-    candidates.sort((a,b)=>moveValue(b)-moveValue(a)||Number(!!a.prior)-Number(!!b.prior));
+    candidates.sort((a,b)=>b.value-a.value||Number(!!a.prior)-Number(!!b.prior));
     let best;
     for(const move of candidates.slice(0,32)){
-      const next={nodes:[...move.save.nodes,...move.path.filter(node=>node.pts>0).map(node=>node.id)],
+      const next={nodes:move.socket?move.save.nodes:[...move.save.nodes,...move.path.filter(node=>node.pts>0).map(node=>node.id)],
         cards:move.socket?{...move.save.cards,[move.socket]:move.cardId}:move.save.cards};
       const boards={...saves,[move.owner]:next};
       if(move.prior){
@@ -234,13 +272,16 @@ export function improveUnitScoreBoards(data,payload,team) {
         else delete cards[socket];
         boards[owner]={...source,cards};
       }
-      const context=unitScoreContext(data,payload,boards,ranks);
+      // A Connect swap can change two Boards, so compare the full set of
+      // save identities against the previous winner in that case.
+      const context=unitScoreContext(local,payload,boards,ranks,base,move.prior?undefined:move.owner);
       const result=evaluateUnitScore(context,order,team.outfitId,team.leaderChar);
-      if(result.displayUnitScore>(best?.result.displayUnitScore??current.displayUnitScore))best={move,boards,result};
+      if(result.displayUnitScore>(best?.result.displayUnitScore??current.displayUnitScore))best={move,boards,result,context};
     }
     if(!best)break;
     const {move,boards,result}=best;
     saves=boards;
+    base=best.context;
     current=result;
     for(const [id,amount] of Object.entries(move.materials))bought[id]=(bought[id]??0)+amount;
   }

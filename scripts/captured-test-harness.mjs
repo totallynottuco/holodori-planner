@@ -17,6 +17,7 @@ export async function capturedTest(run,{values:initial={},original=false,viewpor
  await context.exposeBinding('__invoke',async({page},name,args)=>{
   if(name==='desktop_bootstrap')return{values:{...values},revision,dataDir:'Isolated test profile directory',animationDir:'',recovery:[],smoke:null,catalog};
   if(name==='desktop_show_ready'){events.shown=await page.evaluate(()=>!!document.querySelector('#main h1'));return;}
+  if(name==='desktop_optimizer_memory_mib')return null;
   if(name==='desktop_optimizer_catalog_read')return optimizerCatalog;
   if(name==='desktop_mobile_scoring_read')return mobileCatalog;
   if(ratingStandings!==undefined&&name==='desktop_holomem_rating_standings')return ratingStandings[args.region]??{};

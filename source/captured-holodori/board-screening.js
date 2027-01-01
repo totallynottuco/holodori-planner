@@ -2,6 +2,8 @@ import {boardFrontierPaths,boardPointsAtRank} from './unit-score-board-search';
 import {boardPlanningBaseline,boardProtection} from './board-protection';
 import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
 import {compareSongResults} from './optimizer-score-order';
+import {unitScoreContext,evaluateUnitScore} from './unit-score-search';
+import {updateReferenceCardEntry} from './reference-rating-math';
 
 const neighborKey=row=>JSON.stringify([row.leaderChar,row.outfitId,row.order.slice().sort()]);
 
@@ -104,4 +106,40 @@ export function projectedActiveBoards(data,payload,context,cards){
     }
   }
   return {...context,board};
+}
+
+// Current Boards favor the five members already built. Test single swaps
+// against the optimized baseline, giving benched members the same blue-path
+// forecast used in team search. These estimates only select additional trials.
+export function priorityChallengers(data,payload,teams,rewards){
+  const cards=new Map(data.cards.map(card=>[card.id,card]));
+  const locked=new Set(payload.options.focusCardIds);
+  const candidates=rewards.map(row=>cards.get(row.id));
+  const best=new Map();
+  for(const team of teams.slice(0,5)){
+    const order=team.cardIds.map(id=>cards.get(id));
+    if(order.length!==5||order.some(card=>!card))continue;
+    const {leaderChar,outfitId}=team;
+    const starting=team.plan?.saves??payload.account.boards;
+    const query={...payload,account:{...payload.account,boards:starting},
+      boardOpt:{...payload.boardOpt,ignoreExisting:false}};
+    const base=unitScoreContext(data,query,starting,team.plan?.ranks);
+    const projected=projectedActiveBoards(data,query,base,candidates)??base;
+    const score=(context,order)=>evaluateUnitScore(context,order,outfitId,leaderChar).displayUnitScore;
+    const current=score(projected,order);
+    for(const row of rewards){
+      const card=cards.get(row.id);
+      const slot=order.findIndex(other=>other.characterId===card.characterId);
+      const context={...projected,entry:new Map(projected.entry),stats:new Map(projected.stats)};
+      updateReferenceCardEntry(context,card,{level:row.level,bloom:row.bloom});
+      for(const [i,other] of order.entries()){
+        if(slot>=0&&i!==slot||other.id!==card.id&&locked.has(other.id))continue;
+        const trial=order.slice();
+        trial[i]=card;
+        const gain=score(context,trial)-current;
+        if(gain>(best.get(row.id)??0))best.set(row.id,gain);
+      }
+    }
+  }
+  return [...best.keys()].sort((a,b)=>best.get(b)-best.get(a));
 }

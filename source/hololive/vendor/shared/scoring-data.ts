@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { accountManifest } from './account-data'
+import type { AccountManifestShape } from './account-data'
 import type { ProgressionManifest } from './types'
 
 const id = z.string().min(1)
@@ -54,7 +54,7 @@ export function canonicalScoringJson(value: unknown): string {
 export function validateScoringData(input: unknown, catalog: {
   metadata: Pick<ProgressionManifest['metadata'], 'sourceCommit' | 'sourceRepository' | 'catalogVersion'>;
   cards: readonly {id: string}[];
-}, musicIds: readonly string[], account = accountManifest): ScoringData {
+}, musicIds: readonly string[], account: AccountManifestShape): ScoringData {
   const data = scoringDataSchema.parse(input)
   const require = (condition: unknown, message: string): void => { if (!condition) throw new Error(`Scoring data: ${message}`) }
   const sameIds = (actual: string[], expected: string[], label: string): void => require(canonicalScoringJson(actual.sort()) === canonicalScoringJson(expected.sort()), `${label} coverage mismatch`)

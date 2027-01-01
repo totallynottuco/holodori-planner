@@ -25,6 +25,8 @@ export function mobileRangeNotes(resources,song,chart){
 
 function prepareNoteTable(chart,evidence,songCoefficient){
   const times=chart.eventTimesMicroseconds,weights=chart.eventWeightsPermil;
+  // Do not retain the rest of the decoded chart through the awards closure.
+  const {difficultyLevel}=chart;
   const kinds=[...new Set(weights)],stride=kinds.length;
   const classes=Uint8Array.from(weights,(weight,i)=>(officialComboMultiplierPermil(i+1)-1000)/10*stride+kinds.indexOf(weight));
   const ties=[];
@@ -36,31 +38,24 @@ function prepareNoteTable(chart,evidence,songCoefficient){
     if(new Set(weights.subarray(start,end)).size>1)
       ties.push({start,end,highSlots:end-boundary,first:(boundary+1)/100*stride-stride});
   }
-  const offsets=new Map(),spans=new Map();
+  // Bounded, exact lookup. A collision only costs another binary search.
+  // Reuse the most recent timestamp for each slot across all formations.
+  const secondsAt=new Float64Array(128).fill(NaN),offsets=new Uint32Array(128);
   // A proc or SP check sees the combo strictly before notes at its timestamp.
   function notesBefore(seconds){
-    let value=offsets.get(seconds);
-    if(value!==undefined)return value;
+    const slot=Math.imul(seconds*1e6,0x9e3779b9)>>>25;
+    if(secondsAt[slot]===seconds)return offsets[slot];
     let low=0,high=times.length;
     while(low<high){
       const mid=(low+high)>>>1;
       if(times[mid]/1e6<seconds)low=mid+1;else high=mid;
     }
-    if(offsets.size<4096)offsets.set(seconds,low);
+    secondsAt[slot]=seconds;
+    offsets[slot]=low;
     return low;
   }
-  function span(start,end){
-    const key=start*(times.length+1)+end;
-    let value=spans.get(key);
-    if(value)return value;
-    const counts=new Map();
-    for(let i=start;i<end;i++)counts.set(classes[i],(counts.get(classes[i])??0)+1);
-    value={counts:[...counts],ties:ties.filter(tie=>tie.start>=start&&tie.start<end)};
-    if(spans.size<2048)spans.set(key,value);
-    return value;
-  }
   function awards(power,board,tower=0){
-    const award=projectedMobileNoteAward(power,songCoefficient,chart.difficultyLevel,evidence.completePerfectSumPermil,
+    const award=projectedMobileNoteAward(power,songCoefficient,difficultyLevel,evidence.completePerfectSumPermil,
       evidence.chartScoreCoefficientPermyriad??10000,board,tower);
     const cache=new Map();
     return strength=>{
@@ -68,19 +63,21 @@ function prepareNoteTable(chart,evidence,songCoefficient){
       if(!values){
         values=new Float64Array(11*stride);
         for(let i=0;i<values.length;i++)values[i]=award(Math.floor(i/stride)/100,strength,kinds[i%stride]);
+        if(cache.size>=32)cache.delete(cache.keys().next().value);
         cache.set(strength,values);
       }
       return values;
     };
   }
-  return {seconds:chart.durationMicroseconds/1e6,slots:chart.special_points,notesBefore,span,awards,
+  return {seconds:chart.durationMicroseconds/1e6,slots:chart.special_points,notesBefore,ties,awards,
     count:times.length,classes,stride};
 }
 
 // Lease one sweep buffer per worker. Only a successful, cleaned-up sweep
 // returns it, so a failed run or nested preview cannot leak windows.
 function sweepBuffer(){
-  return {edges:[],indices:[],rows:[],open:[],outcomes:[]};
+  return {edges:[],indices:[],bits:new Uint32Array(64),rows:[],open:[],outcomes:[],
+    counts:new Uint32Array(256),order:new Uint8Array(256)};
 }
 let scratch;
 function expectedAward(id,survival,base,outcomes){
@@ -94,16 +91,19 @@ function expectedAward(id,survival,base,outcomes){
 export function scoreMobileWindows(table,windows,awards,collectSegment){
   const buffer=scratch??sweepBuffer();
   scratch=null;
-  const {edges,indices,rows,open,outcomes}=buffer;
+  const {edges,indices,rows,open,outcomes,counts,order}=buffer;
+  // Check and SP boundaries are already integer note indices. A sparse
+  // bitset visits them in ascending order without sorting dozens of values
+  // per permutation. Each start bucket retains its original insertion order.
+  const words=Math.ceil(table.count/32);
+  if(buffer.bits.length<words)buffer.bits=new Uint32Array(words);
+  const bits=buffer.bits;
   const base=awards(0);
-  let used=0;
+  let used=0,nextTie=0;
   function edge(index){
     let list=edges[index];
     if(!list)edges[index]=list=[];
-    if(!list.marked){
-      indices.push(index);
-      list.marked=true;
-    }
+    bits[index>>>5]|=1<<(index&31);
     return list;
   }
   function add(window){
@@ -123,7 +123,15 @@ export function scoreMobileWindows(table,windows,awards,collectSegment){
   edge(0);
   for(const window of windows.active)if(window.p>0&&window.raw>0)add(window);
   for(const window of windows.special)if(window.sup>0)add(window);
-  indices.sort((a,b)=>a-b);
+  for(let word=0;word<words;word++){
+    let flags=bits[word];
+    if(!flags)continue;
+    bits[word]=0;
+    while(flags){
+      indices.push((word<<5)+31-Math.clz32(flags&-flags));
+      flags&=flags-1;
+    }
+  }
   let score=0,maxScore=0,unskilled=0,plainScore=0,lowerAdjustment=0,upperAdjustment=0;
   for(let i=0;i<indices.length;i++){
     const start=indices[i],end=indices[i+1]??table.count,updates=edges[start];
@@ -152,12 +160,24 @@ export function scoreMobileWindows(table,windows,awards,collectSegment){
       survival*=1-row.window.p;
     }
     const strongest=outcomes[0]?.points??base;
-    const span=table.span(start,end);
+    // Successive spans partition the chart. Count every note just once in
+    // one reusable histogram, preserving first-seen order for float sums.
+    let size=0;
+    for(let j=start;j<end;j++){
+      const id=table.classes[j];
+      if(counts[id]++===0)order[size++]=id;
+    }
     if(collectSegment){
-      const total=points=>span.counts.reduce((sum,[id,count])=>sum+count*points[id],0);
+      const total=points=>{
+        let sum=0;
+        for(let j=0;j<size;j++)sum+=counts[order[j]]*points[order[j]];
+        return sum;
+      };
       collectSegment(total(base),outcomes.map(row=>({window:row.window,score:total(row.points)})));
     }
-    for(const [id,count] of span.counts){
+    for(let j=0;j<size;j++){
+      const id=order[j],count=counts[id];
+      counts[id]=0;
       let plain=survival*base[id],expected=plain;
       for(const row of outcomes){
         plain+=row.mass*row.plain[id];
@@ -170,7 +190,8 @@ export function scoreMobileWindows(table,windows,awards,collectSegment){
     }
     // The reviewed expectation takes the midpoint of legal simultaneous-note
     // orders at combo boundaries. The maximum uses the stored chart order.
-    for(const tie of span.ties){
+    while(nextTie<table.ties.length&&table.ties[nextTie].start<end){
+      const tie=table.ties[nextTie++];
       const deltas=[];
       let recorded=0;
       for(let j=tie.start;j<tie.end;j++){
@@ -188,10 +209,7 @@ export function scoreMobileWindows(table,windows,awards,collectSegment){
       }
     }
   }
-  for(const index of indices){
-    edges[index].marked=false;
-    edges[index].length=0;
-  }
+  for(const index of indices)edges[index].length=0;
   for(let j=0;j<used;j++)rows[j].window=rows[j].points=rows[j].plain=null;
   indices.length=open.length=outcomes.length=0;
   scratch=buffer;

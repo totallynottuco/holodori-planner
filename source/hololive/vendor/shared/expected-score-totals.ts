@@ -8,18 +8,28 @@ import { inspectScoreSkillChannels, expectedBoardSongBonus } from './recorded-sc
 import { resolveLiveSkillSchedule } from './live-skill-model'
 import { estimatedModifierTypes, type StaticModifierPolicy } from './static-skill-modifiers'
 import { clientSupportedSkillRatio } from './live-skill-arithmetic'
-import { calculateLiveNoteScore, LIVE_SCORE_CLIENT } from './live-score'
+import { calculateLiveNoteScore, LIVE_SCORE_CLIENT, projectedMobileNoteAward } from './live-score'
 
 type Candidate = { strength: number; probability: ExactFraction }
+type Outcomes = { denominator: bigint; outcomes: { strength: number; mass: bigint }[] }
+// Lottery weights are pure functions of the exact probabilities and the
+// client-rounded Active strengths. Many charts share the same small set.
+const lotteries = new Map<string, Outcomes>()
 const numberOf = (value: ExactFraction) => Number(value.numerator) / Number(value.denominator)
 
 /** Exact masses for the strongest successful Active within a stable set of windows.
  * Every lottery threshold is a float32, so all denominators are powers of two. */
 function strongestOutcomes(candidates: Candidate[]) {
+  if (candidates.length > 1) candidates.sort((a, b) => b.strength - a.strength)
+  let key = ''
+  for (const {strength, probability} of candidates)
+    key += strength + ':' + probability.numerator + '/' + probability.denominator + ';'
+  const hit = lotteries.get(key)
+  if (hit) return hit
   let denominator = 1n,
     survival = 1n
   const outcomes: { strength: number; mass: bigint }[] = []
-  for (const candidate of candidates.sort((a, b) => b.strength - a.strength)) {
+  for (const candidate of candidates) {
     const top = BigInt(candidate.probability.numerator),
       bottom = BigInt(candidate.probability.denominator)
     if (top === 0n) continue
@@ -30,7 +40,10 @@ function strongestOutcomes(candidates: Candidate[]) {
     if (!survival) break
   }
   if (survival) outcomes.push({ strength: 0, mass: survival })
-  return { denominator, outcomes }
+  if (lotteries.size >= 4096) lotteries.clear()
+  const result = { denominator, outcomes }
+  lotteries.set(key, result)
+  return result
 }
 
 type Timeline = ChartTimelineReport | ExpectedScoreTimeline
@@ -63,7 +76,7 @@ function countAwards(chart: OptimizerDecodedChart, from: number, to: number) {
 
 function compileTotals(
   timeline: Timeline, chart: OptimizerDecodedChart, data: ScoringData, denominators: VerifiedChartDenominators,
-  staticModifiers: StaticModifierPolicy, noteCache?: TimelineNoteCache,
+  staticModifiers: StaticModifierPolicy, noteCache?: TimelineNoteCache, permutations = false,
 ) {
   inspectScoreSkillChannels(timeline.team.skills, data)
   const evidence = inspectChartScoreEvidence(chart, denominators).denominator
@@ -93,7 +106,6 @@ function compileTotals(
     }
   }
   type Special = ReturnType<typeof special>
-  const specialCache = new Map<string, Special>()
   const edges = new Set([0, ...attempts.flatMap(row => [row.start, row.end])])
   const times = chart.eventTimesMicroseconds
   function prepareSegments() {
@@ -110,8 +122,12 @@ function compileTotals(
     }
     return intervals
   }
-  let intervals: ReturnType<typeof prepareSegments> | undefined
   // Awards depend only on the native strength, PERFECT weight and combo band at this fixed formation power.
+  // Move the constant chart-side float32 stages out of each award. The
+  // immutable Mobile pack has already validated the integer coefficients.
+  const mobile = chart.platform === 'mobile' && noteCache && 'noteCache' in timeline && timeline.noteCache === noteCache
+    ? projectedMobileNoteAward(power.value!, timeline.team.song.scoreCoefficientPermil, chart.difficultyLevel,
+      evidence.completePerfectSumPermil, evidence.chartScoreCoefficientPermyriad ?? 10_000, board.value!) : null
   const awardCache = new Map<number, Map<number, number>>()
   function award(strength: number, weight: number, bonus: number) {
     let values = awardCache.get(strength)
@@ -122,7 +138,7 @@ function compileTotals(
     const key = weight * 128 + bonus
     const prior = values.get(key)
     if (prior !== undefined) return prior
-    const score = calculateLiveNoteScore({
+    const score = mobile ? mobile(bonus / 1000, strength, weight) : calculateLiveNoteScore({
       platform: chart.platform,
       overallPower: power.value!,
       evaluationCoefficientPermil: LIVE_SCORE_CLIENT.evaluationCoefficientPermil,
@@ -136,6 +152,8 @@ function compileTotals(
       noteJudgementCoefficientPermil: weight,
       skillScoreUpRatio: strength,
     }).points
+    if (!Number.isSafeInteger(score) || score < 0 || score > 2_147_483_647)
+      throw Error('Note award exceeds the client integer range')
     values.set(key, score)
     return score
   }
@@ -148,10 +166,15 @@ function compileTotals(
       for (const row of outcomes) points += row.mass * BigInt(award(row.strength, weight, bonus))
       return points
     }
-    for (const [key, count] of awards.counts) {
-      const weight = key >> 7, bonus = key & 127
-      low += expected(weight, bonus) * BigInt(count)
-      maximum += award(outcomes[0].strength, weight, bonus) * count
+    // Distribute each exact lottery mass over the segment's integer awards
+    // once, leaving simultaneous-note bounds separate below.
+    for (const row of outcomes) {
+      let subtotal = 0
+      for (const [key, count] of awards.counts)
+        subtotal += award(row.strength, key >> 7, key & 127) * count
+      if (!Number.isSafeInteger(subtotal)) throw Error('Segment score exceeds the safe integer range')
+      if (row === outcomes[0]) maximum = subtotal
+      low += row.mass * BigInt(subtotal)
     }
     high = low
     for (const tie of awards.ties) {
@@ -172,25 +195,9 @@ function compileTotals(
     return { low, high, maximum, denominator }
   }
 
-  return function scoreOrder(slots: Timeline['specialSlots']) {
-    const specials: Special[] = []
-    const oldSize = edges.size
-    for (const slot of slots) {
-      if (slot.timeMicroseconds === null) continue
-      const key = slot.timeMicroseconds + '/' + slot.ownerId
-      let effect = specialCache.get(key)
-      if (!effect) {
-        effect = special(slot)
-        specialCache.set(key, effect)
-        edges.add(effect.start)
-        edges.add(effect.end)
-      }
-      specials.push(effect)
-    }
-    // SP end times can move when cards have different effect durations.
-    // Splitting a previous interval at an extra boundary leaves its sum unchanged.
-    if (!intervals || edges.size !== oldSize) intervals = prepareSegments()
-    for (const row of attempts) {
+  type Interval = ReturnType<typeof prepareSegments>[number]
+  function subtotal(intervals: Interval[], checks: typeof attempts, specials: Special[]): SegmentScore {
+    for (const row of checks) {
       row.rate = 0
       row.probability = row.attempt.probability
       for (const sp of specials) {
@@ -251,6 +258,85 @@ function compileTotals(
       maximum += part.maximum
     }
     if (errors.size) throw Error([...errors].join('; '))
+    return { low, high, maximum, denominator: totalDenominator }
+  }
+
+  // A Special can affect a note only through support at the note itself
+  // or a rate bonus at an overlapping Active check. Prepare all possible SP
+  // endpoints once for an order sweep. Extra cuts preserve the exact sums.
+  function prepareSweep(slots: Timeline['specialSlots']) {
+    const candidates = timeline.team.skills.filter(skill => skill.kind === 'special')
+    const choices = slots.map(slot => {
+      const byOwner = new Map<string, Special & { id: number }>()
+      if (slot.timeMicroseconds !== null) for (const skill of candidates) {
+        const effect = special({ ...slot, ownerId: skill.ownerId, skillId: skill.skillId, level: skill.level })
+        edges.add(effect.start)
+        edges.add(effect.end)
+        byOwner.set(skill.ownerId, { ...effect, id: byOwner.size + 1 })
+      }
+      return byOwner
+    })
+    const influence = choices.map(variants => {
+      const list = [...variants.values()]
+      return {
+        start: list[0]?.start ?? Infinity,
+        supportEnd: Math.max(...list.filter(sp => sp.support.value?.numerator !== '0').map(sp => sp.end)),
+        rateEnd: Math.max(...list.filter(sp => sp.rate.value?.numerator !== '0').map(sp => sp.end)),
+      }
+    })
+    type Group = { indices: number[]; segments: Interval[]; checks: typeof attempts; totals: Map<number, SegmentScore> }
+    const groups = new Map<number, Group>()
+    for (const segment of prepareSegments()) {
+      let mask = 0
+      if (segment.active.length) for (const [i, sp] of influence.entries()) {
+        if ((sp.start <= segment.time && segment.time < sp.supportEnd) ||
+          segment.active.some(row => sp.start < row.start && row.start <= sp.rateEnd)) mask |= 1 << i
+      }
+      let group = groups.get(mask)
+      if (!group) groups.set(mask, group = { indices: choices.map((_,i) => i).filter(i => mask & 1 << i),
+        segments: [], checks: [], totals: new Map() })
+      group.segments.push(segment)
+      for (const row of segment.active) if (!group.checks.includes(row)) group.checks.push(row)
+    }
+    return (order: Timeline['specialSlots']): SegmentScore => {
+      let low = 0n, high = 0n, maximum = 0, denominator = 1n
+      const selected = order.map((slot,i) => choices[i].get(slot.ownerId)!)
+      for (const group of groups.values()) {
+        let key = 0
+        for (const i of group.indices) key = key * (candidates.length + 1) + selected[i].id
+        let part = group.totals.get(key)
+        if (!part) {
+          part = subtotal(group.segments, group.checks, group.indices.map(i => selected[i]))
+          group.totals.set(key, part)
+        }
+        if (part.denominator > denominator) {
+          low *= part.denominator / denominator
+          high *= part.denominator / denominator
+          denominator = part.denominator
+        }
+        const scale = denominator / part.denominator
+        low += part.low * scale
+        high += part.high * scale
+        maximum += part.maximum
+      }
+      return { low, high, maximum, denominator }
+    }
+  }
+
+  const sweep = permutations ? prepareSweep(timeline.specialSlots) : undefined
+  function single(slots: Timeline['specialSlots']) {
+    const specials: Special[] = []
+    for (const slot of slots) {
+      if (slot.timeMicroseconds === null) continue
+      const effect = special(slot)
+      edges.add(effect.start)
+      edges.add(effect.end)
+      specials.push(effect)
+    }
+    return subtotal(prepareSegments(), attempts, specials)
+  }
+  return function scoreOrder(slots: Timeline['specialSlots']) {
+    const { low, high, maximum, denominator: totalDenominator } = sweep ? sweep(slots) : single(slots)
     const truncate = (numerator: bigint) => Number((numerator * 1000n) / totalDenominator) / 1000
     return { low: truncate(low), high: truncate(high), maximum, overallPower: power.value!,
       ...(estimatedModifiers.length ? { estimatedModifiers: estimatedModifiers.slice() } : {}) }
@@ -277,7 +363,7 @@ export function calculateExpectedScoreTotals(
   const prior = cache.get(timeline.team)
   if (prior && prior.chart === chart && prior.data === data && prior.denominators === denominators && prior.staticModifiers === staticModifiers)
     return prior.score(timeline.specialSlots)
-  const score = compileTotals(timeline, chart, data, denominators, staticModifiers, noteCache)
+  const score = compileTotals(timeline, chart, data, denominators, staticModifiers, noteCache, true)
   cache.set(timeline.team, { chart, data, denominators, staticModifiers, score })
   return score(timeline.specialSlots)
 }

@@ -1,8 +1,10 @@
+import {createTimelineMemo} from './reference-timeline-cache.js';
 import {createGpuSearchKernels,eligibleGpuOutfits,shortlistGpuTeams} from './gpu-search-kernels';
+import {createUnitScreenCache,createSongScreenCache} from './gpu-unit-screen';
 import {boardFrontierPaths,boardPointsAtRank,boardReachability,boardResetCuts} from './unit-score-board-search';
 import {completeBoardPlan} from './board-completion';
-import {createReferenceScoreContext,evaluateReferenceTeam,referenceBoardSongMatches,referenceCardStats,referenceChartMatcher} from './reference-rating-math';
-import {evaluateUnitScore,referenceUnitScoreInput,unitScoreContext} from './unit-score-search';
+import {createReferenceScoreContext,evaluateReferenceTeam,referenceBoardSongMatches,referenceCardStats,referenceChartMatcher,unitOrderInvariant} from './reference-rating-math';
+import {evaluateUnitScore,evaluateUnitScoreValue,referenceUnitScoreInput,unitScoreContext} from './unit-score-search';
 import {createGpuObjectiveScorer,createGpuTradeScorer} from './gpu-trade-scoring';
 import {refineBoardExchanges,remainingBoardResets,tradeDonors} from './gpu-board-exchanges';
 import {hasGpuBoardBonusTargets,improveGpuBoardBonuses,protectedBoardBonus as protectedNode} from './gpu-board-bonus-targets';
@@ -13,7 +15,7 @@ import {restoreUnusedConnects} from './board-connect-retention';
 import {retainFundedBoardNodes} from './board-reset-retention';
 import {boardPlanningBaseline,boardProtection,pinsBoardConnects,preservesBoard,preservesBoardProtection} from './board-protection';
 import {isTeamCardEligible} from './team-card-pool';
-import {averageChartRows,boardRangeCharts} from './mobile-chart-average';
+import {boardRangeCharts} from './mobile-chart-average';
 import {challengeBonusPermil,screenChallengeScore} from './challenge-score';
 
 const float=new Float32Array(1),bits=new Uint32Array(float.buffer);
@@ -25,42 +27,47 @@ const arrangements=(fixed,remaining)=>remaining.length?remaining.flatMap((card,i
   arrangements([...fixed,card],remaining.filter((_,position)=>position!==index))):[fixed];
 const nonScoringKinds=new Set(['workReward','miniGameReward','rewardExp','rewardQty','life','leaderActiveAdd','leaderActiveLevel']);
 
-export const createGpuTeamOptimizer=(data,objective,dispatcher)=>createTeamOptimizer(data,objective,false,dispatcher);
-export const createCpuBoardPlanner=(data,objective)=>createTeamOptimizer(data,objective,true);
+// Cached and worker-returned seeds lose object identity. An untouched Board
+// can lack a rank, and socket order determines which overlapping boost wins.
+function unchangedSeedBoard(previous,next){
+  if(previous===next)return true;
+  if(!previous||previous.nodes.length!==next.nodes.length||previous.nodes.some((id,i)=>id!==next.nodes[i]))return false;
+  const before=Object.keys(previous.cards),after=Object.keys(next.cards);
+  return before.length===after.length&&before.every((slot,i)=>slot===after[i]&&previous.cards[slot]===next.cards[slot]);
+}
 
-async function createTeamOptimizer(data,objective,cpu,dispatcher){
+// A layout can expand to multiple outfits, orders and dozens of charts.
+// Limit live schedules *before* packing WebGPU inputs. All batches still feed
+// one ranking in source order, including every tie and runner-up.
+export async function scoreGpuBatches(count,create,submit){
+  const scores=[];
+  for(let i=0;i<count;){
+    const trials=[];
+    let schedules=0;
+    do{
+      const trial=create(i++);
+      trials.push(trial);
+      schedules+=trial.windows?.length??0;
+    }while(i<count&&schedules<1536&&trials.length<4096);
+    const result=await submit(trials);
+    if(!result)return null;
+    for(const score of result)scores.push(score);
+  }
+  return scores;
+}
+
+export const createGpuTeamOptimizer=(data,objective,dispatcher,priority=false)=>createTeamOptimizer(data,objective,false,dispatcher,priority);
+export const createCpuBoardPlanner=(data,objective,priority=false)=>createTeamOptimizer(data,objective,true,undefined,priority);
+
+async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false){
   const kernels=cpu?cpuBoardKernels:await createGpuSearchKernels(undefined,dispatcher);
   const scoreTradeTimelines=cpu?null:createGpuTradeScorer(kernels);
   const scoreObjectives=cpu?null:createGpuObjectiveScorer(kernels,scoreTradeTimelines);
-  const sweepCache=new Map();
-  // A shared rating queue can run eight independent workers in the
-  // same renderer. Keep each lane's hot working set, not eight full
-  // single-search caches. Eviction recomputes, never removes a candidate.
+  // A shared rating pool can run eight independent workers. Keep each
+  // lane's hot reductions bounded. Eviction only recomputes proposals.
   const pooled=!!dispatcher;
-  const maxCachedTeams=pooled?18000:48000;
-  const maxLayouts=pooled?1536:4096;
-  let cachedTeams=0;
-  const lineupKernels={...kernels,async searchTeams(cards,slots,metric){
-    if(metric?.retainAll)return kernels.searchTeams(cards,slots,metric);
-    const key=JSON.stringify([cards,slots,metric]);
-    if(sweepCache.has(key)){
-      const result=sweepCache.get(key);
-      sweepCache.delete(key);
-      sweepCache.set(key,result);
-      return result;
-    }
-    const result=await kernels.searchTeams(cards,slots,metric);
-    if(result.teams.length<=12000&&!sweepCache.has(key)){
-      sweepCache.set(key,result);
-      cachedTeams+=result.teams.length;
-      while(cachedTeams>maxCachedTeams||sweepCache.size>32){
-        const oldest=sweepCache.keys().next().value;
-        cachedTeams-=sweepCache.get(oldest).teams.length;
-        sweepCache.delete(oldest);
-      }
-    }
-    return result;
-  }};
+  const maxLayouts=pooled||cpu&&priority?1536:4096;
+  const lineupKernels={...kernels,teamSweeps:{maxRows:pooled?18000:objective==='unitScore'?112000:48000}};
   const boardCache=new WeakMap();
   const frontierCache=new WeakMap();
   const effectsByLayout=new Map();
@@ -138,6 +145,40 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     return cells;
   }
   const unit=objective==='unitScore';
+  const unitScreen=unit&&!cpu?createUnitScreenCache():null;
+  // A new card changes few base formations, but can replace both projected
+  // layouts. Give short-lived projections a separate, smaller working set.
+  const songScreen=priority&&!cpu&&!unit?createSongScreenCache(pooled?24000:80000):null;
+  const projectedScreen=songScreen?createSongScreenCache(pooled?16000:48000):null;
+  async function screenTeams(payload,context,score,settings){
+    if(songScreen){
+      const result=await shortlistGpuTeams(lineupKernels,data,payload,context,songScreen(context,score,payload),settings);
+      // Cached keys contain comparison fields only. Rebuild every survivor
+      // in the exact current context before handing it to the Board search.
+      result.teams=result.teams.map(row=>{
+        const {value,score:primary,tieScore,otherScore,...proposal}=row;
+        return {...proposal,...score(row.order.map(id=>cards.get(id)),row.outfitId,row.leaderChar)};
+      });
+      return result;
+    }
+    if(!unitScreen||settings.boardScores?.length||payload.options.lbCharts?.length)
+      return shortlistGpuTeams(lineupKernels,data,payload,context,score,settings);
+    const valueFor=unitScreen(context,evaluateUnitScoreValue);
+    // Unit contexts have no song timeline. During screening only the exact
+    // objective and identity participate in comparisons. Rebuild all details
+    // for the retained teams using the current roster, never an earlier plan.
+    let previous,ids;
+    const screen=(order,outfitId,leaderChar)=>{
+      if(order!==previous){
+        previous=order;
+        ids=order.map(card=>card.id);
+      }
+      return {order:ids,outfitId,leaderChar,value:valueFor(order,outfitId,leaderChar),score:0};
+    };
+    const result=await shortlistGpuTeams(lineupKernels,data,payload,context,screen,{...settings,unitValue:valueFor});
+    result.teams=result.teams.map(row=>({...row,...score(row.order.map(id=>cards.get(id)),row.outfitId,row.leaderChar)}));
+    return result;
+  }
   let examined=0,boardMoves=0;
   const tradeTiming={topology:0,candidates:0,gpu:0,scoring:0,timelineGpu:0};
   let objectiveTrials=0;
@@ -145,55 +186,29 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     purchases:0,connect:0,paths:0,exchanges:0,order:0};
   const referenceContexts=new WeakMap();
   const chartMatchers=new WeakMap();
+  const ratingMatchers=new Map();
+  const boardRanges=new Map();
+  // A funded plan can change card levels or Connects without changing any
+  // sampled chart. Only the difficulty range and the owners, purchases and
+  // unlock gates inspected by boardRangeCharts determine its representatives.
+  function planningRange(payload){
+    const {options,account,boardOpt}=payload;
+    const key=JSON.stringify([options.anyDiffMin,options.anyDiffMax,options.anyDiffTypes,
+      boardOpt.branches,boardOpt.allInvited,account.dreamRank,Object.keys(account.ranks),
+      Object.entries(account.boards).map(([owner,save])=>[owner,save?.nodes])]);
+    if(boardRanges.has(key))return boardRanges.get(key);
+    const charts=boardRangeCharts(data,payload);
+    boardRanges.set(key,charts);
+    if(boardRanges.size>4)boardRanges.delete(boardRanges.keys().next().value);
+    return charts;
+  }
   const layoutScorers=new WeakMap();
-  const timelineOrders=new WeakMap();
   // Numeric summaries are cheap enough to hold all 120 orders for a
   // typical range. Keep the much larger GPU window buffers independently bounded.
-  const timelineStates=new Map(), timelineRings=[new Array(pooled?4096:16384),new Array(pooled?1024:4096)];
-  const timelineMemo={forFormation:cachedTimeline};
-  const nextTimeline=[0,0];
-  const skillIds=new WeakMap();
-  let skillId=0;
-  let skillHits=0,skillMisses=0;
-  const identity=value=>{
-    if(!skillIds.has(value))skillIds.set(value,++skillId);
-    return skillIds.get(value);
-  };
-  function cachedTimeline(order,blooms,outfitSupport,effects,chance,frequency,passive,options){
-    let lineup=timelineOrders.get(order);
-    if(lineup===undefined){
-      lineup=order.map(identity).join('|');
-      timelineOrders.set(order,lineup);
-    }
-    const mode=options.pc?(options.scoringMode==='chart'?'pc-chart':'pc-range'):'mobile';
-    const key=[mode,outfitSupport,lineup,...blooms,...effects,...chance,...frequency,...passive].join('|');
-    let state;
-    return (scenario,capture,compute)=>{
-      if(!state||state.evicted){
-        state=timelineStates.get(key);
-        if(!state)timelineStates.set(key,state=[new Map(),new Map()]);
-      }
-      const kind=Number(capture),entries=state[kind];
-      const existing=entries.get(scenario);
-      if(existing){skillHits++;return existing;}
-      skillMisses++;
-      const value=compute();
-      entries.set(scenario,value);
-      const ring=timelineRings[kind],index=nextTimeline[kind],oldest=ring[index];
-      if(oldest){
-        oldest.entries.delete(oldest.scenario);
-        if(!oldest.state[0].size&&!oldest.state[1].size){
-          oldest.state.evicted=true;
-          timelineStates.delete(oldest.key);
-        }
-      }
-      ring[index]={key,state,entries,scenario};
-      nextTimeline[kind]=(index+1)%ring.length;
-      return value;
-    };
-  }
+  const timelineCapacity=pooled?4096:priority?8192:16384;
+  const timelineMemo=createTimelineMemo(timelineCapacity);
 
-  function scorer(payload,boards=payload.account.boards,ranks=payload.account.ranks,base,changedOwner){
+  function scorer(payload,boards=payload.account.boards,ranks=payload.account.ranks,base,changedOwner,temporary=false){
     let cachedLayouts=layoutScorers.get(payload);
     if(!cachedLayouts){cachedLayouts=new WeakMap();layoutScorers.set(payload,cachedLayouts);}
     const cached=cachedLayouts.get(boards);
@@ -201,7 +216,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     const {account,options}=payload;
     const previous=referenceContexts.get(payload);
     const prepared=base??(previous?.ranks===ranks?previous:undefined);
-    const context=unit?unitScoreContext(scoringData,payload,boards,ranks,prepared):
+    const context=unit?unitScoreContext(scoringData,payload,boards,ranks,prepared,changedOwner):
       createReferenceScoreContext(scoringData,account.owned,boards,ranks,options,account.dreamRank,prepared,changedOwner);
     if(!prepared)referenceContexts.set(payload,context);
     const selection=payload.rangeCharts??options.lbCharts;
@@ -209,13 +224,25 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     if(selection?.length&&!unit){
       let match=chartMatchers.get(selection);
       if(!match){
-        const entries=payload.rangeCharts??selection.map(({songId,difficulty})=>{
-          const song=songs.get(songId);
-          const chart=song?.difficulties.find(chart=>chart.type===difficulty);
-          if(!chart)throw Error('A rating chart is unavailable.');
-          return {song,chart};
-        });
-        chartMatchers.set(selection,match=referenceChartMatcher(scoringData,entries));
+        // Structured cloning across workers changes array identity. Reuse
+        // only the matcher for the exact ordered Rating chart list. The
+        // matcher still binds the current layout for every batch.
+        const key=payload.rangeCharts?null:JSON.stringify(selection.map(({songId,difficulty})=>[songId,difficulty]));
+        match=key&&ratingMatchers.get(key);
+        if(!match){
+          const entries=payload.rangeCharts??selection.map(({songId,difficulty})=>{
+            const song=songs.get(songId);
+            const chart=song?.difficulties.find(chart=>chart.type===difficulty);
+            if(!chart)throw Error('A rating chart is unavailable.');
+            return {song,chart};
+          });
+          match=referenceChartMatcher(scoringData,entries);
+          if(key){
+            ratingMatchers.set(key,match);
+            if(ratingMatchers.size>12)ratingMatchers.delete(ratingMatchers.keys().next().value);
+          }
+        }
+        chartMatchers.set(selection,match);
       }
       batch=match.batch(context);
     }
@@ -231,11 +258,13 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         return {...row,value:row.displayUnitScore};
       }
       if(batch){
-        const byChart=batch(indices,order,outfit,leader,undefined,timelineMemo);
         if(payload.rangeCharts){
-          const row=averageChartRows(byChart,payload.rangeWeights);
-          return {...row,value:row[metric],otherScore:row[secondary],songBonuses:byChart.map(chart=>chart.breakdown.songBonus)};
+          const row=batch(indices,order,outfit,leader,undefined,timelineMemo,payload.rangeWeights);
+          row.value=row[metric];
+          row.otherScore=row[secondary];
+          return row;
         }
+        const byChart=batch(indices,order,outfit,leader,undefined,timelineMemo);
         const rows=byChart.filter(Boolean).sort((a,b)=>compareSongResults(a,b,options));
         const totals=ratingTotals(rows.slice(0,3).map(row=>({rating:ratingFor(row[metric]),score:row[metric],otherScore:row[secondary]})));
         return {...rows[0],value:totals.rating,tieScore:totals.tieScore,otherScore:totals.otherScore,
@@ -263,7 +292,9 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         epPermil:row.epPermil};
     };
     const result={context,score,timeline,gpuTrial};
-    cachedLayouts.set(boards,{ranks,scorer:result});
+    // Layout arrays outlive an individual ranking batch. A WeakMap would
+    // keep every discarded scorer alive as long as its Board was still there.
+    if(!temporary)cachedLayouts.set(boards,{ranks,scorer:result});
     return result;
   }
 
@@ -271,6 +302,8 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     objectiveTrials+=trials.length;
     return scoreObjectives(trials,{sortBy:payload.options.sortBy,merged:!!payload.options.lbCharts?.length,rangeWeights:payload.rangeWeights,unit});
   }
+
+  const rankBatches=(payload,count,create)=>scoreGpuBatches(count,create,trials=>rankObjective(payload,trials));
 
   async function rankResults(payload,rows){
     if(!rows.length)return rows;
@@ -299,7 +332,10 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     const exact=entries=>entries.map(({row,order,scoring})=>({...row,...scoring.score(order,row.outfitId,row.leaderChar)}))
       .sort(compareObjectives);
     if(cpu)return exact(eligible);
-    const gpu=await rankObjective(payload,eligible.map(({row,order,scoring})=>scoring.gpuTrial(order,row.outfitId,row.leaderChar)));
+    const gpu=await rankBatches(payload,eligible.length,i=>{
+      const {row,order,scoring}=eligible[i];
+      return scoring.gpuTrial(order,row.outfitId,row.leaderChar);
+    });
     if(!gpu?.length)return exact(eligible);
     // Use the accelerated ranking to retain the best candidates, then use
     // exact arithmetic to distinguish results near an integer boundary.
@@ -327,8 +363,10 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     let best;
     async function check(candidates,retainLayouts=false){
       if(!candidates.length)return;
-      const scored=await rankObjective(payload,candidates.map(({row,order,context})=>
-        context.gpuTrial(order,row.outfitId,row.leaderChar)));
+      const scored=await rankBatches(payload,candidates.length,i=>{
+        const {row,order,context}=candidates[i];
+        return context.gpuTrial(order,row.outfitId,row.leaderChar);
+      });
       const ranked=scored?.map((rating,index)=>({rating,candidate:candidates[index]}))
         .sort((a,b)=>compareObjectives(a.rating,b.rating,a.candidate.row.plan?.resetCount,b.candidate.row.plan?.resetCount));
       const shortlist=ranked?new Set(ranked.slice(0,16).map(({candidate})=>candidate)):candidates;
@@ -456,7 +494,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     const {context,score}=scorer(payload,boards);
     if(payload.ratingScout){
       const started=performance.now();
-      const {teams,examined:scoutExamined}=await shortlistGpuTeams(lineupKernels,data,payload,context,score,
+      const {teams,examined:scoutExamined}=await screenTeams(payload,context,score,
         {limit:8,width:12,rounds:1,activeProjection:false});
       timings.screen+=performance.now()-started;
       examined+=scoutExamined;
@@ -469,7 +507,8 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       // These estimates guide selection. Each finalist is planned again
       // after its exact training bill and remaining reset gold are known.
       const start=performance.now();
-      const preliminary=await shortlistGpuTeams(lineupKernels,data,payload,context,score,{limit:8,width:12,rounds:0,activeProjection:false});
+      const preliminary=await shortlistGpuTeams(lineupKernels,data,payload,context,
+        songScreen?songScreen(context,score,payload):score,{limit:8,width:12,rounds:0,activeProjection:false});
       progress?.('Checking Board potential',.1);
       examined+=preliminary.examined;
       const representatives=[];
@@ -486,7 +525,8 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
           boardOpt:{...payload.boardOpt,litePlan:true}})));
       for(const projected of projections){
         if(projected.plan?.changes.length){
-          boardScores.push(scorer(payload,projected.plan.saves,projected.plan.ranks).score);
+          const trial=scorer(payload,projected.plan.saves,projected.plan.ranks);
+          boardScores.push(projectedScreen?projectedScreen(trial.context,trial.score,payload):trial.score);
         }
       }
       timings.projection+=performance.now()-start;
@@ -494,7 +534,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       progress?.('Finding teams',projectedShare);
     }
     const start=performance.now();
-    const result=await shortlistGpuTeams(lineupKernels,data,payload,context,score,{
+    const result=await screenTeams(payload,context,score,{
       // Unit Score has its own additive stat pass. Keep its current-Board
       // shortlist intact so a forecast cannot displace a funded runner-up.
       statProposals:!unit,
@@ -530,7 +570,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
   async function plan(payload){
     const start=performance.now();
     if(payload.boardOpt&&!unit&&!payload.options.pc&&payload.options.scoringMode==='generic'&&!payload.options.lbCharts?.length){
-      const rangeCharts=boardRangeCharts(data,payload);
+      const rangeCharts=planningRange(payload);
       if(rangeCharts.length)payload={...payload,rangeCharts,rangeWeights:rangeCharts.map(chart=>chart.weight)};
     }
     try{return await planBoards(payload);}
@@ -1166,7 +1206,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       const used=new Set();
       for(const [owner,next] of Object.entries(payload.seedBoards)){
         const previous=saves[owner]??emptyBoard;
-        if(next===previous||boardProtection(boardOpt,owner)==='locked'){
+        if(unchangedSeedBoard(saves[owner],next)||boardProtection(boardOpt,owner)==='locked'){
           for(const id of Object.values(next.cards)){
             if(used.has(id))return {plan:null};
             used.add(id);
@@ -1211,6 +1251,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       if(!branches.has(color))return false;
       const reachable=(owner,board)=>boardReachability(data.boards[owner],board,account.dreamRank);
       const proposals=new Map();
+      const pendingBlue=[];
       for(const owner of scoringOwners){
         if(!budgets.has(owner))continue;
         const base=saves[owner]??emptyBoard;
@@ -1356,10 +1397,9 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         }
         async function scoreCuts(trials,orders){
           if(!trials.length)return;
-          const contexts=trials.map(({board})=>contextFor(board));
-          const ranked=cpu?null:await batchLayoutScores(contexts,orders);
+          const ranked=cpu?null:await batchLayoutScores(trials,orders,trial=>contextFor(trial.board));
           if(ranked)for(const {index,tie} of ranked)trials[index].score=tie;
-          else for(const [index,context] of contexts.entries())trials[index].score=value(bestOutfit(context.score,orders));
+          else for(const trial of trials)trial.score=value(bestOutfit(contextFor(trial.board).score,orders));
         }
         if(red&&(refineBranches||payload.seedBoards&&deepen&&!payload.options.lbCharts?.length)){
           const starting=value(bestOutfit(contextFor(full).score));
@@ -1410,6 +1450,13 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
             variants.set(board.nodes.slice().sort().join('|'),board);
         }
         if(color==='blue'&&payload.seedBoards){
+          if(unit&&!cpu){
+            pendingBlue.push({owner,variants,searchBlue});
+            continue;
+          }
+          await searchBlue();
+        }
+        async function searchBlue(){
           // Trial cuts are scored against the actual chart timing. Keep
           // both the smallest score loss per reclaimed point and the best
           // absolute intermediate shape while trimming a complete branch.
@@ -1458,6 +1505,12 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
             variants.set(board.nodes.slice().sort().join('|'),board);
         }
         if(variants.size)proposals.set(owner,[...variants.values()]);
+      }
+      if(pendingBlue.length){
+        // Each member searches against the same funded layout. Overlap GPU
+        // reads, then restore member order for ties and shared-budget trades.
+        await Promise.all(pendingBlue.map(task=>task.searchBlue()));
+        for(const {owner,variants} of pendingBlue)if(variants.size)proposals.set(owner,[...variants.values()]);
       }
       if(!proposals.size)return false;
       const stock=exactAvailable();
@@ -1594,14 +1647,21 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
       order=after.order.map(id=>cards.get(id));
       return true;
     }
-    async function batchLayoutScores(contexts,orders){
-      const trials=contexts.flatMap(({gpuTrial})=>
-        eligibleOutfits.flatMap(outfit=>orders.map(lineup=>gpuTrial(lineup,outfit,leaderChar))));
-      const started=performance.now();
-      const scores=await rankObjective(payload,trials);
-      tradeTiming.timelineGpu+=performance.now()-started;
-      if(!scores?.length)return null;
+    async function batchLayoutScores(layouts,orders,contextFor){
       const stride=eligibleOutfits.length*orders.length;
+      let current;
+      const scores=await scoreGpuBatches(layouts.length*stride,i=>{
+        const position=i%stride;
+        if(!position)current=contextFor(layouts[i/stride]);
+        const outfit=eligibleOutfits[Math.floor(position/orders.length)];
+        return current.gpuTrial(orders[position%orders.length],outfit,leaderChar);
+      },async trials=>{
+        const started=performance.now();
+        const result=await rankObjective(payload,trials);
+        tradeTiming.timelineGpu+=performance.now()-started;
+        return result;
+      });
+      if(!scores?.length)return null;
       const winners=[];
       for(let i=0;i<scores.length;i++){
         const index=Math.floor(i/stride),row=scores[i],best=winners[index];
@@ -1612,10 +1672,10 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     async function rankLayouts(layouts,orders=[order],limit=8){
       if(layouts.length<=limit)return layouts;
       const baseline=scorer(payload,saves,ranks).context;
-      const contexts=layouts.map(({boards})=>scorer(payload,boards,ranks,baseline));
-      if(cpu)return contexts.map(({score},index)=>({index,row:bestOutfit(score,orders)}))
+      const contextFor=({boards})=>scorer(payload,boards,ranks,baseline,undefined,!cpu&&layouts.length>32);
+      if(cpu)return layouts.map((layout,index)=>({index,row:bestOutfit(contextFor(layout).score,orders)}))
         .sort((a,b)=>compare(b.row,a.row)).slice(0,limit).map(({index})=>layouts[index]);
-      const rows=await batchLayoutScores(contexts,orders);
+      const rows=await batchLayoutScores(layouts,orders,contextFor);
       return rows?rows.slice(0,limit).map(({index})=>layouts[index]):layouts;
     }
     async function mixFundedBoards(){
@@ -2073,14 +2133,14 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         const layouts=moves.map(moveLayout);
         if(cpu||layouts.length<=8){for(const layout of layouts)evaluateMove(layout);return;}
         const baseline=scorer(payload,saves,ranks).context;
-        const contexts=layouts.map(({boards,move})=>scorer(payload,boards,ranks,baseline,move.owner));
-        const ranked=await batchLayoutScores(contexts,[order]);
-        if(!ranked){layouts.forEach((layout,index)=>evaluateMove(layout,contexts[index]));return;}
+        const contextFor=({boards,move})=>scorer(payload,boards,ranks,baseline,move.owner,layouts.length>32);
+        const ranked=await batchLayoutScores(layouts,[order],contextFor);
+        if(!ranked){for(const layout of layouts)evaluateMove(layout,contextFor(layout));return;}
         const near=(a,b)=>Math.abs(a-b)<=Math.max(8,Math.abs(b)*.00005);
         const top=ranked[0],keep=new Set(ranked.slice(0,6).map(row=>row.index));
         for(const row of ranked)if(near(row.tie,top.tie)&&row.value>=top.value-3||
           near(row.tie,after.tieScore??after.value))keep.add(row.index);
-        for(const index of [...keep].sort((a,b)=>a-b))evaluateMove(layouts[index],contexts[index]);
+        for(const index of [...keep].sort((a,b)=>a-b))evaluateMove(layouts[index],contextFor(layouts[index]));
       }
       await evaluateMoves(selected.map(({move})=>move));
       if(!best&&!boardOpt.litePlan){
@@ -2250,15 +2310,20 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         return true;
       });
     }
-    if(boardOpt.litePlan){
+    const last=scorer(boardOpt.litePlan?payload:finalPayload,saves,ranks);
+    // Unit Score has no chart windows. With one fixed outfit and no tied
+    // passive cutoff, the first permutation already wins every order tie.
+    if(unit&&eligibleOutfits.length===1&&unitOrderInvariant(last.context,order,outfitId,leaderChar)){
+      after=last.score(order,outfitId,leaderChar);
+    }else if(boardOpt.litePlan){
       for(let left=0;left<order.length;left++)for(let right=left+1;right<order.length;right++){
         const alternative=order.slice();
         [alternative[left],alternative[right]]=[alternative[right],alternative[left]];
         rotations.push(alternative);
       }
-      after=bestOutfit(scorer(payload,saves,ranks).score,rotations);
+      after=bestOutfit(last.score,rotations);
     }else{
-      after=bestOutfit(scorer(finalPayload,saves,ranks).score,arrangements([],order));
+      after=bestOutfit(last.score,arrangements([],order));
     }
     timings.order+=performance.now()-orderStart;
     if(compare(after,before)<0)return {plan:null};
@@ -2326,7 +2391,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
         const team=evaluateUnitScore(context,order,outfitId,leader);
         return {...team,value:team.displayUnitScore};
       };
-      const result=await shortlistGpuTeams(lineupKernels,data,payload,context,rate,
+      const result=await screenTeams(payload,context,rate,
         {width:16,limit:12,rounds:2,activeProjection:false});
       examined+=result.examined;
       timings.screen+=performance.now()-start;
@@ -2335,5 +2400,5 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher){
     return {solve,solveNext,plan,rankResults,rankFundedTeams,screenUnitGrowth,
     close:kernels.close,metrics:()=>({examined,boardMoves,
     tradeTiming,
-    timings,kernelTiming:kernels.timings,timelineCache:{skillHits,skillMisses},objectiveTrials})};
+    timings,kernelTiming:kernels.timings,timelineCache:timelineMemo.metrics(),objectiveTrials})};
 }

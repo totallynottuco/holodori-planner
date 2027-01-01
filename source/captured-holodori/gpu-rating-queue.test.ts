@@ -8,6 +8,15 @@ afterEach(()=>{
   vi.useRealTimers();
 });
 
+it('bounds the number of resident Board workers independently of CPU core count',()=>{
+  for(const [deviceMemory,priority,expected] of [[16,false,4],[8,true,3],[2,false,2]] as const){
+    vi.stubGlobal('navigator',{hardwareConcurrency:32,deviceMemory});
+    const pool=createGpuRatingPool({priority},{},4,undefined,true);
+    expect(pool.metrics()).toMatchObject({hostWorkers:expected,leaderConcurrency:4});
+    pool.close();
+  }
+});
+
 it('keeps overlapping Board requests isolated when another account finishes first',async()=>{
   vi.stubGlobal('navigator',{hardwareConcurrency:2});
   let resume!:()=>void;

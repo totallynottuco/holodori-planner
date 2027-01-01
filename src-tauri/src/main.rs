@@ -35,6 +35,23 @@ struct DeleteTicket { token: String, revision: u64, prepared: std::time::Instant
 static DELETE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Serialize)]
 struct DeleteReceipt { completed: bool, pending: bool, error: Option<String> }
+// Worker memory comes out of both physical RAM and Windows' commit
+// budget. Total installed RAM doesn't tell us how much is still usable.
+#[tauri::command]
+fn desktop_optimizer_memory_mib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX::default();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: status is a writable, initialized structure of the required size.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return Some(status.ullAvailPhys.min(status.ullAvailPageFile) / (1024 * 1024));
+        }
+    }
+    None
+}
+
 #[tauri::command]
 async fn desktop_prepare_delete_data(app: tauri::AppHandle) -> Result<String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -565,6 +582,7 @@ fn main() {
             holomem_leaderboard::desktop_holomem_rating_standings,
             holomem_leaderboard::desktop_refresh_holomem_rankings,
             holomem_leaderboard::desktop_refresh_holomem_from_game,
+            desktop_optimizer_memory_mib,
             desktop_catalog_check,
             desktop_catalog_preloads_check,
             optimizer_catalog::desktop_optimizer_catalog_read,

@@ -19,62 +19,76 @@ export function searchReporter(send,now=()=>performance.now()){
   }
   // If coverage changes the scoring route, allocate the remaining portion to
   // the replacement search. Work already done stays visible.
-  report.restart=label=>{
-    start=reached;
+  report.restart=(label,prepared=0)=>{
+    // The replacement reports the same prepared prefix. Map the start
+    // of its remaining work to exactly the last observed fraction.
+    start=prepared<1?Math.max(0,(reached-prepared)/(1-prepared)):reached;
     lastTime=-Infinity;
-    report(0,1,0,label);
+    report(0,1,prepared,label);
   };
   return report;
 }
 
+const historyKey='holodori.optimizerTimings.v1';
 const durations=new Map();
-export function runClock(key,now=()=>performance.now()){
-  const start=now(),previous=durations.get(key);
-  let sampled=0,credited=0,deltaTime=0,deltaWork=0,finishAt,samples=0;
-  let readyAt=0,prepared=0;
+function readTimings(storage){
+  if(!storage)return durations;
+  try{
+    const entries=JSON.parse(storage.getItem(historyKey)??'[]');
+    if(Array.isArray(entries))return new Map(entries.slice(-64).filter(row=>
+      Array.isArray(row)&&typeof row[0]==='string'&&Number.isFinite(row[1])&&row[1]>0));
+  }catch{}
+  return new Map();
+}
+
+export function runClock(key,now=()=>performance.now(),storage){
+  const start=now(),previous=readTimings(storage).get(key);
+  let lastAdvance=0,projected=previous;
   let fraction=0,phase='Preparing search';
   const elapsed=()=>Math.max(0,now()-start);
   return Object.freeze({
     update(info){
       if(!Number.isFinite(info.fraction)||info.fraction<fraction)return;
       phase=info.phase||phase;
-      fraction=Math.min(.99,info.fraction);
+      const next=Math.min(.99,info.fraction);
+      if(next<=fraction)return;
+      fraction=next;
       const ms=elapsed();
-      // Initial catalog and worker setup is a fixed cost. Don't charge it a
-      // second time as part of the rate for every team left to check.
-      if(fraction<=.04&&!samples){
-        readyAt=sampled=ms;
-        prepared=credited=fraction;
-        return;
-      }
-      const dt=ms-sampled,work=fraction-credited;
-      if(dt<350||work<=0)return;
-      // Smooth time and completed work independently (tqdm). A burst of
-      // very short jobs should not make the projected throughput explode.
-      const weight=deltaTime ? .3 : 1;
-      deltaTime+=weight*(dt-deltaTime);
-      deltaWork+=weight*(work-deltaWork);
-      sampled=ms;
-      credited=fraction;
-      samples++;
-      if(ms<1400||samples<2||fraction<.12)return;
-      const pace=deltaTime/deltaWork;
-      const average=(ms-readyAt)/(fraction-prepared);
-      const estimate=ms+(1-fraction)*(.5*average+.5*pace);
-      const history=previous?Math.max(0,1-2*fraction):0;
-      const target=estimate*(1-history)+(previous??0)*history;
-      const weightLeft=Math.max(.35,fraction*fraction);
-      finishAt=finishAt==null?target:finishAt+weightLeft*(target-finishAt);
+      if(!ms)return;
+      // Even an entire Card Priority trial can be less than 1% of a run.
+      // Use the actual fraction, including the first sample. A prior run
+      // contributes a quarter-run of evidence until live pace contradicts it.
+      const observed=ms/fraction;
+      const useHistory=previous&&(fraction<.1||Math.max(observed/previous,previous/observed)<=1.5);
+      const target=useHistory?(ms+.25*previous)/(fraction+.25):observed;
+      // Smooth in wall time so fast CPU callbacks and sparse GPU batches
+      // have comparable influence on the estimate.
+      const windowMs=Math.max(300,Math.min(3000,target*.1));
+      const weight=1-Math.exp(-(ms-lastAdvance)/windowMs);
+      projected=projected==null?target:projected+(target-projected)*weight;
+      lastAdvance=ms;
     },
     read(){
-      const ms=elapsed(),end=finishAt??previous;
-      const remaining=end>ms?Math.ceil((end-ms)/1000):null;
+      const ms=elapsed();
+      // Count down between reports. If a batch takes longer than projected,
+      // the time already spent waiting is evidence of a slower pace. Keep
+      // the measured percentage fixed until the worker actually advances.
+      // Never extrapolate a silent interval across the entire candidate
+      // pool. At 0.05% that would add 33 minutes per second of waiting.
+      const waiting=ms-lastAdvance;
+      const left=fraction>0?Math.max((projected??ms/fraction)-ms,waiting*(1-fraction)):
+        previous!=null?previous-ms:null;
+      const remaining=left==null?null:Math.max(1,Math.ceil(left/1000));
       return {phase,fraction,elapsed:Math.floor(ms/1000),remaining};
     },
     finish(){
       const ms=elapsed();
-      if(ms>=1200)durations.set(key,previous ? .7*previous+.3*ms : ms);
-      if(durations.size>64)durations.delete(durations.keys().next().value);
+      if(ms<=0)return;
+      const history=readTimings(storage);
+      history.delete(key);
+      history.set(key,Math.ceil(ms));
+      if(history.size>64)history.delete(history.keys().next().value);
+      try{storage?.setItem(historyKey,JSON.stringify([...history]));}catch{}
     },
   });
 }

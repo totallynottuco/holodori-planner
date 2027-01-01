@@ -104,25 +104,49 @@ export function mobileChartEvaluator(context,charts,resources,towerBonusPermil=0
     if(!table)return ctx;
     perNote++;
     const scenarios=[noteScenario(ctx,table)];
-    const scoresByBonus=new Map(),awardsByBonus=new Map();
-    return {...ctx,scenarios,screenScenarios:scenarios,noteTotals(key,power,bonus,windows){
-      // Each context has fixed Boards, song and leader-dependent bonus. The
-      // schedule key includes power, skill recipients and occupied SP slots.
-      if(!scoresByBonus.has(bonus)){
-        scoresByBonus.set(bonus,new Map());
-        awardsByBonus.set(bonus,new Map());
-      }
-      const scores=scoresByBonus.get(bonus),awards=awardsByBonus.get(bonus);
-      if(scores.has(key))return scores.get(key);
-      if(!awards.has(power))awards.set(power,table.awards(power,bonus,towerBonusPermil));
-      const result=scoreMobileWindows(table,windows(),awards.get(power));
-      scores.set(key,result);
-      return result;
-    }};
+    // A single order needs one award table per chart. For a sweep, hold
+    // several power variants only for the current chart, then release them.
+    const scores=new Map();
+    let lastBonus,lastPower,awards,powers;
+    return {...ctx,scenarios,screenScenarios:scenarios,
+      beginOrders(){powers=new Map();},
+      releaseAwards(){powers=awards=null;scores.clear();},
+      noteTotals(key,power,bonus,windows){
+        // The schedule key includes power, skill recipients and occupied SP
+        // slots. A changed leader bonus invalidates both scores and awards.
+        if(lastBonus!==bonus){
+          lastBonus=bonus;
+          scores.clear();
+          awards=null;
+          powers?.clear();
+        }
+        if(key!==null&&scores.has(key))return scores.get(key);
+        if(!awards||lastPower!==power){
+          lastPower=power;
+          awards=powers?.get(power);
+          if(!awards){
+            awards=table.awards(power,bonus,towerBonusPermil);
+            if(powers?.size<16)powers.set(power,awards);
+          }
+        }
+        const result=scoreMobileWindows(table,windows(),awards);
+        if(key===null)return result;
+        if(scores.size>=120)scores.clear();
+        scores.set(key,result);
+        return result;
+      },
+    };
   });
   const batch=referenceChartBatch(contexts), indices=contexts.map((_,index)=>index);
-  return (order,outfit,leader)=>{
-    const rows=batch(indices,order,outfit,leader);
-    return {...averageChartRows(rows),chartCount:charts.length,...(resources?{rangeCoverage:{perNote,reference:charts.length-perNote}}:{})};
+  const finish=row=>({...row,chartCount:charts.length,...(resources?{rangeCoverage:{perNote,reference:charts.length-perNote}}:{})});
+  const evaluate=(order,outfit,leader)=>finish(averageChartRows(batch(indices,order,outfit,leader)));
+  evaluate.orders=(orders,outfit,leader)=>{
+    const sums=batch.orders(orders,outfit,leader);
+    return sums.map(row=>{
+      for(const field of ['score','maxScore','unitScore','deckPower','scoreUpPermil','activeUptime'])row[field]/=charts.length;
+      for(const key of Object.keys(row.breakdown))row.breakdown[key]/=charts.length;
+      return finish(row);
+    });
   };
+  return evaluate;
 }

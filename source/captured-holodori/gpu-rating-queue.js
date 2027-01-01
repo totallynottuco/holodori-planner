@@ -96,8 +96,10 @@ export function createGpuRatingPool(selection,catalog,leaderConcurrency,host,pla
   const memory=navigator.deviceMemory;
   // Board paths and Connect candidates are prepared independently for
   // one shared device. Bound the number of resident catalog copies.
-  const limit=!planBoards?leaderConcurrency:memory<=2?2:memory<=4||threads<12?4:threads>=16?8:6;
-  const count=Math.min(limit,Math.max(1,threads-1));
+  // Each lane can hold two in-flight Board searches. Extra logical CPU
+  // cores don't increase the renderer's memory budget.
+  const limit=!planBoards?leaderConcurrency:memory<=2?2:4;
+  const count=Math.min(limit,Math.max(1,threads-1),selection.priority?3:Infinity);
   const workers=[],clients=[],free=[],scores=[],lineups=[],boards=[];
   const waiting=new Set();
   const active=new Uint8Array(count);

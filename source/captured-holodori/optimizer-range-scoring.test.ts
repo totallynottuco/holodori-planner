@@ -5,7 +5,7 @@ import {averageChartRows} from './mobile-chart-average';
 
 const notes={
   count:8,notesBefore:(time:number)=>time,
-  span:(start:number,end:number)=>({counts:[[0,end-start]],ties:[]}),
+  classes:new Uint8Array(8),ties:[],stride:1,
 };
 const awards=(strength:number)=>[Math.round(100*(1+strength))];
 const empty={active:[],special:[],outfit:0,uptime:0};
@@ -35,6 +35,23 @@ it('discards an interrupted sweep before evaluating the next lineup',()=>{
   expect(scoreMobileWindows(notes,empty,awards).score).toBe(800);
 });
 
+it('counts each class in first-seen order and applies simultaneous note corrections once per boundary',()=>{
+  const table={...notes,classes:Uint8Array.of(0,1,0,0,3,2,2,3),stride:2,
+    ties:[{start:3,end:5,first:0,highSlots:1}]};
+  const points=()=>[100,200,110,230];
+  const segments:number[]=[];
+  const collect=(base:number)=>{segments.push(base);};
+  const windows={...empty,special:[{s:2,e:6,sup:1}]};
+  const stats=scoreMobileWindows(table,windows,points,collect);
+  expect(segments).toEqual([300,540,340]);
+  // The stored tie goes to class 3 (+30), the other legal order to class 2 (+10).
+  expect(stats.maxScore).toBe(1180);
+  expect(stats.score).toBe(1170);
+  expect(scoreMobileWindows(table,empty,points)).toEqual(stats);
+  expect(()=>scoreMobileWindows(table,windows,points,()=>{throw Error('cancelled');})).toThrow('cancelled');
+  expect(scoreMobileWindows(table,windows,points)).toEqual(stats);
+});
+
 it('reuses only identical GPU schedules, reweights power, and keeps max-only work separate',async()=>{
   let count=0;
   const score=createGpuTradeScorer({pipeline:()=>null,dispatch:async(_:unknown,inputs:unknown[],size:number)=>{
@@ -61,5 +78,18 @@ it('keeps each weighted field and breakdown in chart order',()=>{
       sum+(parts?row.breakdown:row)[key]*(weights?.[i]??1),0)/(weights?1:rows.length);
     for(const key of fields)expect(totals[key]).toBe(expected(key,false));
     for(const key of breakdown)expect(totals.breakdown[key]).toBe(expected(key,true));
+  }
+});
+
+it('preserves window boundaries at word boundaries and reuses the sweep on shorter charts',()=>{
+  const length=2315;
+  const large={...notes,count:length,classes:new Uint8Array(length)};
+  const windows={...empty,active:[skill(31,32,100,1),skill(32,63,50,1),skill(63,64,100,1),
+    skill(64,65,50,1),skill(2047,2049,100,1),skill(2314,length,100,1)]};
+  for(let i=0;i<3;i++){
+    const result=scoreMobileWindows(large,windows,awards);
+    expect(result.maxScore).toBe(100*length+5*100+32*50);
+    expect(result.score).toBe(result.maxScore);
+    expect(scoreMobileWindows(notes,empty,awards).score).toBe(800);
   }
 });

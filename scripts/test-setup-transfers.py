@@ -83,12 +83,25 @@ def archived(root, work, compiler, previous, current):
     exercise(root, work, compiler, files, old, core, feed, core_name, patches, None)
 
 
+def hosted_scoring(root, work, compiler):
+    """Exercise the local core and public scoring feed with no preexisting install data."""
+    app = Path(os.environ["LOCALAPPDATA"]) / "Holodori Planner"
+    files = {name: (app / name).read_bytes() for name in
+             ("holodori-desktop.exe", "capture/holodori-account-reader.dll", "README.md")}
+    core = archive(files)
+    feed = work / "hosted-core"
+    feed.mkdir()
+    name = f"core-{sha256(core).hexdigest()}-000.bin"
+    (feed / name).write_bytes(core)
+    exercise(root, work, compiler, files, None, core, feed, name, [], None)
+
+
 def exercise(root, work, compiler, files, old, core, feed, core_name, patches, first_issue):
     exe = "holodori-desktop.exe"
     reader = "capture/holodori-account-reader.dll"
     core_hash = sha256(core).hexdigest()
     by_base = {p['base']: f"patch-{p['patch']}.bin" for p in patches}
-    patch_name = by_base[sha256(old).hexdigest()]
+    patch_name = by_base[sha256(old).hexdigest()] if patches else None
     requests = []
 
     class Feed(SimpleHTTPRequestHandler):
@@ -102,10 +115,12 @@ def exercise(root, work, compiler, files, old, core, feed, core_name, patches, f
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Feed, directory=feed))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        definitions = dict(CoreHash=core_hash, InstalledCoreIndex=work/"installed.txt", PatchMaps=work/"maps",
-                           HostedPayloadIndex=work/"index.txt", PatchedCoreHash=patches[0]["target"],
+        definitions = dict(CoreHash=core_hash, InstalledCoreIndex=work/"installed.txt",
+                           HostedPayloadIndex=work/"index.txt",
                            PayloadUrl=f"http://127.0.0.1:{server.server_port}", MediaManifest=work/"media-packs.json",
                            WebView2Hash="0"*64)
+        if patches:
+            definitions.update(PatchMaps=work/"maps", PatchedCoreHash=patches[0]["target"])
         for pack in ["Outfits", "Animations", "Music", "Charts"]:
             definitions[pack+"Hash"] = "0"*64
         (work/"installed.txt").write_text("".join(f"{k}|{sha256(v).hexdigest()}\n" for k,v in files.items()))
@@ -127,7 +142,8 @@ def exercise(root, work, compiler, files, old, core, feed, core_name, patches, f
         script = script.replace("if NeedsWebView2 then QueuePayload", "if False then QueuePayload")
         iss = work/"test.iss"
         iss.write_text(script, encoding="utf-8-sig")
-        subprocess.run([compiler, "/Q", f"/O{work}", f"/DProjectRoot={root}", "/DAppVersion=1.0.1",
+        version = "1.0.1" if patches else json.loads((root/"build-info.json").read_text())["version"]
+        subprocess.run([compiler, "/Q", f"/O{work}", f"/DProjectRoot={root}", f"/DAppVersion={version}",
                         f"/DPayloadMetadata={metadata}", "/DPlannerAppId=PlannerTransferTest", str(iss)], check=True)
         installer = next(work.glob("*Setup.exe"))
         installed = work/"app"
@@ -141,6 +157,11 @@ def exercise(root, work, compiler, files, old, core, feed, core_name, patches, f
                 assert (installed/name).read_bytes() == data, (label, name)
             print(f"PASS {label}: {len(requests)} payload requests")
 
+        if not patches:
+            run("fresh core installation", [core_name])
+            subprocess.run(["node", str(root/"scripts/smoke-mobile-feed-native.mjs"), str(installed/exe), "--hosted"],
+                           timeout=600, check=True)
+            return
         if first_issue is None:
             installed.mkdir()
             (installed/exe).write_bytes(old)
@@ -176,7 +197,9 @@ def exercise(root, work, compiler, files, old, core, feed, core_name, patches, f
 if __name__ == "__main__":
     project = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(dir=project/".test-tmp") as folder:
-        if len(sys.argv) == 5 and sys.argv[2] == "--benchmark":
+        if len(sys.argv) == 3 and sys.argv[2] == "--hosted-scoring":
+            hosted_scoring(project, Path(folder), sys.argv[1])
+        elif len(sys.argv) == 5 and sys.argv[2] == "--benchmark":
             archived(project, Path(folder), sys.argv[1], sys.argv[3], sys.argv[4])
         else:
             test(project, Path(folder), sys.argv[1])

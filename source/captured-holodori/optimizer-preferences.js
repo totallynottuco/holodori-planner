@@ -19,6 +19,8 @@ export function optimizerDefaults(){
     boardMaxPoints:false,boardAllInvited:false,boardBranches:['red','blue','yellow','green'],boardOptimizeConnectors:true,
     boardMaterials:{},boardKeep:{},boardProtection:{},boardPreferFewerResetBoards:false,
     topN:10,teamsPerLeader:0,sortBy:'avg',nextLevel:null,nextBloom:0,nextCount:1,nextBlooms:true,nextAcquisition:'any',
+    nextMode:'priority',priorityKind:'both',priorityDepth:'thorough',priorityLimit:5,priorityExcluded:[],
+    priorityThrough:'',prioritySelectionMode:'all',prioritySelected:[],priorityRarity:5,
     liveBoost:3,passportOverride:null,ratingCharacterId:'',ratingOutfitId:null,ratingOutfitTraining:null,ratingLeaderMode:'auto',ratingInvitedOnly:true,
     ratingScope:'single',ratingSelectedIds:[],ratingQuickCount:5,ratingBatchInvitedOnly:false,ratingRowsLimit:0,ratingRankBy:'rating',
     ratingAllSongs:false,ratingSongCount:5,ratingTeamsPerSong:3,ratingMaxDifficulty:null,ratingMerge:false,
@@ -28,7 +30,9 @@ const choices={
   teamsPerLeader:[0,1,2,3],
   mode:['best','holomem','next'],objective:['score','event','eventPoints','holomemLb','unitScore','challengeLive'],difficultyMode:['levels','types'],
   rosterSource:['owned','planned'],
-  nextAcquisition:nextAcquisitionChoices.map(([id])=>id),
+  nextMode:['priority','teams'],nextAcquisition:[...nextAcquisitionChoices.map(([id])=>id),'custom'],
+  priorityKind:['both','new','bloom'],priorityDepth:['quick','thorough'],
+  prioritySelectionMode:['all','selected'],priorityRarity:[0,3,4,5],
   powerUpPreset:['auto','search','allMax','ownedMax','owned'],
   pool:cardPools,plannedPool:cardPools,leaderMode:['auto','fixed','holomem'],
   ratingScope:['single','selected','quick','all'],ratingQuickCount:ratingQuickCounts,ratingRowsLimit:[0,5,10,20],ratingRankBy:['rating','placement'],
@@ -45,6 +49,7 @@ export function loadOptimizerPreferences(storage,id){
     if(!Object.hasOwn(defaults,name)||value===undefined)continue;
     const fallback=defaults[name];
     if(choices[name]){if(choices[name].includes(value))defaults[name]=value;continue;}
+    if(name==='priorityLimit'&&value<0)continue;
     if(Array.isArray(fallback)){
       if(!Array.isArray(value))continue;
       const valid=[...new Set(value.filter(item=>typeof item==='string'&&(!fallback.length||fallback.includes(item))))];
@@ -88,6 +93,7 @@ export function loadOptimizerPreferences(storage,id){
     defaults.chartKey='';
   }
   if(!Object.hasOwn(stored,'eventChapterEventId')&&defaults.eventChapter!==null)defaults.eventChapterEventId=defaults.eventId;
+  if(defaults.nextMode==='teams'&&defaults.nextAcquisition==='custom')defaults.nextAcquisition='any';
   return defaults;
 }
 export function saveOptimizerPreferences(storage,id,state){
