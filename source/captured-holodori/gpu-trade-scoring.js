@@ -233,34 +233,31 @@ export function createGpuTradeScorer(kernels){
     return key;
   }
   return async function scoreTrades(trials,maximumOnly=false){
-    const rows=[],offsets=[],ranges=[],pending=new Map(),retained=new Map();
+    const rows=[],offsets=[],ranges=[],pending=new Map();
     const schedules=boardScores[Number(maximumOnly)];
     for(const trial of trials){
       const range=[];
       for(const timeline of trial){
-        const {active,special,seconds,curve,outfit,base}=timeline;
         // Parameters and song bonuses scale the same Active/Special windows.
-        // Reuse the GPU multiplier when only these values change.
+        // Retain the multiplier itself, including in-flight duplicates. An
+        // Any Song trial can reuse hundreds of these per Board adjustment.
         const key=timeline.schedule??multiplierKey(timeline,maximumOnly);
-        range.push({key,base});
-        const cached=timeline.schedule?schedules.get(key):cache.get(key);
-        if(cached){retained.set(key,cached);continue;}
-        if(pending.has(key))continue;
-        pending.set(key,offsets.length);
+        const cached=(timeline.schedule?schedules.get(key):cache.get(key))??pending.get(key);
+        if(cached){range.push(cached);continue;}
+        const row=[0,0];
+        range.push(row);
+        pending.set(key,row);
+        const {active,special,seconds,curve,outfit}=timeline.schedule??timeline;
         const edges=new Set([0,seconds]);
         for(const {s,e} of active){edges.add(s);edges.add(e);}
         for(const {s,e} of special){
           if(s<seconds)edges.add(Math.max(0,s));
           if(e<seconds)edges.add(Math.max(0,e));
         }
-        const sorted=[...edges].sort((a,b)=>a-b),segments=[];
-        for(let i=0;i<sorted.length-1;i++){
-          const left=sorted[i],right=sorted[i+1];
-          const weight=curveAt(curve,right,seconds)-curveAt(curve,left,seconds);
-          segments.push(weight);
-        }
+        const sorted=[...edges].sort((a,b)=>a-b),segmentCount=sorted.length-1;
         offsets.push(rows.length);
-        const edgeIndex=new Map(sorted.map((time,index)=>[time,index]));
+        const edgeIndex=new Map();
+        for(let i=0;i<sorted.length;i++)edgeIndex.set(sorted[i],i);
         if(!maximumOnly&&active.length>64){
           const overlapDelta=new Int32Array(sorted.length);
           for(const {s,e} of active){
@@ -270,14 +267,19 @@ export function createGpuTradeScorer(kernels){
           let overlap=0;
           for(const delta of overlapDelta)if((overlap+=delta)>64)return null;
         }
-        rows.push(active.length,special.length,segments.length);
+        rows.push(active.length,special.length,segmentCount);
         // Match clientSupportedSkillRatio. Store the combined permanent
         // coefficient once before adding the temporary Special in f32.
         for(const {s,e,raw,eff,p} of active)rows.push(edgeIndex.get(s),edgeIndex.get(e),
           Math.round(raw*10)/1000,Math.fround(outfit+eff*1000)/1000,p);
-        for(const {s,e,sup} of special)rows.push(edgeIndex.get(Math.max(0,s))??segments.length,
-          edgeIndex.get(Math.max(0,e))??segments.length,sup);
-        for(const value of segments)rows.push(value);
+        for(const {s,e,sup} of special)rows.push(edgeIndex.get(Math.max(0,s))??segmentCount,
+          edgeIndex.get(Math.max(0,e))??segmentCount,sup);
+        let previous=curveAt(curve,sorted[0],seconds);
+        for(let i=1;i<sorted.length;i++){
+          const current=curveAt(curve,sorted[i],seconds);
+          rows.push(current-previous);
+          previous=current;
+        }
       }
       ranges.push(range);
     }
@@ -298,15 +300,16 @@ export function createGpuTradeScorer(kernels){
         scores.set(new Float32Array(output.buffer,output.byteOffset,output.length),start*2);
         start=end;
       }
-      for(const [key,index] of pending){
-        const row=[scores[index*2],scores[index*2+1]];
+      let index=0;
+      for(const [key,row] of pending){
+        row[0]=scores[index++];
+        row[1]=scores[index++];
         if(typeof key==='string')cache.set(key,row);
         else schedules.set(key,row);
-        retained.set(key,row);
       }
     }
-    const result=ranges.map(range=>range.map(({key,base})=>{
-      const [average,maximum]=retained.get(key);
+    const result=ranges.map((range,i)=>range.map(([average,maximum],j)=>{
+      const base=trials[i][j].base;
       return [base*average,base*maximum];
     }));
     while(cache.size>1024)cache.delete(cache.keys().next().value);

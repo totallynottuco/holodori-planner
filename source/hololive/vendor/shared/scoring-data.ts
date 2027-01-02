@@ -41,6 +41,18 @@ export type ScoringData = z.infer<typeof scoringDataSchema>
 export type ScoringSkill = ScoringData['passiveSkills'][string]
 export type ScoringTrigger = ScoringData['triggers'][string][number]
 
+// The game declares Group Songs as ALL without individual credits. A unit
+// such as FUWAMOCO can be SOLO with both member IDs. Never infer the type
+// from the number of singers or restrict credits to playable cards.
+export function validSongSingers(singerType: string, characterIds: readonly string[], known?: ReadonlySet<string>): boolean {
+  if (!Array.isArray(characterIds)) return false
+  if (singerType === 'all' || singerType === 'ALL') return characterIds.length === 0
+  const solo = singerType === 'solo' || singerType === 'SOLO'
+  if (!solo && singerType !== 'group' && singerType !== 'GROUP') return false
+  if (characterIds.length < (solo ? 1 : 2) || new Set(characterIds).size !== characterIds.length) return false
+  return characterIds.every(id => typeof id === 'string' && id.length > 0 && (!known || known.has(id)))
+}
+
 /** Canonical JSON: sorted object keys; array ordering remains meaningful. */
 export function canonicalScoringJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalScoringJson).join(',')}]`
@@ -97,7 +109,10 @@ export function validateScoringData(input: unknown, catalog: {
       }
     }
   }
-  for (const [key, song] of Object.entries(data.songs)) require(key === song.id && song.characterIds.every(id => characters.has(id)) && data.comboGroups[song.comboGroupId], `song reference ${key}`)
+  for (const [key, song] of Object.entries(data.songs)) {
+    require(key === song.id && data.comboGroups[song.comboGroupId], `song reference ${key}`)
+    require(validSongSingers(song.singerType, song.characterIds, characters), `invalid ${song.singerType} singer credits for ${key}`)
+  }
   for (const [key, target] of Object.entries(data.targets)) require(key === target.id && (target.type !== 'ATTRIBUTE' || target.attribute) && (target.type !== 'CHARACTER_GROUPING' || target.groupId && data.groups[target.groupId]), `target reference ${key}`)
   for (const [key, effects] of Object.entries(data.passiveEffects)) require(effects.every((row, index) => row.number === index + 1 && data.targets[row.targetId]), `passive effect reference ${key}`)
   for (const [key, effects] of Object.entries(data.activeEffects)) require(effects.every((row, index) => row.number === index + 1), `active effect sequence ${key}`)

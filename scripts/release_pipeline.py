@@ -100,7 +100,8 @@ def atomic(path, data):
 def source_paths(additions):
     tracked = set(git("ls-files").splitlines()) - PUBLIC_ONLY
     for name in additions:
-        require(re.fullmatch(r"(scripts|source/captured-holodori|src-tauri/src|docs)/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(js|mjs|ts|css|rs|md|py|ps1|iss)", name),
+        require(name == "source/hololive/vendor/shared/song-singers.ts" or
+                re.fullmatch(r"(scripts|source/captured-holodori|src-tauri/src|docs)/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(js|mjs|ts|css|rs|md|py|ps1|iss)", name),
                 f"Expected a public code file, got {name}")
     paths = sorted(tracked | TOOLS_TO_SHIP | set(additions))
     for name in paths:

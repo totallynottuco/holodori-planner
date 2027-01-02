@@ -1,5 +1,5 @@
-import {boardFrontierPaths,boardPointsAtRank} from './unit-score-board-search';
-import {boardPlanningBaseline,boardProtection} from './board-protection';
+import {affectsTeam,boardFrontierPaths,boardPointsAtRank,boardReachability} from './unit-score-board-search';
+import {boardPlanningBaseline,boardProtection,pinsBoardConnects} from './board-protection';
 import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
 import {compareSongResults} from './optimizer-score-order';
 import {unitScoreContext,evaluateUnitScore} from './unit-score-search';
@@ -108,6 +108,47 @@ export function projectedActiveBoards(data,payload,context,cards){
   return {...context,board};
 }
 
+// A reward can improve a socket without ever entering the five-card lineup.
+// Probe its footprint on the funded team. These weights only choose a few
+// challengers. Reassignment, trade costs and final scores use full planning.
+export function connectChallengers(data,payload,team,order,rewards){
+  const {account,options,boardOpt}=payload;
+  const boards=team.plan?.saves;
+  if(!boards||!data.connects)return [];
+  const roster={...options.boardConnectEntries,...account.owned};
+  const effect=(shape,bloom)=>shape?.levels?.[shape.level2Bloom&&bloom>=shape.level2Bloom?1:0]?.permil??0;
+  const candidates=rewards.flatMap(row=>{
+    const shape=data.connects[row.id],power=effect(shape,row.bloom);
+    const gain=power-(row.isNew?0:effect(shape,row.previousBloom));
+    return gain>0?[{id:row.id,shape,power,gain}]:[];
+  });
+  if(!candidates.length)return [];
+  const best=new Map();
+  for(const [owner,board] of Object.entries(boards)){
+    if(!board.nodes.length)continue;
+    const nodes=data.boards[owner];
+    const reachable=nodes&&boardReachability(nodes,board,account.dreamRank);
+    if(!reachable)continue;
+    const active=nodes.filter(n=>reachable.active.has(n.id));
+    const cells=new Set(active.filter(n=>affectsTeam(n,owner,order,team.leaderChar)).map(n=>n.x+','+n.y));
+    if(!cells.size)continue;
+    for(const slot of active){
+      if(!slot.socket)continue;
+      const old=board.cards[slot.id];
+      const fixed=boardProtection(boardOpt,owner)==='locked'||pinsBoardConnects(boardOpt,owner)&&account.boards[owner]?.cards[slot.id];
+      const hits=shape=>shape?.extent?.reduce((sum,[x,y])=>sum+Number(cells.has((slot.x+x)+','+(slot.y+y))),0)??0;
+      const incumbent=data.connects[old];
+      const value=hits(incumbent)*effect(incumbent,roster[old]?.bloom);
+      for(const {id,shape,power,gain} of candidates){
+        if(fixed&&id!==old)continue;
+        const score=id===old?hits(shape)*gain:hits(shape)*power-value;
+        if(score>(best.get(id)??0))best.set(id,score);
+      }
+    }
+  }
+  return [...best.keys()].sort((a,b)=>best.get(b)-best.get(a));
+}
+
 // Current Boards favor the five members already built. Test single swaps
 // against the optimized baseline, giving benched members the same blue-path
 // forecast used in team search. These estimates only select additional trials.
@@ -116,10 +157,12 @@ export function priorityChallengers(data,payload,teams,rewards){
   const locked=new Set(payload.options.focusCardIds);
   const candidates=rewards.map(row=>cards.get(row.id));
   const best=new Map();
+  let connects;
   for(const team of teams.slice(0,5)){
     const order=team.cardIds.map(id=>cards.get(id));
     if(order.length!==5||order.some(card=>!card))continue;
     const {leaderChar,outfitId}=team;
+    connects??=connectChallengers(data,payload,team,order,rewards);
     const starting=team.plan?.saves??payload.account.boards;
     const query={...payload,account:{...payload.account,boards:starting},
       boardOpt:{...payload.boardOpt,ignoreExisting:false}};
@@ -141,5 +184,6 @@ export function priorityChallengers(data,payload,teams,rewards){
       }
     }
   }
-  return [...best.keys()].sort((a,b)=>best.get(b)-best.get(a));
+  const swaps=[...best.keys()].sort((a,b)=>best.get(b)-best.get(a));
+  return [...new Set([...swaps.slice(0,2),...(connects??[]).slice(0,2),...swaps,...(connects??[])])];
 }

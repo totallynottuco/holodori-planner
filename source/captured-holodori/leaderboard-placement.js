@@ -1,4 +1,4 @@
-import {ratingTotals,compareRatingTotals} from './optimizer-score-order.js';
+import {ratingTotals,compareRatingTotals,compareEffort} from './optimizer-score-order.js';
 import {formatNumber} from './regional-formats.js';
 
 export const leaderboardRegions={global:'Global',japan:'Japan',asia:'Asia'};
@@ -41,6 +41,7 @@ export function rankedRatingLeaders(rows,standings,field,reversed) {
     direction*(b.row.ratingTotal-a.row.ratingTotal);
   const withinRank=(a,b)=>compareRatingTotals(a.totals,b.totals)||(a.row.ratingResetMembers??0)-(b.row.ratingResetMembers??0)||
     (a.row.ratingResets??0)-(b.row.ratingResets??0)||
+    compareEffort(a.row.boardCost,b.row.boardCost)||
     a.row.name.localeCompare(b.row.name);
   entries.sort((a,b)=>compare(a,b)||withinRank(a,b));
   let rank=0;

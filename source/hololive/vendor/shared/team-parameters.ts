@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { matchesSongCharacters, matchesSongOwner } from './song-singers'
 import {
   accountManifest, accountCharactersById, accountCostumesById,
   resolveCardParameters, resolveBoardNodes, connectedBoardNodeIds, boardConnectBonusPermilByNode,
@@ -96,6 +97,23 @@ function parameterEffect(type: string): { stats: CardStat[]; unit: ParameterCont
   return { stats: [], unit: type.endsWith('PERMIL_UP') ? 'permil' : 'source-value' }
 }
 
+// Check unresolved song conditions early only for bonuses guaranteed
+// to reach the lineup. ALL with no individual credits is a known case.
+export function mandatoryBoardParameter(role: string, effect: BoardNodeEffect, type: string) {
+  if (role === 'card' || !effect.passiveCondition || effect.target && effect.target.kind !== 'all') return false
+  const trigger = effect.characterTriggerType
+  const asLeader = trigger.endsWith('_SET_LIVE_LEADER')
+  if ((!asLeader && !trigger.endsWith('_ALWAYS')) || !parameterEffect(type).stats.length) return false
+  return role === 'leader' || asLeader ? 'leader' : 'always'
+}
+
+/** Rebind an already resolved group of equivalent singer/skill conditions. */
+export function formationForSong(group: TeamParameterReport, songId: string, data: ScoringData): TeamParameterReport {
+  return group.selection.songId === songId ? group : {
+    ...group, selection: { ...group.selection, songId }, song: data.songs[songId],
+  }
+}
+
 /** Values are current Level rows, not a cumulative sum of all earlier Level rows. */
 export function resolveRosterBonus(profile: Pick<AppProfileV2, 'cards'>, data: ScoringData): TeamParameterReport['rosterBonus'] {
   const contributions = Object.values(profile.cards).sort((a, b) => a.cardId.localeCompare(b.cardId)).map(card => {
@@ -132,16 +150,18 @@ export function cardSkillLevels(cardId: string, bloomStage: number, data: Scorin
 /** Pure static calculation. Callers supply a prepared profile and verified scoring data. */
 export interface ObservedFormationBonuses {memoryPermil?:number;upgradePermyriad?:number}
 
+export function boardRoleMatches(role: string, owner: string, leader: string, members: ReadonlySet<string>) {
+  return (role !== 'leader' || owner === leader) && (role !== 'card' || members.has(owner))
+}
+
 export function boardSongCondition(effect: BoardNodeEffect, owner: string, song: ScoringData['songs'][string], data: ScoringData): boolean | null {
   const condition = effect.passiveCondition
   if (!condition) return true
-  const matches = (test: (id: string) => boolean) =>
-    song.singerType === 'all' && !song.characterIds.length ? null : song.characterIds.some(test)
   switch (condition.kind) {
-    case 'song-character': return matches(id => condition.characterIds.includes(id))
-    case 'song-group': return matches(id => Boolean(data.groups[condition.groupId!]?.characterIds.includes(id)))
-    case 'owner-song': return matches(id => id === owner)
-    case 'owner-singer-type': return song.singerType === condition.singerType ? matches(id => id === owner) : false
+    case 'song-character': return matchesSongCharacters(song, condition.characterIds)
+    case 'song-group': return matchesSongCharacters(song, data.groups[condition.groupId!]?.characterIds ?? [])
+    case 'owner-song': return matchesSongOwner(song, owner)
+    case 'owner-singer-type': return matchesSongOwner(song, owner, condition.singerType ?? null)
     default: return null
   }
 }
@@ -224,16 +244,13 @@ export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelectio
   const skills: SkillReport[] = []
   const issues: UnresolvedRule[] = []
   const deferredTimelineEffects: TeamParameterReport['deferredTimelineEffects'] = []
-  // ALL songs omit singer IDs. Do not mistake that omission for no singers, or
-  // invent whether it includes an independent leader outside the five members.
-  const songMatches = (predicate: (characterId: string) => boolean): boolean | null => song.singerType === 'all' && !song.characterIds.length ? null : song.characterIds.some(predicate)
   const condition = (trigger: ScoringTrigger): boolean | null => {
     switch (trigger.type) {
       case 'DECK_CARD_ATTRIBUTE': return selected.filter(card => accountManifest.cardParameterProfiles[card.id].attribute === trigger.attribute).length >= trigger.threshold
       case 'DECK_CARD_CHARACTER_GROUPING': return selected.filter(card => inGroup(trigger.groupId!, card.characterId)).length >= trigger.threshold
       case 'DECK_LEADER_CHARACTER': return trigger.characterIds.includes(leader.id)
       case 'DECK_LEADER_CHARACTER_GROUPING': return inGroup(trigger.groupId!, leader.id)
-      case 'MUSIC_CHARACTER': return songMatches(id => trigger.characterIds.includes(id))
+      case 'MUSIC_CHARACTER': return matchesSongCharacters(song, trigger.characterIds)
       default: return null
     }
   }
@@ -244,7 +261,6 @@ export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelectio
     const outcomes = triggers.map(trigger => ({ trigger, met: condition(trigger) }))
     const inactive = outcomes.filter(row => row.met === false)
     if (inactive.length) return { status: 'inactive', reason: inactive.map(row => row.trigger.description).join('; ') }
-    if (outcomes.some(row => row.met === null && row.trigger.type === 'MUSIC_CHARACTER')) return { status: 'unresolved', reason: 'ALL song singer membership is not enumerated by the source' }
     if (outcomes.some(row => row.met === null)) return { status: 'deferred', reason: 'Requires live combo, judgement, or LIFE state' }
     return { status: 'active', reason: null }
   }
@@ -317,14 +333,14 @@ export function resolveTeamParameters(profile: AppProfileV2, input: TeamSelectio
   for (const board of Object.values(profile.account.boards).sort((a, b) => a.characterId.localeCompare(b.characterId))) {
     const effects = (options.boardEffects ?? resolveBoardEffects)(board, blooms)
     for (const { node, effect, type, connectBonusPermil, value } of effects) {
-      const activation = (node.type === 'leader' && board.characterId !== leader.id || node.type === 'card' && !memberCharacters.has(board.characterId)) ? false : boardCondition(effect, board.characterId)
+      const activation = boardRoleMatches(node.type, board.characterId, leader.id, memberCharacters) ? boardCondition(effect, board.characterId) : false
       if (options.omitInactiveBoardEffects && activation === false) continue
       const recipients = selected.filter(card => !effect.target || boardTargetMatchesCard(effect.target, board.characterId, accountManifest.cardParameterProfiles[card.id], inGroup)).map(card => card.id)
       if (options.omitInactiveBoardEffects && effect.target && !recipients.length) continue
       const parameter = parameterEffect(type)
       const status = activation === false || effect.target && recipients.length === 0 ? 'inactive' : activation === null || effect.target?.kind === 'unknown' ? 'unresolved' : 'active'
       const id = `board:${board.characterId}:${node.groupId}`
-      const reason = status === 'inactive' ? 'Board role, song condition, or target does not match this selection' : status === 'unresolved' ? song.singerType === 'all' && !song.characterIds.length ? 'ALL song singer membership is not enumerated by the source' : 'Unknown Board activation or target rule' : null
+      const reason = status === 'inactive' ? 'Board role, song condition, or target does not match this selection' : status === 'unresolved' ? 'Unknown Board activation or target rule' : null
       contributions.push({ id, system: 'board', sourceId: node.effectId ?? node.id, ownerCharacterId: board.characterId, description: node.description, type, value, ...parameter, recipientCardIds: recipients, status, reason, connectBonusPermil, originalValue: effect.value })
       if (status === 'unresolved') issues.push({ id, sourceId: node.id, reason: reason!, affects: recipients.flatMap(cardId => parameter.stats.map(stat => `${cardId}.${stat}`)) })
       if (status === 'active' && effect.liveActiveSkillId) {

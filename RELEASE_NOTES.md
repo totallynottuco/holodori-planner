@@ -1,9 +1,10 @@
 ## New and improved
 
-- **Mobile scoring** now updates automatically with verified charts and card data, including Lucky Loud. Updates stay available offline.
-- **Card Priority** in Next upgrades ranks new cards and Blooms by how much they improve your team. Exclude a card to see the next best pick without rerunning the search.
-- **Team Optimizer** uses less memory and shows elapsed time and estimated time remaining during searches.
+- **Team Optimizer** searches faster on CPU and GPU, especially Quick Top and All Leaders.
+- **Board plans** avoid unnecessary unlocks and resets, and favor cheaper plans when scores are nearly tied.
+- **Card Priority** and **Next upgrades** check what your current cards can achieve before crediting a new card or Bloom.
+- **Song scoring** handles group bonuses more accurately and keeps singer information up to date as new songs arrive.
 
 ## Fixes
 
-- Various bug fixes and stability improvements.
+- Fixed GPU searches getting stuck and other stability issues.

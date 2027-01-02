@@ -142,6 +142,42 @@ export function refineFundedConnects(data,options,current,order,roster,songs,act
   return current;
 }
 
+// Treat a transfer chain as one edit. Yield lazily so that two chains
+// sharing a Board see the latest accepted assignments on that Board.
+export function* originalConnectGroups(plan,details,read){
+  const slots=[],byCard=new Map();
+  for(const {owner,connects} of plan.changes)for(const {socket} of connects){
+    const info=details(owner);
+    if(!info||info.locked)continue;
+    const before=info.original.cards[socket],after=read(owner).cards[socket];
+    if(before===after)continue;
+    const slot={owner,info,socket,before,after};
+    slots.push(slot);
+    for(const id of [before,after])if(id){
+      if(!byCard.has(id))byCard.set(id,[]);
+      byCard.get(id).push(slot);
+    }
+  }
+  const seen=new Set();
+  for(const first of slots){
+    if(seen.has(first))continue;
+    const linked=new Set([first]),updates=new Map();
+    for(const slot of linked){
+      seen.add(slot);
+      for(const id of [slot.before,slot.after])for(const other of byCard.get(id)??[])linked.add(other);
+      const {owner,info,socket,before}=slot;
+      if(!updates.has(owner)){
+        const board=read(owner);
+        updates.set(owner,{info,board:{...board,cards:{...board.cards}}});
+      }
+      const {cards}=updates.get(owner).board;
+      if(before)cards[socket]=before;
+      else delete cards[socket];
+    }
+    yield updates;
+  }
+}
+
 // Put an otherwise unused card back only in its own still-open slot. Place it
 // before the optimizer's assignments so their overlapping coverage wins.
 export function restoreUnusedConnects(data,account,boards,accept){

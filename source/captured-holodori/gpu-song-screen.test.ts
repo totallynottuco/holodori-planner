@@ -1,6 +1,69 @@
 import {expect,it,vi} from 'vitest';
 import data from '../hololive/scoring-reviewed/compact/solver-data.json';
 import {createCpuBoardPlanner,createGpuTeamOptimizer,scoreGpuBatches} from './gpu-team-optimizer';
+import {searchGpuNextUpgrades} from './gpu-next-upgrades';
+
+it.each(['CPU','GPU'])('keeps distinct Next upgrades through both %s cuts when one card wins many lineups',async backend=>{
+  // Five possible replacements per acquisition. The strongest candidate
+  // arrives in batch two. Three in batch one have 15 strong lineups and
+  // would fill a 12-team cut before the fifth-best reward, a Bloom.
+  const cards=Array.from({length:27},(_,i)=>({
+    id:'c'+i,characterId:'m'+i,maxLevel:80,maxBloom:Number(i===4),
+    power:i<5?10:i<=7?100-i:i===26?110:1,
+  }));
+  const owned=Object.fromEntries(cards.slice(0,5).map(c=>[c.id,{owned:true,level:80,bloom:0}]));
+  const stats=new Map(cards.map(c=>[c.id,{performance:c.power,technique:0,sense:0}]));
+  const scorer=({account}:{account:{owned:typeof owned}})=>{
+    const score=(lineup:typeof cards,outfitId:string,leaderChar:string)=>{
+      const value=lineup.reduce((sum,c)=>sum+c.power+account.owned[c.id].bloom*10,0);
+      return {order:lineup.map(c=>c.id),outfitId,leaderChar,value,score:value};
+    };
+    return {context:{stats},score,gpuTrial:score};
+  };
+  const rank=backend==='CPU'?null:(_:unknown,count:number,create:(i:number)=>unknown)=>
+    scoreGpuBatches(count,create,async(batch:unknown[])=>batch);
+  const result=await searchGpuNextUpgrades({
+    data:{cards,costumes:{basic:{characterId:'other',isDefault:true}}},
+    payload:{options:{sortBy:'avg',topN:5},account:{owned,ranks:{},boards:{}},extras:{nextCount:1}},
+    scorer,rank,
+  });
+  expect(result.baseline).toBe(50);
+  expect(result.results.map((row:{pulls:{id:string}[]})=>row.pulls[0].id)).toEqual(['c26','c5','c6','c7','c4']);
+  expect(result.results[4].pulls).toEqual([{id:'c4',level:80,bloom:1,copies:1,new:false}]);
+  expect(result.results[4].value).toBe(60);
+});
+
+it('streams Next upgrades scenarios without changing the best cards or their scores',async()=>{
+  const cards=Array.from({length:18},(_,i)=>({id:'c'+i,characterId:'m'+i,maxLevel:80,maxBloom:0,power:i+1}));
+  const owned=Object.fromEntries(cards.slice(0,5).map(c=>[c.id,{owned:true,level:80,bloom:0}]));
+  const stats=new Map(cards.map(c=>[c.id,{performance:c.power,technique:0,sense:0}]));
+  const score=(lineup:typeof cards,outfitId:string,leaderChar:string)=>{
+    const value=lineup.reduce((sum,c)=>sum+c.power,0);
+    return {order:lineup.map(c=>c.id),outfitId,leaderChar,value,score:value};
+  };
+  let pending=0,peak=0;
+  const scorer=()=>({context:{stats},score,gpuTrial:(lineup:typeof cards,outfitId:string,leaderChar:string)=>{
+    peak=Math.max(peak,++pending);
+    return {...score(lineup,outfitId,leaderChar),windows:new Array(24)};
+  }});
+  const setup={
+    data:{cards,costumes:{basic:{characterId:'other',isDefault:true}}},
+    payload:{options:{sortBy:'avg',topN:5},account:{owned,ranks:{},boards:{}},extras:{nextCount:1}},scorer,
+  };
+  const expected=await searchGpuNextUpgrades(setup);
+  const result=await searchGpuNextUpgrades({...setup,
+    rank:(_:unknown,count:number,create:(i:number)=>unknown)=>scoreGpuBatches(count,create,async(batch:unknown[])=>{
+      pending-=batch.length;
+      return batch;
+    }),
+  });
+  expect(peak).toBe(64);
+  expect(pending).toBe(0);
+  expect(result).toEqual(expected);
+  expect(result.baseline).toBe(15);
+  expect(result.results[0].candidateId).toBe('c17');
+  expect(result.results[0].value).toBe(32);
+});
 
 it('streams chart schedules before all trials are created and preserves their original order',async()=>{
   const count=1600;

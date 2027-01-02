@@ -3,6 +3,7 @@ import {createReferenceScoreContext,evaluateReferenceTeam,referenceUnitBonusTota
 import {finalistOrders} from './finalist-orders.js';
 import {finalistRoster} from './finalist-context.js';
 import {boardPlanningBaseline} from './board-protection';
+import {compareEffort} from './optimizer-score-order.js';
 import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
 
 export {referenceUnitScreenValue as evaluateUnitScoreValue} from './reference-rating-math';
@@ -65,8 +66,8 @@ export function resultFormationReader(data,payload,pc=payload.options.pc){
   };
 }
 
-export function compareUnitScore(a,b) {
-  return b.displayUnitScore-a.displayUnitScore || (a.plan?.resetCount??0)-(b.plan?.resetCount??0) ||
+export function compareUnitScore(a,b,boardOpt,data) {
+  return b.displayUnitScore-a.displayUnitScore || compareEffort(a.plan,b.plan,boardOpt,data) ||
     a.order.join('|').localeCompare(b.order.join('|')) ||
     a.outfitId.localeCompare(b.outfitId);
 }
@@ -103,7 +104,7 @@ export function finalizeUnitScoreOrders(data,payload,rows) {
         after:{...row.plan.after,...winner,...('value' in row.plan.after?{value:winner.displayUnitScore}:{})}};
     }
     return result;
-  }).sort(compareUnitScore);
+  }).sort((a,b)=>compareUnitScore(a,b,payload.boardOpt,data));
 }
 
 export function searchUnitScore(data,payload,seeds,{progress=()=>{},screeningContext,memo}={}) {

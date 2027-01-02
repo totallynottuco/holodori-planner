@@ -10,6 +10,12 @@ const position=(x,y)=>x+','+y;
 const sum=(rows,value)=>rows.reduce((total,row)=>total+value(row),0);
 const boardGeometry=new WeakMap();
 
+function samePurchases(ids,nodes){
+  if(ids.length!==nodes.length)return false;
+  for(let i=0;i<ids.length;i++)if(ids[i]!==nodes[i])return false;
+  return true;
+}
+
 function geometryFor(nodes,dreamRank) {
   const previous=boardGeometry.get(nodes);
   if(previous&&previous.dreamRank===dreamRank)return previous;
@@ -38,7 +44,7 @@ export function boardState(nodes,save,dreamRank) {
   // Reachability depends on purchases, not socket assignments. Some editors
   // reuse the array, so compare its contents before reusing a traversal.
   const previous=geometry.states.get(save.nodes);
-  if(previous&&previous.ids.length===save.nodes.length&&previous.ids.every((id,i)=>save.nodes[i]===id))
+  if(previous&&samePurchases(previous.ids,save.nodes))
     return previous.state;
   const purchased=new Set();
   let spent=0;
@@ -61,7 +67,19 @@ export function boardReachability(nodes,save,dreamRank) {
 // Find all cuts in one pass over the purchased graph. A DFS child is
 // severed only when its subtree has no route above the removed node.
 export function boardResetCuts(nodes,save,dreamRank){
-  const {root,byId,neighbors}=geometryFor(nodes,dreamRank);
+  const geometry=geometryFor(nodes,dreamRank);
+  // The scorer, donor search and final spending check revisit the same
+  // purchases with different Connects. Cuts are read-only. Retain only two
+  // layouts per topology and rank since a long branch has many descendants.
+  const recent=geometry.recentCuts;
+  if(recent&&samePurchases(recent.ids,save.nodes))return recent.cuts;
+  const older=geometry.olderCuts;
+  if(older&&samePurchases(older.ids,save.nodes)){
+    geometry.olderCuts=recent;
+    geometry.recentCuts=older;
+    return older.cuts;
+  }
+  const {root,byId,neighbors}=geometry;
   const purchased=new Set(save.nodes);
   if(save.nodes.some(id=>!byId.has(id)))return null;
   const free=node=>node.pts===0&&(node.lock==null||node.lock<=dreamRank);
@@ -97,6 +115,8 @@ export function boardResetCuts(nodes,save,dreamRank){
     if(!free(record.node))cuts.get(id).push(id);
     for(let cut=record.ancestor;cut;cut=cut.ancestor)cuts.get(cut.node.id).push(id);
   }
+  geometry.olderCuts=recent;
+  geometry.recentCuts={ids:save.nodes.slice(),cuts};
   return cuts;
 }
 

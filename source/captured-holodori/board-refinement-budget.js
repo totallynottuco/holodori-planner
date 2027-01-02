@@ -2,22 +2,20 @@ import {boardChanges} from './saved-boards';
 import {preservesBoard} from './board-protection';
 import {boardReachability} from './unit-score-board-search';
 
-const edits=plan=>plan.changes.reduce((n,c)=>n+c.buys.length+c.connects.length,0);
-const resetOwners=plan=>plan.changes.filter(c=>c.resets.length).length;
+export {compareEffort} from './optimizer-score-order.js';
 
 // Reprice the affected Boards against the search baseline, not the trial layout.
 // Cancelling a planned unlock releases its cost but earns no refund or reset.
 export function fund(plan,updates,options){
-  const bought={...plan.bought},refunded={...plan.refunded},saves={...plan.saves};
+  const replacements=[];
   let resetCount=plan.resetCount;
-  const changes=plan.changes.filter(change=>!updates.has(change.owner));
   for(const [owner,{info,board}] of updates){
     const {original,byId,nodes,budget,dreamRank}=info;
     if(new Set(board.nodes).size!==board.nodes.length||original.nodes.some(id=>!byId.has(id))||
       !preservesBoard(options,owner,original,board))return;
     const state=boardReachability(nodes,board,dreamRank);
-    if(!state||state.spent>budget||[...board.nodes,...Object.keys(board.cards)].some(id=>!state.active.has(id)))return;
-    if(Object.keys(board.cards).some(id=>!byId.get(id)?.socket))return;
+    if(!state||state.spent>budget||board.nodes.some(id=>!state.active.has(id)))return;
+    for(const id of Object.keys(board.cards))if(!state.active.has(id)||!byId.get(id)?.socket)return;
     const buys=[],resets=[],connects=[];
     for(const {kind,id,card} of boardChanges(original,board)){
       if(kind==='connect')connects.push({socket:id,cardId:card??null});
@@ -27,29 +25,31 @@ export function fund(plan,updates,options){
         (kind==='buy'?buys:resets).push(id);
       }
     }
-    const account=(change,sign)=>{
-      resetCount+=sign*change.resets.length;
-      for(const [ids,ledger] of [[change.buys,bought],[change.resets,refunded]]){
-        if(ledger===refunded&&options.noRefund)continue;
-        for(const id of ids)for(const item of byId.get(id).items)
-          ledger[item.id]=(ledger[item.id]??0)+sign*item.qty;
-      }
-    };
     const previous=plan.changes.find(c=>c.owner===owner);
-    if(previous)account(previous,-1);
-    if(buys.length||resets.length||connects.length){
-      const change={owner,buys,resets,connects,ptsBudget:budget,ptsSpent:state.spent};
-      changes.push(change);
-      account(change,1);
-    }
-    saves[owner]=board;
+    resetCount+=resets.length-(previous?.resets.length??0);
+    const change=buys.length||resets.length||connects.length?
+      {owner,buys,resets,connects,ptsBudget:budget,ptsSpent:state.spent}:null;
+    replacements.push({previous,change,byId});
   }
-  if(options.maxResets>=0&&resetCount>options.maxResets||!options.infiniteMaterials&&
-    Object.entries(bought).some(([id,qty])=>qty>(options.materials[id]??0)+(refunded[id]??0)))return;
-  return {...plan,saves,bought,refunded,resetCount,changes};
-}
+  if(options.maxResets>=0&&resetCount>options.maxResets)return;
 
-export function compareEffort(a,b,options){
-  return (options.preferFewerResetBoards?resetOwners(a)-resetOwners(b):0)||
-    a.resetCount-b.resetCount||edits(a)-edits(b);
+  // A paired transfer may be affordable only after its last donor.
+  // Price the entire transaction before copying the full roster.
+  const bought={...plan.bought},refunded={...plan.refunded};
+  function account(change,byId,sign){
+    for(const id of change.buys)for(const item of byId.get(id).items)
+      bought[item.id]=(bought[item.id]??0)+sign*item.qty;
+    if(!options.noRefund)for(const id of change.resets)for(const item of byId.get(id).items)
+      refunded[item.id]=(refunded[item.id]??0)+sign*item.qty;
+  }
+  for(const {previous,change,byId} of replacements){
+    if(previous)account(previous,byId,-1);
+    if(change)account(change,byId,1);
+  }
+  if(!options.infiniteMaterials)for(const id in bought)
+    if(bought[id]>(options.materials[id]??0)+(refunded[id]??0))return;
+  const saves={...plan.saves},changes=plan.changes.filter(change=>!updates.has(change.owner));
+  for(const [owner,{board}] of updates)saves[owner]=board;
+  for(const {change} of replacements)if(change)changes.push(change);
+  return {...plan,saves,bought,refunded,resetCount,changes};
 }

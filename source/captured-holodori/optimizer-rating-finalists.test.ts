@@ -250,10 +250,17 @@ it('replays conditional Board layouts in a batch exactly as each chart scores in
       const layout={...base,allSongEffects:[...base.allSongEffects,...additions]};
       const batch=referenceChartBatch(match(layout));
       const boardBatch=match.batch(layout);
+      // Share chart membership while changing a layout-specific limit.
+      // Alternate the two batches to catch leaked context or cached bonuses.
+      const capped={...layout,data:{...data,boardLimits:{...data.boardLimits,songBonus:0}}};
+      const cappedBatch=match.batch(capped);
       for(const activeLeader of [leader,team[1].characterId]){
         const expected=charts.map(({song,chart})=>
           evaluateReferenceTeam(withReferenceChart(layout,song,chart),team,outfitId,activeLeader));
         expect(batch([0,1,2,3],team,outfitId,activeLeader,undefined)).toEqual(expected);
+        expect(boardBatch([0,1,2,3],team,outfitId,activeLeader,undefined)).toEqual(expected);
+        expect(cappedBatch([0,1,2,3],team,outfitId,activeLeader,undefined)).toEqual(charts.map(({song,chart})=>
+          evaluateReferenceTeam(withReferenceChart(capped,song,chart),team,outfitId,activeLeader)));
         expect(boardBatch([0,1,2,3],team,outfitId,activeLeader,undefined)).toEqual(expected);
         const weights=[.1,.2,.3,.4];
         const aggregate=boardBatch([0,1,2,3],team,outfitId,activeLeader,undefined,true,weights);

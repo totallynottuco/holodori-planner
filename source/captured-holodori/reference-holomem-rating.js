@@ -7,7 +7,8 @@ import {refineBoardRows} from './board-finalists.js';
 import {boardPlanningBaseline} from './board-protection.js';
 import {compareLeaderboardPlaces,projectedLeaderboardPlace} from './leaderboard-placement.js';
 
-import {ratingFor,ratingTotals,compareRatingTotals,compareSongResults} from './optimizer-score-order.js';
+import {ratingFor,ratingTotals,compareRatingTotals,compareSongResults,compareEffort,boardCostSummary} from './optimizer-score-order.js';
+import {orderByBoardCost} from './board-spending.js';
 const sum = values => values.reduce((total,value)=>total+value,0);
 const bounded = (value,fallback,min,max) => Math.min(max,Math.max(min,Math.trunc(value)||fallback));
 const scoreMetric = (song,chart) => (chart.coefficient??0)*(chart.scoreMult??referenceComboAverage(song.comboCurve,chart.notes||1));
@@ -93,6 +94,9 @@ export async function forecastRating(data,payload,input,candidates,{solve,plan,m
   const keys=mobile&&charts.flatMap(({song,charts})=>charts.map(chart=>mobileKey(song,chart)));
   const existing=[],projected=[];
   const scoresAt=(rows,i)=>Math.max(...rows.map(row=>row[i]));
+  const rating=scores=>sum([...scores].sort((a,b)=>b-a).slice(0,3).map(ratingFor));
+  const best=rows=>input.ratingMerge?Math.max(...rows.map(rating)):rating(charts.map((_,i)=>scoresAt(rows,i)));
+  let beforeProbe;
   async function screen({song,chart},alternate=false){
     const query={...payload,account:scoutAccount,boardOpt:null,ratingScout:true,limits:{...payload.limits,jointBoards:false},
       extras:next?{...payload.extras,nextCount:1}:payload.extras,
@@ -144,12 +148,15 @@ export async function forecastRating(data,payload,input,candidates,{solve,plan,m
       const remaining=candidates.map(({song},index)=>({song,index,score:scoresAt(scores,index)}))
         .filter(({song})=>!groups.has(keyFor(song))).sort((a,b)=>b.score-a.score);
       const probe=remaining.find(({song})=>tried.every(other=>other.singerType!==song.singerType))??remaining[0];
-      if(probe)await screen(candidates[probe.index],true);
+      if(probe){
+        beforeProbe=best(scores);
+        await screen(candidates[probe.index],true);
+      }
     }
   }
-  const rating=scores=>sum([...scores].sort((a,b)=>b-a).slice(0,3).map(ratingFor));
-  const best=rows=>input.ratingMerge?Math.max(...rows.map(rating)):rating(charts.map((_,i)=>scoresAt(rows,i)));
-  return {current:best(existing),potential:best([...existing,...projected])};
+  const potential=best([...existing,...projected]);
+  return {current:best(existing),potential,
+    ...(beforeProbe!=null&&potential>beforeProbe?{probeGain:potential-beforeProbe}:{})};
 }
 
 export function shortlistRatingLeaders(forecasts,limit,standings){
@@ -165,15 +172,23 @@ export function shortlistRatingLeaders(forecasts,limit,standings){
   const chosen=new Set(byPotential.slice(0,depth));
   const cutoff=byPotential[depth-1];
   const cutoffPlace=places.get(cutoff)?.potential;
+  const last=byPotential[Math.min(depth+reserve,byPotential.length)-1];
+  const lastPlace=places.get(last)?.potential;
   const near=byPotential.slice(depth).map(row=>{
     const upper=row.forecast.potential/.985;
-    return {row,upper,place:place(row,upper)};
+    // Applying an identical uncertainty factor to everyone just reproduces
+    // the original rating order. When changing the singer group is still
+    // finding gains, let it challenge a reserve slot within that same band.
+    const estimate=Math.min(upper,row.forecast.potential+(row.forecast.probeGain??0));
+    return {row,upper,estimate,place:place(row,upper)};
   });
-  if(cutoffPlace)near.sort((a,b)=>compareLeaderboardPlaces(a.place,b.place)||b.upper-a.upper);
-  for(const {row,upper,place:possible} of near){
+  near.sort((a,b)=>compareLeaderboardPlaces(a.place,b.place)||b.estimate-a.estimate||b.upper-a.upper);
+  for(const {row,upper,estimate,place:possible} of near){
     if(chosen.size>=depth+reserve)break;
     const placement=cutoffPlace?compareLeaderboardPlaces(possible,cutoffPlace):0;
-    if(placement<0||!placement&&upper>=cutoff.forecast.potential)chosen.add(row);
+    if(placement<0||!placement&&upper>=cutoff.forecast.potential||
+        (estimate>row.forecast.potential&&estimate>last.forecast.potential&&
+          (!lastPlace||compareLeaderboardPlaces(place(row,estimate),lastPlace)<=0)))chosen.add(row);
   }
   for(const row of byCurrent.slice(0,limit)){
     if(chosen.size>=depth+reserve)break;
@@ -243,7 +258,7 @@ export async function searchReferenceRating(data,payload,input,{solve,plan,refin
   const leader = input.leaderCharacterId||payload.options.leaderChar;
   if(!leader)throw Error('Choose a Holomem to calculate rating.');
   const options = {...payload.options,ratingSearch:true,leaderChar:leader,leaderInvitedOnly:false,leaderAllHolomems:false,pc:false};
-  const compare=(a,b)=>compareSongResults(a,b,options);
+  const compare=(a,b)=>compareSongResults(a,b,options,0,0)||compareEffort(a.plan,b.plan,payload.boardOpt,data);
   const compareGroups=(a,b)=>compare(a.results[0],b.results[0]);
   const scoreKey = options.sortBy==='max'?'maxScore':'score';
   const byMax = scoreKey==='maxScore';
@@ -285,7 +300,8 @@ export async function searchReferenceRating(data,payload,input,{solve,plan,refin
   const planChart = (candidate,rows,phase,overrides={},maxRows=96)=>
     plan(chartPayload(candidate,overrides),rows,phase,{maxRows,fullCount:Math.max(12,teamsPerSong)});
   const combinePlans = (rows,plans=[])=>rows.map((row,index)=>({row,plan:plans[index]??null}))
-    .sort((a,b)=>compareSongResults(a.plan?.after??a.row,b.plan?.after??b.row,options,a.plan?.resetCount,b.plan?.resetCount));
+    .sort((a,b)=>compareSongResults(a.plan?.after??a.row,b.plan?.after??b.row,options,0,0)||
+      compareEffort(a.plan??a.row.plan,b.plan??b.row.plan,boardOpt,data));
   const view=!nextMode&&!mobile&&ratingContexts(data,account);
   const replay=view&&optimizeBoards?ratingReplays():bestRatingOrder;
   const scoreContext = (candidate,boards=startingBoards,owned=account.owned,ranks=account.ranks)=>{
@@ -439,7 +455,7 @@ export async function searchReferenceRating(data,payload,input,{solve,plan,refin
     })).slice(0,boardCandidates??Math.max(options.topN,8));
     if(!ranked.length)return empty;
     const plans = optimizeBoards&&!nextMode?await planChart(selected[0],ranked,phase('Planning Boards',true),{lbCharts},ranked.length):[];
-    const compareMerged=(a,b)=>compareRatingTotals(a,b)||(a.result?.plan?.resetCount??0)-(b.result?.plan?.resetCount??0);
+    const compareMerged=(a,b)=>compareRatingTotals(a,b)||compareEffort(a.result?.plan,b.result?.plan,boardOpt,data);
     const rows = [];
     // Keep the original shortlist for order search. Even on fixed Boards the
     // best order can score on a song or difficulty that the scout passed over.
@@ -503,9 +519,11 @@ export async function searchReferenceRating(data,payload,input,{solve,plan,refin
       for(const row of alternatives)rows.push(evaluateLayout(row,row.plan));
       rows.sort(compareMerged);
     }
-    const finalists=bestSetups(rows,entry=>entry.result).slice(0,options.topN).map(row=>row.result);
+    const query=chartPayload(selected[0],{lbCharts});
+    const ordered=orderByBoardCost(rows.map(row=>row.result),query,data,true);
+    const finalists=bestSetups(ordered,row=>row).slice(0,options.topN);
     onProgress(0,finalists.length,.96,'Checking final Boards');
-    const results=refineBoardRows(data,chartPayload(selected[0],{lbCharts}),finalists,{
+    const results=refineBoardRows(data,query,finalists,{
       mergedCharts:selected,verify:row=>evaluateLayout(row,row.plan).result,
     });
     return {...empty,ratingTotal:results[0]?.rating??0,ratingContributors:results[0]?.ratingContributors,ratingResets:results[0]?.plan?.resetCount??0,results,
@@ -797,19 +815,27 @@ export async function searchReferenceRating(data,payload,input,{solve,plan,refin
       const challenge=checkedDifficulties.get(row);
       if(!challenge)continue;
       const choice={...candidate,chart:challenge};
-      const results=group.results.map(team=>replayDifficulty(choice,team)).sort(compare);
-      if(compare(results[0],row)<0)groups.set(candidate.song.id,{
-        ...chartDescription(candidate.song,challenge),rating:results[0].rating,best:scoreOf(results[0]),results,
-      });
+      const changed=group.results.map(team=>replayDifficulty(choice,team.plan?.scoreAnchor?
+        {...team,plan:{...team.plan,scoreAnchor:undefined}}:team)).sort(compare);
+      if(compare(changed[0],row)<0){
+        // A better difficulty can have different skill windows. Re-audit
+        // the purchases on that chart, with its own original score.
+        const results=optimizeBoards?refineBoardRows(data,chartPayload(choice),changed,{
+          costOnly:true,verify:trial=>replayDifficulty(choice,trial),
+        }):changed;
+        groups.set(candidate.song.id,{
+          ...chartDescription(candidate.song,challenge),rating:results[0].rating,best:scoreOf(results[0]),results,
+        });
+      }
     }
   }
   const ranked = [...groups.values()].sort(compareGroups);
   return {...empty,ratingTotal:sum(ranked.slice(0,3).map(group=>group.rating)),
     ratingResets:sum(ranked.slice(0,3).map(group=>group.results[0].plan?.resetCount??0)),
     ratingContributors:ranked.slice(0,3).map(({results,best,...chart},index)=>({...chart,score:best,
-      ...(boardOpt?.preferFewerResetBoards&&index>=songCount?{
-        resetOwners:(results[0].plan?.changes??[]).filter(c=>c.resets.length).map(c=>c.owner),
-        resetCount:results[0].plan?.resetCount??0,
+      ...(boardOpt&&index>=songCount?{
+        ...(boardOpt.preferFewerResetBoards?{resetOwners:(results[0].plan?.changes??[]).filter(c=>c.resets.length).map(c=>c.owner)}:{}),
+        boardCost:boardCostSummary([results[0].plan],data),
       }:{}),
       otherScore:mobile?results[0].reviewedScore[byMax?'average':'maximum']:results[0][byMax?'score':'maxScore']})),
     ratingGroups:ranked.slice(0,songCount)};

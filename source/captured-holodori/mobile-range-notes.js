@@ -73,10 +73,15 @@ function prepareNoteTable(chart,evidence,songCoefficient){
     count:times.length,classes,stride};
 }
 
+// Each cached span keeps two endpoints and up to eight packed pairs
+// (24-bit occurrence count, 8-bit note class). Wider spans use the normal scan.
+const spanSlots=256,spanWidth=10;
+
 // Lease one sweep buffer per worker. Only a successful, cleaned-up sweep
 // returns it, so a failed run or nested preview cannot leak windows.
 function sweepBuffer(){
   return {edges:[],indices:[],bits:new Uint32Array(64),rows:[],open:[],outcomes:[],
+    spans:new Uint32Array(spanSlots*spanWidth),
     counts:new Uint32Array(256),order:new Uint8Array(256)};
 }
 let scratch;
@@ -88,7 +93,7 @@ function expectedAward(id,survival,base,outcomes){
 
 // Inputs may contain projected formation modifiers. Notes, half-open windows,
 // float32 awards and strongest-successful-Active probabilities use Mobile rules.
-export function scoreMobileWindows(table,windows,awards,collectSegment){
+export function scoreMobileWindows(table,windows,awards,collectSegment,sweep=false){
   const buffer=scratch??sweepBuffer();
   scratch=null;
   const {edges,indices,rows,open,outcomes,counts,order}=buffer;
@@ -98,6 +103,13 @@ export function scoreMobileWindows(table,windows,awards,collectSegment){
   const words=Math.ceil(table.count/32);
   if(buffer.bits.length<words)buffer.bits=new Uint32Array(words);
   const bits=buffer.bits;
+  // Adjacent slot permutations share most Active boundaries. Retain only
+  // 256 exact spans of the current immutable chart, in first-note order.
+  const spans=sweep?buffer.spans:null;
+  if(spans&&buffer.classes!==table.classes){
+    spans.fill(0);
+    buffer.classes=table.classes;
+  }
   const base=awards(0);
   let used=0,nextTie=0;
   function edge(index){
@@ -163,9 +175,24 @@ export function scoreMobileWindows(table,windows,awards,collectSegment){
     // Successive spans partition the chart. Count every note just once in
     // one reusable histogram, preserving first-seen order for float sums.
     let size=0;
-    for(let j=start;j<end;j++){
-      const id=table.classes[j];
-      if(counts[id]++===0)order[size++]=id;
+    const slot=(start%spanSlots)*spanWidth;
+    if(spans&&spans[slot]===start&&spans[slot+1]===end){
+      for(let k=slot+2;k<slot+spanWidth&&spans[k];k++){
+        const packed=spans[k],id=packed&255;
+        order[size++]=id;
+        counts[id]=packed>>>8;
+      }
+    }else{
+      for(let j=start;j<end;j++){
+        const id=table.classes[j];
+        if(counts[id]++===0)order[size++]=id;
+      }
+      if(spans&&size<=spanWidth-2&&end-start<0x1000000){
+        spans[slot]=start;
+        spans[slot+1]=end;
+        for(let k=0;k<size;k++)spans[slot+2+k]=counts[order[k]]<<8|order[k];
+        if(size<spanWidth-2)spans[slot+2+size]=0;
+      }
     }
     if(collectSegment){
       const total=points=>{

@@ -1734,7 +1734,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         }};
         try{
           const sharedGpu=useGpu&&this.ratingBatch&&this.ratingLeaderIds.length>1;
-          const monitorMemory=sharedGpu||message.input.options.goal==='next';
+          const reviewedRange=this.objective==='score'&&options.scoringMode==='generic'&&!options.pc;
+          const monitorMemory=sharedGpu||message.input.options.goal==='next'||reviewedRange;
           const [source,standings,available]=await Promise.all([
             window.__holodoriDesktop.optimizerCatalogSource(clone(this.optimizerSource)??null),
             ratingPlacementRegion?this.ratingPlacementSnapshot(ratingPlacementRegion,message.input.ratingLeaderIds):null,
@@ -1742,6 +1743,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           ]);
           if(workers.get(this)!==worker)return;
           if(monitorMemory&&!this.monitorSearchMemory(worker,available))return;
+          if(reviewedRange)message.rangeMemoryMiB=available;
           message.source=source;
           if(standings){
             this.resultContext.ratingPlacementStandings=standings;
@@ -3498,8 +3500,9 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
         });
       };
       const unitUpgrades=resultMode==='next'&&resultObjective==='unitScore';
-      const resultBaseline=Number.isFinite(this.result?.baseline)&&resultMode==='next'&&(unitUpgrades||
-        resultObjective==='score'&&(!this.resultContext?.charts.length||this.resultContext?.sortBy==='avg'));
+      const resultBaseline=Number.isFinite(this.result?.baseline)&&resultMode==='next'&&(unitUpgrades||resultObjective==='score');
+      const upgradeByMax=this.resultContext?.sortBy==='max';
+      const upgradeScore=upgradeByMax?maxOf:scoreOf;
       const lineupRatingMetric=(team,group,ratingResult)=>{
         const metric=summaryMetric('Holomem rating',team.rating);
         if(!ratingResult)return metric;
@@ -3558,8 +3561,8 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
           ]) : null,
           resultBaseline&&unitUpgrades?caption(`+${count(team.displayUnitScore-this.result.baseline)} Unit Score vs. current best`):
           resultBaseline ?
-            caption(Math.abs(scoreOf(team)-this.result.baseline)<.5?'Matches the current best':
-              `${count(Math.abs(scoreOf(team)-this.result.baseline))} points ${scoreOf(team)>this.result.baseline?'above':'below'} current best`):null,
+            caption(Math.abs(upgradeScore(team)-this.result.baseline)<.5?'Matches the current best':
+              `${count(Math.abs(upgradeScore(team)-this.result.baseline))} points ${upgradeScore(team)>this.result.baseline?'above':'below'} current best`):null,
           upgrades(team),boardPlan(team,group),
         ]),
       ]));
@@ -4185,7 +4188,7 @@ export function createTeamOptimizer({h,vnode,resolve,Search,Dialog,Toggle,Overla
               h('ul',{class:'holo-team-board-warnings'},this.result.boardWarnings.map(warning=>h('li',{key:warning},warning))),
             ]):null,
             resultBaseline ?
-              caption(`Current best · ${count(this.result.baseline)} ${unitUpgrades?'Unit Score':'estimated average song score'}`) : null,
+              caption(`Current best · ${count(this.result.baseline)} ${unitUpgrades?'Unit Score':upgradeByMax?'estimated max score':'estimated average song score'}`) : null,
             this.result.priority?priorityResults(this,{h,button,icon,cardThumbnail,inputClass,
               inspect:row=>[
                 ['available','affordable'].includes(this.resultContext?.nextAcquisition)?

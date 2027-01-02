@@ -187,9 +187,16 @@ class PipelineTests(unittest.TestCase):
 
     def test_reject_unreviewed_paths(self):
         with patch.object(pipeline,"git",return_value=""):
-            for name in ["../secrets.env","profiles/main.json","scripts/../keys.py","source/game.bin"]:
+            for name in ["../secrets.env","profiles/main.json","scripts/../keys.py","source/game.bin",
+                         "source/hololive/vendor/shared/unreviewed.ts","source/hololive/vendor/shared/song-singers.json"]:
                 with self.assertRaisesRegex(ValueError,"public code file"):
                     pipeline.source_paths([name])
+
+    def test_explicit_singer_rules(self):
+        name = "source/hololive/vendor/shared/song-singers.ts"
+        with patch.object(pipeline,"git",return_value=""):
+            self.assertNotIn(name,pipeline.source_paths([]))
+            self.assertIn(name,pipeline.source_paths([name]))
 
     def test_first_build_failure_restores_version_files_and_notes(self):
         with tempfile.TemporaryDirectory() as directory:

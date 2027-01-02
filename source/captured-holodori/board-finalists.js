@@ -2,6 +2,7 @@ import {createTimelineMemo} from './reference-timeline-cache.js';
 import {boardPlanningBaseline,preservesBoardProtection} from './board-protection';
 import {compareEffort} from './board-refinement-budget';
 import {refineSingerBoards} from './singer-board-refinement';
+import {isAllSong} from '../hololive/vendor/shared/song-singers';
 import {refineResources} from './board-resource-trades';
 import {completeBoardPlan,trimBoardPurchases} from './board-completion';
 import {consolidateResetBoards} from './reset-board-consolidation';
@@ -10,9 +11,10 @@ import {finalistRoster} from './finalist-context';
 import {compareSongResults,compareRatingTotals,ratingFor,ratingTotals} from './optimizer-score-order';
 import {createReferenceScoreContext,evaluateReferenceTeam,referenceChartMatcher,
   referenceMobileEffectWarnings,referenceRangeCharts,referenceBoardSongMatches,referenceSongBonus} from './reference-rating-math';
-import {averageChartRows,boardRangeCharts} from './mobile-chart-average';
+import {averageChartRows,boardRangeCharts,rangeCostScorer} from './mobile-chart-average';
 import {evaluateUnitScore} from './unit-score-search';
 import {boardTrialData} from './unit-score-board-search';
+import {reduceBoardSpending} from './board-spending';
 
 const noChanges={changes:[],resetCount:0};
 const primary=options=>options.sortBy==='max'?'maxScore':'score';
@@ -66,15 +68,16 @@ export function compareFinalBoards(a,b,payload,merged=false,payout){
 
 // Search only the funded formation. Specialized scorers (per-note, merged,
 // reviewed and stage) must accept the replacement on their own full objective.
-export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,rangeTrials}={}){
+export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,rangeTrials,costOnly=false,rangeResources}={}){
   const {account,boardOpt:opt}=payload;
-  if(!opt?.branches?.length||!rows.length||!data.boardPointLadder)return rows;
+  if(!opt||!rows.length||!data.boardPointLadder)return rows;
   const unit=opt.objective==='unitScore',merged=!!mergedCharts;
   const options=unit?{...payload.options,scoringMode:'unit',songId:null,eventPoints:false,eventBonus:false}:payload.options;
   const cards=new Map(data.cards.map(card=>[card.id,card]));
   const compare=(a,b)=>compareFinalBoards(a,b,payload,merged);
   const finalCompare=payout?(a,b)=>compareFinalBoards(a,b,payload,merged,payout):compare;
   const generic=options.scoringMode==='generic'&&!merged;
+  const range=generic?referenceRangeCharts(data,options):null;
   // Only screen the range here. Its winner must still pass the full chart
   // evaluation in verify, including any charts absent from the sample.
   let charts=mergedCharts??(generic&&(verify||rangeTrials)?boardRangeCharts(data,payload):null);
@@ -86,6 +89,16 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
       return {...sorted[index],weight:1/8};
     });
   }
+  // Duration sampling can miss the entire ALL category. Give its yellow
+  // path proposals a representative at their actual share of the range.
+  if(range?.length&&charts?.length&&opt.branches?.includes('yellow')&&!charts.some(c=>isAllSong(c.song))){
+    const ensemble=range.filter(c=>isAllSong(c.song)).sort((a,b)=>a.chart.seconds-b.chart.seconds);
+    if(ensemble.length){
+      const weight=ensemble.length/range.length;
+      charts=charts.map(c=>({...c,weight:c.weight*(1-weight)}));
+      charts.push({...ensemble[Math.floor(ensemble.length/2)],weight});
+    }
+  }
   const match=charts?.length?referenceChartMatcher(data,charts):null;
   // Most material trades change power, not the skill timeline. Reuse its
   // exact windows across those trials, scoped to this one finalist group.
@@ -93,7 +106,7 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
   const indices=charts?.map((_,i)=>i);
   const key=primary(options),other=key==='score'?'maxScore':'score';
   const songs=charts?.length?[...new Set(charts.map(c=>c.song))]:data.songs.filter(s=>s.id===options.songId);
-  const eligibleSongs=generic?(match?[...new Set(referenceRangeCharts(data,options).map(c=>c.song))]:[]):songs;
+  const eligibleSongs=generic?[...new Set(range.map(c=>c.song))]:songs;
   const weights=generic?charts?.map(c=>c.weight):null;
   const baseline=boardPlanningBaseline(account.boards,opt);
   return rows.map(row=>{
@@ -136,7 +149,38 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
     const candidates=[],initial=evaluate(original);
     // The sample is only for timing and trade proposals. A song outside it
     // can still benefit from an affordable unlock in the full range.
-    const targets=trial=>merged?trial.ratingSongs.slice(0,3).map(entry=>songs.find(s=>s.id===entry.songId)).filter(Boolean):eligibleSongs;
+    const targets=trial=>merged?(trial.reviewedScore?.ratingSongs??trial.ratingContributors??trial.ratingSongs)
+      .slice(0,3).map(entry=>songs.find(s=>s.id===entry.songId)).filter(Boolean):eligibleSongs;
+    const alternatives=[];
+    const fixedRange=verify&&rangeResources!==undefined&&!options.pc&&range?.length?
+      rangeCostScorer(range,rangeResources):null;
+    function replay(plan,prior){
+      const updated={...prior,plan};
+      if(fixedRange)return {...updated,...fixedRange(context(plan),prior.order.map(id=>cards.get(id)),outfitId,leaderChar)};
+      if(verify)return verify(updated,context(plan));
+      const {plan:ignored,...scored}=evaluate(plan);
+      const result={...scored,value:unit?scored.displayUnitScore:scored[key],otherScore:scored[other]};
+      return {...updated,...result,...(options.ratingSearch?{rating:ratingFor(result.value)}:{}),
+        plan:{...plan,after:{...plan.after,...result}}};
+    }
+    function audit(winner){
+      const cheaper=reduceBoardSpending(data,payload,winner,{
+        order,roster,context,targets,replay,compare:finalCompare,payout,alternatives,
+      });
+      if(!fixedRange||cheaper===winner)return cheaper;
+      // Do not repeat an exhaustive sweep if the edits left every scoring
+      // input unchanged for *all* slots and songs, including off-sample ones.
+      if(winner.plan.orderExhaustive&&winner.plan.ranks===cheaper.plan.ranks&&
+        rangeBoardKey(context(winner.plan),order,leaderChar,eligibleSongs)===
+        rangeBoardKey(context(cheaper.plan),order,leaderChar,eligibleSongs)){
+        return {...winner,plan:{...cheaper.plan,orderExhaustive:true,before:winner.plan.before,after:winner.plan.after}};
+      }
+      // Reopen all 120 orders once on the accepted layout and refresh the
+      // full before/after breakdown using exactly the normal range scorer.
+      const result=verify(cheaper,context(cheaper.plan));
+      return result&&finalCompare(result,cheaper)<=0?result:winner;
+    }
+    if(costOnly||!opt.branches?.length)return audit(row);
     const complete=trial=>{
       const plan=completeBoardPlan(data,payload,trial.plan,order,leaderChar,roster,targets(trial),
         trial.plan===original?base:context(trial.plan));
@@ -151,8 +195,12 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
     const focus=merged?current.ratingSongs.slice(0,3).map(entry=>songs.find(s=>s.id===entry.songId)):
       generic?songs.filter(song=>song.characterIds.some(id=>id===leaderChar||order.some(c=>c.characterId===id))).slice(0,2):songs;
     if(!unit&&opt.branches.includes('yellow')){
+      // All Group Songs use the same shared yellow nodes. Include that
+      // category once without displacing either named singer trial.
+      const ensemble=generic&&songs.find(isAllSong);
+      if(ensemble)focus.push(ensemble);
       for(const song of focus){
-        if(!song?.characterIds?.length||!song.singerType)continue;
+        if(!song?.singerType)continue;
         accept(refineSingerBoards(data,payload,current,song,order,roster,evaluate,compare));
       }
     }
@@ -210,7 +258,10 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
         trial={...updated,...result,...(options.ratingSearch?{rating:ratingFor(result.value)}:{}),
           plan:{...plan,after:{...plan.after,...result}}};
       }
-      if(trial&&finalCompare(trial,best)<0)best=trial;
+      if(trial&&finalCompare(trial,best)<0){
+        if(best.plan)alternatives.push(best);
+        best=trial;
+      }else if(trial?.plan)alternatives.push(trial);
     }
     for(const candidate of candidates.reverse()){
       check(singerTrials.has(candidate)?complete(candidate):candidate);
@@ -245,6 +296,7 @@ export function refineBoardRows(data,payload,rows,{mergedCharts,verify,payout,ra
         if(funded.plan!==settled)check(funded);
       }
     }
+    if(!rangeTrials)best=audit(best);
     if(best===row)return row;
     if(unit||verify)return best;
     return {...best,effectWarnings:options.pc?[]:referenceMobileEffectWarnings(context(best.plan),

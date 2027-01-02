@@ -24,7 +24,7 @@ it('scouts an uncovered singer bonus even when the strongest two songs share a B
         }))},
       });
   };
-  expect(await run(false)).toEqual({current:150,potential:200});
+  expect(await run(false)).toEqual({current:150,potential:200,probeGain:50});
   expect(seen).toEqual(['group','group-repeat','solo']);
   expect(await run(true)).toEqual({current:150,potential:150});
   expect(await run(false,false)).toEqual({current:150,potential:150});
@@ -32,6 +32,19 @@ it('scouts an uncovered singer bonus even when the strongest two songs share a B
   const duplicate={...charts[0],song:{...charts[0].song,id:'same-roster'}};
   await run(false,true,[charts[0],charts[1],duplicate]);
   expect(seen).toEqual(['group','group-repeat']);
+});
+
+it('uses a late singer probe to challenge a reserve slot, never a primary finalist',()=>{
+  const leaders=[2030,2020,2010,2000,1990,1970,1965,1900].map((potential,index)=>({
+    leaderId:String(index),forecast:{current:potential-500,potential,probeGain:index>=6?120:0},
+  }));
+  const finalists=shortlistRatingLeaders(leaders,1);
+  expect(finalists.slice(0,5)).toEqual(leaders.slice(0,5));
+  expect(finalists[5]).toBe(leaders[6]);
+  expect(finalists).toHaveLength(6);
+  // The same narrow rating gap cannot outweigh a lower projected place.
+  const standings=Object.fromEntries(leaders.map((row,i)=>[row.leaderId,[[1,i<6?1900:2200]]]));
+  expect(shortlistRatingLeaders(leaders,1,standings)).toEqual(leaders.slice(0,6));
 });
 
 it('protects near-cutoff Board contenders without expanding the full search budget',()=>{

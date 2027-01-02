@@ -179,7 +179,133 @@ it('rechecks old purchases after a shared cap changes and keeps only necessary s
   expect(result.changes[0].buys).toEqual(['work','song']);
   expect(result.resetCount).toBe(0);
   Object.assign(payload.boardOpt,{keep:{targets:{holowork:true,memberExp:true}}});
-  expect(trim().bought.cube).toBe(50);
+  expect(trim().bought.cube).toBe(40);
+});
+
+function reineStrip({extension=[],occupied=false,existing=0,options={}}:{
+  extension?:string[],occupied?:boolean,existing?:number,options?:object
+}={}){
+  const owner='chr-03006',leader='chr-00026',topology=data.boards[owner];
+  const nodes=['Y-001','Y-002','Y-005','Y-006','Y-007','Y-008','S-004',...extension];
+  const buys=nodes.slice(existing);
+  const {catalog,payload,ctx,plan}=setup({[owner]:topology},{materials:{
+    'item-skill_tree_content-1':500,'item-skill_tree_content-2':100},...options},161);
+  const members=[data.cards.find(c=>c.characterId===owner)!];
+  const cards={'S-001':'current',...(occupied?{'S-004':'new'}:{})};
+  plan.saves[owner]={nodes:nodes.slice(0,existing),cards:{'S-001':'current'}};
+  const bought:Record<string,number>={};
+  for(const id of buys)for(const item of topology.find(n=>n.id===id)!.items)
+    bought[item.id]=(bought[item.id]??0)+item.qty;
+  const paid={...plan,saves:{[owner]:{nodes,cards}},bought,
+    changes:[{owner,buys,resets:[],connects:occupied?[{socket:'S-004',cardId:'new'}]:[]}]};
+  const allSongEffects=referenceBoardNodeValues(owner,catalog,paid.saves,{},40)
+    .filter(({node})=>node.songTrigger).map(({node,value})=>({owner,nodeId:node.id,kind:node.kind,trigger:node.songTrigger,value}));
+  const trim=(ids=['m0206','m0094','m0037'])=>trimBoardPurchases(catalog,payload,paid,members,leader,{},
+    ids.map(id=>data.songs.find(s=>s.id===id)!),{...ctx,data:catalog,allSongEffects});
+  return {trim,paid,owner};
+}
+
+it('removes an empty Connect dead end and its entire unused path on a Watame team with Reine',()=>{
+  const {trim,paid,owner}=reineStrip();
+  expect(paid.bought).toEqual({'item-skill_tree_content-1':190,'item-skill_tree_content-2':10});
+  for(const result of [trim(),trim(['m0165'])]){ // HAO features Reine, but it is a duet.
+    expect(result.saves[owner]).toEqual({nodes:[],cards:{'S-001':'current'}});
+    expect(result.changes).toEqual([]);
+    expect(Object.values(result.bought).every(n=>n===0)).toBe(true);
+    expect(result.refunded).toEqual({});
+    expect(result.resetCount).toBe(0);
+  }
+  expect(paid.saves[owner].nodes).toHaveLength(7);
+  expect(trim(['m0054']).saves[owner].nodes).toEqual(paid.saves[owner].nodes.slice(0,5));
+});
+
+it('keeps existing nodes, occupied slots and required bridges without buying keep-only rewards',()=>{
+  const {trim,owner}=reineStrip({existing:2,options:{protection:{'chr-03006':'noResets'}}});
+  expect(trim().saves[owner].nodes).toEqual(['Y-001','Y-002']);
+  const occupied=reineStrip({occupied:true});
+  expect(occupied.trim()).toBe(occupied.paid);
+  const bridge=reineStrip({extension:['Y-009','Y-010','Y-011']});
+  expect(bridge.trim(['m0165'])).toBe(bridge.paid);
+  const options={keep:{targets:{'holowork:lesson':null}}};
+  expect(reineStrip({options}).trim().saves[owner].nodes).toEqual([]);
+  const work=reineStrip({existing:6,options});
+  expect(work.trim().saves[owner].nodes).toEqual(work.paid.saves[owner].nodes.slice(0,6));
+});
+
+it('removes off-leader red and off-lineup blue spending on every real Board, even at unlimited stock',()=>{
+  const {catalog,payload,ctx,plan}=setup(data.boards,{infiniteMaterials:true,maxBoardPoints:true});
+  const leader='chr-00026',onTeam='chr-03006',members=[data.cards.find(c=>c.characterId===onTeam)!];
+  const buys=['B-001','B-002','R-001','R-002'];
+  const changes=Object.keys(data.boards).map(owner=>({owner,buys,resets:[],connects:[]}));
+  const saves=Object.fromEntries(changes.map(({owner})=>[owner,{nodes:buys,cards:{}}]));
+  const bought:Record<string,number>={};
+  for(const {owner} of changes)for(const n of data.boards[owner])if(buys.includes(n.id))
+    for(const item of n.items)bought[item.id]=(bought[item.id]??0)+item.qty;
+  const paid={...plan,changes,saves,bought};
+  const trim=(songs:any[])=>trimBoardPurchases(catalog,payload,paid,members,leader,{},songs,ctx);
+  const group={singerType:'GROUP',characterIds:[leader,onTeam]};
+  const result=trim([group]);
+  expect(result.changes).toHaveLength(2);
+  expect(result.saves[leader].nodes).toEqual(['R-001','R-002']);
+  expect(result.saves[onTeam].nodes).toEqual(['B-001','B-002']);
+  expect(trim([{...solo,characterIds:[onTeam]}]).saves[leader].nodes).toEqual(['R-001']);
+  Object.assign(payload.boardOpt,{objective:'unitScore'});
+  expect(trim([group]).saves[leader].nodes).toEqual(['R-001']);
+  expect(result.resetCount).toBe(0);
+});
+
+it('removes non-scoring red leaves and keeps actual green bonus targets and their links',()=>{
+  const red={charTrigger:'SET_LIVE_LEADER',branch:'red'};
+  const nodes=[root,node('life',1,{...red,kind:'life'}),node('skill',2,{...red,kind:'leaderActiveAdd'}),
+    node('level',3,{...red,kind:'leaderActiveLevel'}),node('xp',4,{...red,kind:'rewardExp'}),
+    node('gold',5,{...red,kind:'rewardQty'}),node('exp',-1,{kind:'rewardExp'}),
+    node('reward',-2,{kind:'rewardQty'}),node('mini',-3,{kind:'miniGameReward',variant:'circuit'})];
+  const keep={targets:{holomemSkill:null,holomemSkillUp:null,leaderExp:null,leaderGold:null,
+    memberExp:0,memberGold:null,'minigame:circuit':0}};
+  const {plan,ctx,catalog,payload}=setup({a:nodes},{keep});
+  const buys=nodes.slice(1).map(n=>n.id);
+  const paid={...plan,saves:{a:{nodes:buys,cards:{}}},changes:[{owner:'a',buys,resets:[],connects:[]}],bought:{cube:80}};
+  const trim=()=>trimBoardPurchases(catalog,payload,paid,order,'a',{},[solo],ctx);
+  expect(trim().saves.a.nodes).toEqual(['exp','reward','mini']);
+  Object.assign(payload.boardOpt,{keep:{targets:{memberExp:0}}});
+  expect(trim().saves.a.nodes).toEqual(['exp']);
+  Object.assign(payload.boardOpt,{keep:{targets:{}}});
+  expect(trim().changes).toEqual([]);
+});
+
+it('keeps the cheaper of two equivalent group bonuses regardless of Board order',()=>{
+  const group={kind:'paramGroup',targetGrouping:'group',targetType:'CHARACTER_GROUPING',value:900};
+  const {catalog,payload,ctx,plan}=setup({a:[root,node('G',1,group)],
+    b:[root,node('G',1,{...group,items:[{id:'cube',qty:30}]})]});
+  const changes=['a','b'].map(owner=>({owner,buys:['G'],resets:[],connects:[]}));
+  const saves=Object.fromEntries(changes.map(({owner,buys})=>[owner,{nodes:buys,cards:{}}]));
+  const context={...ctx,globalBoard:{group:{group:1800}}};
+  for(const edits of [changes,changes.slice().reverse()]){
+    const paid={...plan,changes:edits,saves,bought:{cube:40}};
+    const result=trimBoardPurchases(catalog,payload,paid,order,'a',{},[],context);
+    expect(result.bought.cube).toBe(10);
+    expect(result.saves.a.nodes).toEqual(['G']);
+    expect(result.saves.b.nodes).toEqual([]);
+  }
+});
+
+it.each([true,false])('unblocks removable dead ends before comparing capped song costs (PC %s)',pc=>{
+  const shared={...trigger,singerType:'ALL'},chart={singerType:'ALL',characterIds:[]};
+  const effect={...yellow,songTrigger:shared,value:100};
+  const {catalog,payload,ctx,plan}=setup({
+    a:[root,node('song',1,effect)],
+    b:[root,node('song',1,{...effect,items:[{id:'hex',qty:1}]}),node('slot',2,{kind:null,socket:true,items:[]})],
+  },{materials:{cube:10,hex:1}});
+  Object.assign(catalog,{boardItems:{hex:{kind:'hexa'}}});
+  const saves={a:{nodes:['song'],cards:{}},b:{nodes:['song','slot'],cards:{}}};
+  const changes=Object.entries(saves).map(([owner,board])=>({owner,buys:board.nodes,resets:[],connects:[]}));
+  const paid={...plan,changes,saves,bought:{cube:10,hex:1}};
+  const context={...ctx,options:{pc},data:catalog,allSongEffects:changes.map(({owner})=>({
+    owner,nodeId:'song',kind:'songBonus',trigger:shared,value:100}))};
+  const result=trimBoardPurchases(catalog,payload,paid,order,'a',{},[chart],context);
+  expect(result.bought).toEqual({cube:10,hex:0});
+  expect(result.saves.b.nodes).toEqual([]);
+  expect(result.saves.a.nodes).toEqual(['song']);
 });
 
 it('reaches every applicable stat path on the real catalog without targeting side rewards',()=>{

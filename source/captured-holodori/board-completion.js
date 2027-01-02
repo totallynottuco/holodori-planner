@@ -1,10 +1,19 @@
 import {boardPlanningBaseline,boardProtection} from './board-protection';
 import {affectsTeam,boardState,boardPointsAtRank,boardReachability} from './unit-score-board-search';
 import {referenceBoardNodeValues,referenceBoardSongMatches,referenceBoardTargetMatches,referenceSongBonus} from './reference-rating-math';
-import {protectedBoardBonus} from './gpu-board-bonus-targets';
+import {boardBonusTarget} from './gpu-board-bonus-targets';
 import {fund} from './board-refinement-budget';
 
 const empty={nodes:[],cards:{}};
+
+// Use the same eligibility rules for funding a path and for removing dead
+// ends after the final lineup, leader or contributing charts have changed.
+function applies(node,owner,order,leader,matching){
+  if(!node.songTrigger)return affectsTeam(node,owner,order,leader);
+  if(!matching(owner,node.songTrigger).length)return false;
+  return node.kind==='songBonus'?node.charTrigger!=='SET_LIVE_LEADER'||owner===leader:
+    affectsTeam({...node,songTrigger:null},owner,order,leader);
+}
 
 // A shorter path may cost more Board Points, cubes or hexas. At each junction
 // keep the routes that can afford different continuations. Nonnegative costs
@@ -54,6 +63,7 @@ export function affordableBoardPaths(graph,dreamRank,branches,room,available,res
 // can reduce the score. Non-scoring prerequisites are priced with their path.
 export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,context,requireSpare=false){
   const {boardOpt:opt,account:{dreamRank,boards}}=payload;
+  if(opt.objective==='unitScore'||context.options.scoringMode==='unit')songs=[];
   const baseline=boardPlanningBaseline(boards,opt);
   const branches=new Set(opt.branches),stock={};
   const available=id=>stock[id]??=(opt.materials[id]??0)+(plan.refunded[id]??0)-(plan.bought[id]??0);
@@ -86,20 +96,14 @@ export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,co
     const room=budget-graph.spent;
     const routes=affordableBoardPaths(graph,dreamRank,branches,requireSpare?Infinity:room,
       opt.infiniteMaterials?null:available,opt.noRefund?new Set(original.nodes):null);
-    const useful=node=>{
-      if(node.kind==='activeFreq'||node.kind==='activeChance')return false;
-      if(!node.songTrigger)return affectsTeam(node,owner,order,leader);
-      if(!songs.length||!matching(owner,node.songTrigger).length)return false;
-      return node.kind==='songBonus'?node.charTrigger!=='SET_LIVE_LEADER'||owner===leader:
-        affectsTeam({...node,songTrigger:null},owner,order,leader);
-    };
+    const useful=node=>node.kind!=='activeFreq'&&node.kind!=='activeChance'&&applies(node,owner,order,leader,matching);
     const targets=new Set(),reachable=requireSpare?new Set():null;
     let required=0;
     for(const [node,choices] of routes){
       const wanted=useful(node);
       if(wanted&&choices.some(c=>c.points<=room))targets.add(node);
       if(requireSpare&&(wanted||node.socket||affectsTeam(node,owner,order,leader)||
-        protectedBoardBonus(node,opt.keep?.targets??{}))){
+        boardBonusTarget(node,opt.keep?.targets??{}))){
         for(let step=choices[0];step&&!reachable.has(step.node);step=step.previous){
           reachable.add(step.node);
           required+=step.node.pts;
@@ -195,68 +199,97 @@ export function completeBoardPlan(data,payload,plan,order,leader,roster,songs,co
 // contributors. A whole branch may include required non-scoring links.
 export function trimBoardPurchases(data,payload,plan,order,leader,roster,songs,context){
   const {boardOpt:opt,account:{dreamRank,boards}}=payload;
+  if(opt.objective==='unitScore'||context.options.scoringMode==='unit')songs=[];
   const baseline=boardPlanningBaseline(boards,opt),keep=opt.keep?.targets??{};
   const groupCap=data.boardLimits?.paramGroup??Infinity;
   const groups=order.map(card=>card.groupingIds.reduce((n,id)=>n+(context.globalBoard.group[id]??0),0));
   const updates=new Map(),removed=new Set(),bySong=new Map();
   const conditions=new Map();
-  function needed(effect){
-    const {node,value,owner}=effect;
-    if(node.kind==='paramGroup')
-      return order.some((card,i)=>card.groupingIds.includes(node.targetGrouping)&&groups[i]-value<groupCap);
-    if(node.kind!=='songBonus')return false;
-    const trigger=node.songTrigger;
+  function matching(owner,trigger){
     const key=owner+JSON.stringify(trigger);
     if(!conditions.has(key))conditions.set(key,songs.filter(song=>referenceBoardSongMatches(trigger,owner,{song,data})));
-    for(const song of conditions.get(key)){
+    return conditions.get(key);
+  }
+  function needed({node,value,state,group,source}){
+    if(group)return order.some((card,i)=>card.groupingIds.includes(node.targetGrouping)&&groups[i]-value<groupCap);
+    if(!source)return false;
+    for(const song of matching(state.owner,node.songTrigger)){
       if(!bySong.has(song))bySong.set(song,context.allSongEffects.filter(e=>e.kind==='songBonus'&&
         referenceBoardSongMatches(e.trigger,e.owner,{song,data})));
       const list=bySong.get(song).filter(e=>!removed.has(e));
-      if(referenceSongBonus(context,list,leader)!==referenceSongBonus(context,list.filter(e=>e!==effect.source),leader))
+      if(referenceSongBonus(context,list,leader)!==referenceSongBonus(context,list.filter(e=>e!==source),leader))
         return true;
     }
     return false;
   }
 
+  const links=[],capped=[];
   for(const {owner,buys} of plan.changes){
     if(!buys.length||boardProtection(opt,owner)==='locked')continue;
     const nodes=data.boards[owner],board=plan.saves[owner],rank=plan.ranks[owner];
     if(!nodes||!board||!Number.isInteger(rank))continue;
-    const paid=new Set(buys),effects=new Map();
-    const songsForOwner=context.perOwnerSongs?.get(owner)??context.allSongEffects.filter(e=>e.owner===owner);
-    for(const effect of referenceBoardNodeValues(owner,data,plan.saves,roster,dreamRank)){
-      const {node}=effect;
-      if(!paid.has(node.id)||protectedBoardBonus(node,keep))continue;
-      const source=node.kind==='songBonus'?songsForOwner.find(e=>e.nodeId===node.id):null;
-      if(node.kind==='songBonus'&&!source)continue;
-      if(node.kind==='paramGroup'||node.kind==='songBonus'||node.charTrigger==='WORK'||
-        ['rewardExp','rewardQty','miniGameReward'].includes(node.kind))
-        effects.set(node.id,{...effect,owner,source});
+    const paid=new Set(buys),state={owner,nodes,board,rank};
+    function consider(node,value,group,source){
+      let hexas=0,cubes=0;
+      for(const {id,qty} of node.items){
+        if(data.boardItems?.[id]?.kind==='hexa')hexas+=qty;
+        else cubes+=qty;
+      }
+      (group||source?capped:links).push({node,value,group,source,state,hexas,cubes});
     }
-    if(!effects.size)continue;
-    const pending=[...effects.values()].sort((a,b)=>b.node.pts-a.node.pts);
-    let next=board;
-    // A parent can become redundant after its last child disappears.
-    for(let changed=true;changed;){
-      changed=false;
+    // Sockets have no scoring effect of their own and are absent from the
+    // decoded effects below. An empty terminal slot can pin an entire path.
+    // Only consider new slots. The reachability check keeps any needed bridge.
+    for(const node of nodes){
+      if(node.socket&&!node.kind&&paid.has(node.id)&&!Object.hasOwn(board.cards,node.id))
+        consider(node);
+    }
+    const songsForOwner=context.perOwnerSongs?.get(owner)??context.allSongEffects.filter(e=>e.owner===owner);
+    for(const {node,value} of referenceBoardNodeValues(owner,data,plan.saves,roster,dreamRank)){
+      // Keep-only bonuses preserve existing unlocks, never justify new ones.
+      if(!paid.has(node.id)||boardBonusTarget(node,keep))continue;
+      if(!applies(node,owner,order,leader,matching))consider(node);
+      else if(node.kind==='paramGroup')consider(node,value,true);
+      else if(node.kind==='songBonus'){
+        const source=songsForOwner.find(e=>e.nodeId===node.id);
+        if(source)consider(node,value,false,source);
+      }
+    }
+  }
+  function prune(pending){
+    pending.sort((a,b)=>b.hexas-a.hexas||b.cubes-a.cubes||b.node.pts-a.node.pts);
+    while(pending.length){
+      const blocked=[];
+      let changed=false;
       for(const effect of pending){
-        const {node,source,value}=effect;
-        if(!paid.has(node.id)||needed(effect))continue;
-        const trial={...next,nodes:next.nodes.filter(id=>id!==node.id)};
-        const state=boardReachability(nodes,trial,dreamRank);
-        if(!state||!trial.nodes.every(id=>state.active.has(id))||
-          !Object.keys(board.cards).every(id=>state.active.has(id)))continue;
-        if(node.kind==='paramGroup')order.forEach((card,i)=>{
+        if(needed(effect))continue;
+        const {node,source,value,group,state}=effect;
+        const {owner,nodes,board,rank}=state;
+        const trial={...board,nodes:board.nodes.filter(id=>id!==node.id)};
+        const reach=boardReachability(nodes,trial,dreamRank);
+        if(!reach||!trial.nodes.every(id=>reach.active.has(id))||
+          !Object.keys(board.cards).every(id=>reach.active.has(id))){
+          blocked.push(effect);
+          continue;
+        }
+        if(group)order.forEach((card,i)=>{
           if(card.groupingIds.includes(node.targetGrouping))groups[i]-=value;
         });
         if(source)removed.add(source);
-        next=trial;
-        paid.delete(node.id);
+        state.board=trial;
         changed=true;
+        if(!updates.has(owner))updates.set(owner,{info:{nodes,original:baseline[owner]??empty,
+          budget:boardPointsAtRank(data.boardPointLadder,rank),dreamRank,byId:new Map(nodes.map(n=>[n.id,n]))}});
+        updates.get(owner).board=trial;
       }
+      pending=blocked;
+      if(!changed)break;
     }
-    if(next!==board)updates.set(owner,{board:next,info:{nodes,original:baseline[owner]??empty,
-      budget:boardPointsAtRank(data.boardPointLadder,rank),dreamRank,byId:new Map(nodes.map(n=>[n.id,n]))}});
+    return pending;
   }
+  // Clear dead ends first so an unused slot cannot force a costlier choice
+  // at a shared cap. Revisit prerequisites as their last child disappears.
+  const blocked=prune(links);
+  if(capped.length)prune(capped.concat(blocked));
   return updates.size&&fund(plan,updates,opt)||plan;
 }

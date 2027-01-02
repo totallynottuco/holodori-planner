@@ -3,8 +3,9 @@ import {referencePowerUpBonus} from './reference-rating-math.js';
 import {nextAcquisitionFilter} from './acquisition-exchanges.js';
 import {isTeamCardEligible} from './team-card-pool.js';
 import {boardPlanningBaseline} from './board-protection.js';
-import {ratingTotals} from './optimizer-score-order.js';
+import {ratingTotals,boardCostSummary,compareEffort} from './optimizer-score-order.js';
 import {rankedRatingLeaders} from './leaderboard-placement.js';
+import {MobileCoverageError} from './reviewed-mobile-search.js';
 
 // Each trial is a one-copy change to the same effective roster. The pool only
 // restricts the reward, never the teammates, outfits or existing Connect cards.
@@ -82,8 +83,8 @@ function bestOutcome(response,input,field,card){
   const ties=ratingTotals(result.ratingContributors??[]);
   const secondary=field==='maxScore'?team.score:field==='score'?team.maxScore:
     field==='eventPointsMax'?team.eventPointsAvg:field==='eventPointsAvg'?team.eventPointsMax:result.ratingTotal;
-  return {value,team,ratingGroups,leaderId:result.leaderId??team?.leaderChar??ratingGroups?.[0]?.results[0].leaderChar,
-    secondary:secondary??0,tieScore:ties.tieScore,otherScore:ties.otherScore,placeLast:place?.last};
+  return {value,team,ratingGroups,contributors:result.ratingContributors,leaderId:result.leaderId??team?.leaderChar??ratingGroups?.[0]?.results[0].leaderChar,
+    secondary:secondary??0,tieScore:ties.tieScore,otherScore:ties.otherScore,placeLast:place?.last,boardCost:result.boardCost};
 }
 
 function benefit(data,trial,card,power,startingConnects){
@@ -91,27 +92,28 @@ function benefit(data,trial,card,power,startingConnects){
   const teams=trial.ratingGroups?.length?trial.ratingGroups.slice(0,3).map(group=>group.results[0]):[trial.team];
   if(teams.some(row=>row.cardIds.includes(card.id)))roles.push('Lineup');
   if(card.isNew&&teams.some(row=>data.costumes[row.outfitId]?.cardId===card.id))roles.push('Outfit');
-  if(teams.some(row=>row.boardCards?Object.hasOwn(row.boardCards,card.id):startingConnects.has(card.id)))roles.push('Connect');
+  const shape=data.connects?.[card.id];
+  const boosts=card.isNew||!shape?.levels||shape.level2Bloom>card.previousBloom&&
+    shape.level2Bloom<=card.bloom&&shape.levels[1]?.permil>shape.levels[0]?.permil;
+  if(boosts&&teams.some(row=>row.boardCards?Object.hasOwn(row.boardCards,card.id):startingConnects.has(card.id)))roles.push('Connect');
   if(power)roles.push('Power-Up');
   return roles;
 }
 
 const compareTies=(a,b)=>(a.placeLast??0)-(b.placeLast??0)||b.secondary-a.secondary||
   b.tieScore-a.tieScore||b.otherScore-a.otherScore;
-const compare=(a,b)=>Number(!!a.screened)-Number(!!b.screened)||b.gain-a.gain||
-  compareTies(a,b)||a.resets-b.resets||a.id.localeCompare(b.id);
 
 class MixedScoringModels extends Error {}
 
-export async function searchCardPriority(data,input,run,report,challengers,workers=1){
+export async function searchCardPriority(data,input,run,report,challengers,workers=1,control){
   try{
-    return await rankCards(data,input,run,report,challengers,workers);
+    return await rankCards(data,input,run,report,challengers,workers,control);
   }catch(error){
     if(!(error instanceof MixedScoringModels))throw error;
     // Never compare a verified score to an estimate. If one candidate
     // forces a fallback, use the same model for the entire pool.
     report.restart?.('Rechecking cards with one scoring model');
-    const ranked=await rankCards(data,{...input,reviewedMobile:false},run,report,challengers,workers);
+    const ranked=await rankCards(data,{...input,reviewedMobile:false},run,report,challengers,workers,control);
     ranked.notices.push('Scoring coverage was incomplete. All cards use the same estimate.');
     return ranked;
   }
@@ -162,8 +164,10 @@ export function prioritySearchCount(count,limit){
   return Math.min(count,Math.max(10,limit*2,limit+5));
 }
 
-async function rankCards(data,input,run,report,challengers,workers=1){
+async function rankCards(data,input,run,report,challengers,workers=1,control){
   const {priority,options}=input;
+  const compare=(a,b)=>Number(!!a.screened)-Number(!!b.screened)||b.gain-a.gain||
+    compareTies(a,b)||compareEffort(a.boardCost,b.boardCost,input.boardOpt,data)||a.id.localeCompare(b.id);
   const locked=input.nextDeck??input.lockedCardIds??[];
   const base={...input,priority:undefined,teamsPerLeader:0,nextDeck:undefined,lockedCardIds:locked,
     nextAcquisition:undefined,ratingSongCount:Math.max(3,input.ratingSongCount??5),ratingNow:input.ratingNow??Date.now(),
@@ -228,8 +232,9 @@ async function rankCards(data,input,run,report,challengers,workers=1){
     // it as one batch so the clock doesn't extrapolate a serial baseline
     // over every parallel trial. Keep the visible counts in actual cards.
     const total=trials+1,work=concurrency+trials;
-    const before=await evaluate(params,undefined,(done,jobs,fraction)=>
+    let before=await evaluate(params,undefined,(done,jobs,fraction)=>
       report(0,total,start+span*concurrency*(fraction??done/Math.max(jobs,1))/work,'Finding current best'));
+    const initial=before;
     if(!screened&&screening){
       const eligible=reserves.filter(row=>!hidden.has(row.id));
       const teams=before.ratingGroups?.length?before.ratingGroups.slice(0,3).map(g=>g.results[0]):
@@ -245,6 +250,8 @@ async function rankCards(data,input,run,report,challengers,workers=1){
       reserves=reserves.filter(row=>!chosen.has(row.id));
     }
     const rows=[];
+    const delta=(trial,start)=>input.ratingPlacementRows?start.value-trial.value:trial.value-start.value;
+    const improves=(trial,start)=>delta(trial,start)>0||delta(trial,start)===0&&compareTies(trial,start)<0;
     const fractions=new Float64Array(concurrency);
     const phase=screened?'Screening cards':'Ranking cards';
     async function scoreCard(card,lane){
@@ -256,16 +263,29 @@ async function rankCards(data,input,run,report,challengers,workers=1){
       };
       const trial=await evaluate(params,card,sub,lane);
       fractions[lane??0]=0;
-      const delta=input.ratingPlacementRows?before.value-trial.value:trial.value-before.value;
       const power=card.isNew&&powerGain(data,input,data.cards.find(c=>c.id===card.id),card,null,seed.options.powerUpOverride)>0;
       const roles=benefit(data,trial,card,power,startingConnects);
-      // Small changes in a heuristic shortlist can surface an unrelated team.
-      // It is never a reason to recommend buying a card.
-      const improved=roles.length>0&&(delta>0||delta===0&&compareTies(trial,before)<0);
-      const outcome=improved?trial:before;
-      const teams=outcome.ratingGroups?.length?outcome.ratingGroups.slice(0,3).map(g=>g.results[0]):[outcome.team];
-      rows.push({...card,...outcome,baseline:before.value,baselineLast:before.placeLast,baselineSecondary:before.secondary,gain:improved?delta:0,roles:improved?roles:[],
-        resets:teams.reduce((n,team)=>n+(team.plan?.resetCount??0),0),screened});
+      if(control&&improves(trial,initial)){
+        let replay;
+        try{replay=control(trial);}
+        catch(error){
+          if(!(error instanceof MobileCoverageError))throw error;
+          throw new MixedScoringModels(error.message,{cause:error});
+        }
+        if(replay){
+          const alternate={score:'maxScore',maxScore:'score',eventPointsAvg:'eventPointsMax',eventPointsMax:'eventPointsAvg'};
+          const tested=field?{value:replay[field],secondary:replay[alternate[field]]??0,tieScore:0,otherScore:0}:replay;
+          if(Number.isFinite(tested.value)&&improves(tested,before)){
+            // The replay keeps the funded nodes and resets. Never show the
+            // upgraded lineup or its scores as the pre-upgrade result.
+            const teams=trial.ratingGroups?.length?trial.ratingGroups.slice(0,3).map(g=>g.results[0]):[trial.team];
+            const boardCost=trial.boardCost??boardCostSummary(teams.map(team=>team?.plan),data);
+            before={...tested,boardCost};
+          }
+        }
+      }
+      // Release losing plans immediately, especially on full-catalog slates.
+      rows.push({card,trial:roles.length&&improves(trial,before)?trial:null,roles});
     }
     if(concurrency===1){
       for(const card of list)await scoreCard(card);
@@ -299,7 +319,17 @@ async function rankCards(data,input,run,report,challengers,workers=1){
       const failure=failures.find(result=>!(result.reason instanceof MixedScoringModels))??failures[0];
       if(failure)throw failure.reason;
     }
-    return {rows:rows.sort(compare),value:before.value};
+    // Settle every reward against the strongest proven starting point, even
+    // if the worker that discovered it was the last to complete.
+    const ranked=rows.map(({card,trial,roles})=>{
+      const improved=trial&&improves(trial,before);
+      const outcome=improved?trial:before;
+      const teams=outcome.ratingGroups?.length?outcome.ratingGroups.slice(0,3).map(g=>g.results[0]):[outcome.team];
+      const boardCost=outcome.boardCost??boardCostSummary(teams.map(team=>team?.plan),data);
+      return {...card,...outcome,baseline:before.value,baselineLast:before.placeLast,baselineSecondary:before.secondary,
+        gain:improved?delta(trial,before):0,roles:improved?roles:[],boardCost,resets:boardCost.resetCount,screened};
+    });
+    return {rows:ranked.sort(compare),value:before.value};
   }
   let reserves=[];
   if(screening){

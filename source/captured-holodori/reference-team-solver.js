@@ -262,10 +262,10 @@ export function prepareReferenceSearch(data,input) {
 
 const teamKey=row=>row.order.slice().sort().join('|');
 const pulls=row=>row.pulls?.length?row.pulls:row.candidateId?[{id:row.candidateId,new:true,copies:1}]:[];
-export function mergeReferenceResults(responses,options) {
+export function mergeReferenceResults(responses,options,rankFinal) {
   const rows=responses.flatMap(response=>response.results??[]).sort((a,b)=>compareSongResults(a,b,options));
   const distinct=new Map();
-  for(const row of rows){
+  for(const row of rankFinal?rankFinal(rows):rows){
     const upgrade=options.goal==='next'?pulls(row).map(pull=>pull.id+':'+(pull.new?'n':'b')+pull.copies).sort().join('|')+'#':'';
     const id=upgrade+teamKey(row);
     if(!distinct.has(id))distinct.set(id,row);

@@ -4,6 +4,7 @@ import {protectedBoardBonus} from './gpu-board-bonus-targets';
 import {affectsTeam,boardFrontierPaths,boardPointsAtRank,boardReachability,boardResetCuts} from './unit-score-board-search';
 import {referenceBoardNodeValues,referenceBoardSongMatches} from './reference-rating-math';
 import {compareSongResults} from './optimizer-score-order';
+import {isAllSong} from '../hololive/vendor/shared/song-singers';
 
 const empty={nodes:[],cards:{}};
 const yellow=new Set(['yellow']);
@@ -14,8 +15,7 @@ const addPath=(board,path)=>({...board,nodes:[...board.nodes,...path.filter(n=>n
 export function refineSingerBoards(data,payload,row,song,order,roster,evaluate,rank){
   const {account,boardOpt:options}=payload;
   const {plan,leaderChar}=row,cap=data.boardLimits?.songBonus;
-  if(!plan?.changes||!plan.ranks||!options?.branches?.includes('yellow')||!(cap>0)||
-    !song.characterIds?.length)return row;
+  if(!plan?.changes||!plan.ranks||!options?.branches?.includes('yellow')||!(cap>0))return row;
   const {dreamRank}=account,baseline=boardPlanningBaseline(account.boards,options);
   const branches=new Set(options.branches.filter(branch=>branch!=='yellow'));
   const keep=options.keep?.targets??{};
@@ -24,7 +24,9 @@ export function refineSingerBoards(data,payload,row,song,order,roster,evaluate,r
   const effort=(a,b)=>compareEffort(a,b,options);
   const compare=rank??((a,b)=>compareSongResults(a,b,payload.options,0,0)||effort(a.plan,b.plan));
   const singers=[];
-  for(const owner of new Set(song.characterIds)){
+  // Group Songs have no named singers. Every eligible Board can supply
+  // their shared yellow bonus, including members outside the lineup.
+  for(const owner of isAllSong(song)?Object.keys(plan.ranks):new Set(song.characterIds)){
     const nodes=data.boards[owner],rank=plan.ranks[owner];
     if(!nodes||!Number.isInteger(rank))continue;
     const original=baseline[owner]??empty,board=plan.saves[owner]??original;

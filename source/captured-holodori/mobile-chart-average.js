@@ -1,4 +1,5 @@
-import {evaluateReferenceTeam,referenceBoardSongMatches,referenceChartBatch,referenceRangeCharts,withReferenceChart} from './reference-rating-math.js';
+import {evaluateReferenceTeam,referenceBoardSongMatches,referenceChartBatch,referenceChartMatcher,referenceFormationKey,referenceRangeCharts,referenceSongBonus,withReferenceChart} from './reference-rating-math.js';
+import {createTimelineMemo} from './reference-timeline-cache.js';
 import {mobileRangeNotes,scoreMobileWindows} from './mobile-range-notes';
 
 /** Preserve the frequency of each distinct Board trigger in the planning range.
@@ -95,14 +96,10 @@ export function mobileRangeChartPreview(context,song,chart,order,outfit,leader,r
 
 /** Apply the same range weights to projected per-note scores and any chart
  * available only as a reference curve. Screening never needs the note tables. */
-export function mobileChartEvaluator(context,charts,resources,towerBonusPermil=0){
-  if(!charts)return (order,outfit,leader)=>evaluateReferenceTeam(context,order,outfit,leader);
-  if(!charts.length)throw Error('No Mobile charts match this range.');
-  let perNote=0;
-  const contexts=charts.map(({song,chart})=>{
-    const ctx=withReferenceChart(context,song,chart),table=mobileRangeNotes(resources,song,chart);
+function chartViews(context,charts,resources,towerBonusPermil,template=false){
+  return charts.map(({song,chart})=>{
+    const ctx=withReferenceChart(context,song,chart,template?[]:undefined),table=mobileRangeNotes(resources,song,chart);
     if(!table)return ctx;
-    perNote++;
     const scenarios=[noteScenario(ctx,table)];
     // A single order needs one award table per chart. For a sweep, hold
     // several power variants only for the current chart, then release them.
@@ -129,17 +126,25 @@ export function mobileChartEvaluator(context,charts,resources,towerBonusPermil=0
             if(powers?.size<16)powers.set(power,awards);
           }
         }
-        const result=scoreMobileWindows(table,windows(),awards);
-        if(key===null)return result;
+        const result=scoreMobileWindows(table,windows(),awards,undefined,!!powers);
+        if(template||key===null)return result;
         if(scores.size>=120)scores.clear();
         scores.set(key,result);
         return result;
       },
     };
   });
+}
+
+export function mobileChartEvaluator(context,charts,resources,towerBonusPermil=0){
+  if(!charts)return (order,outfit,leader)=>evaluateReferenceTeam(context,order,outfit,leader);
+  if(!charts.length)throw Error('No Mobile charts match this range.');
+  const contexts=chartViews(context,charts,resources,towerBonusPermil);
+  const perNote=contexts.reduce((n,view)=>n+Number(!!view.noteTotals),0);
   const batch=referenceChartBatch(contexts), indices=contexts.map((_,index)=>index);
   const finish=row=>({...row,chartCount:charts.length,...(resources?{rangeCoverage:{perNote,reference:charts.length-perNote}}:{})});
   const evaluate=(order,outfit,leader)=>finish(averageChartRows(batch(indices,order,outfit,leader)));
+  evaluate.rows=(order,outfit,leader)=>batch(indices,order,outfit,leader);
   evaluate.orders=(orders,outfit,leader)=>{
     const sums=batch.orders(orders,outfit,leader);
     return sums.map(row=>{
@@ -149,4 +154,64 @@ export function mobileChartEvaluator(context,charts,resources,towerBonusPermil=0
     });
   };
   return evaluate;
+}
+
+// A cost check keeps the finalist's five slots fixed. Most Any Song edits
+// affect only one singer. Reuse the other chart scores if and only if their
+// formation, effective song bonus and conditional effects are identical.
+export function rangeCostScorer(charts,resources){
+  const bySong=new Map();
+  charts.forEach(({song},i)=>{
+    if(!bySong.has(song))bySong.set(song,{song,indices:[],recent:[]});
+    bySong.get(song).indices.push(i);
+  });
+  const groups=[...bySong.values()];
+  let catalog,identity,match,views,timelines;
+  return (ctx,order,outfit,leader)=>{
+    const key=JSON.stringify([leader,outfit,ctx.options.pc,ctx.options.scoringMode,ctx.options.eventBonus,
+      ctx.options.eventPoints,order.map(card=>[card.id,ctx.entry.get(card.id).bloom])]);
+    if(catalog!==ctx.data||identity!==key){
+      catalog=ctx.data;
+      identity=key;
+      match=referenceChartMatcher(catalog,groups);
+      views=chartViews({data:catalog,options:ctx.options},charts,resources,0,true);
+      timelines=createTimelineMemo(1024);
+      for(const group of groups)group.recent.length=0;
+    }
+    const matching=match.effects(ctx),rows=new Array(charts.length),changed=[],modifiers=[],misses=[];
+    let common;
+    for(let i=0;i<groups.length;i++){
+      const group=groups[i],effects=matching[i];
+      // Songs without conditional stat effects share one effective formation.
+      const conditional=effects.some(e=>e.kind!=='songBonus');
+      let formation=conditional?undefined:common;
+      if(!formation){
+        formation=referenceFormationKey(ctx,order,outfit,leader,effects);
+        if(!conditional)common=formation;
+      }
+      const bonus=referenceSongBonus(ctx,effects,leader);
+      const {indices,recent}=group;
+      const hit=recent.findIndex(entry=>entry.formation===formation&&entry.bonus===bonus);
+      if(hit>=0){
+        const entry=recent[hit];
+        if(hit)recent.unshift(...recent.splice(hit,1));
+        for(let j=0;j<indices.length;j++)rows[indices[j]]=entry.rows[j];
+      }else{
+        misses.push({group,formation,bonus});
+        for(const index of indices){changed.push(index);modifiers.push(effects);}
+      }
+    }
+    if(changed.length){
+      const batch=referenceChartBatch(changed.map(i=>views[i]),ctx,modifiers);
+      const scores=batch(changed.map((_,i)=>i),order,outfit,leader,undefined,timelines);
+      changed.forEach((index,i)=>rows[index]=scores[i]);
+      // Keep the last few outcomes per song so a rejected trial needn't
+      // evict the accepted chart scores. Never retain whole Board layouts.
+      for(const {group,formation,bonus} of misses){
+        group.recent.unshift({formation,bonus,rows:group.indices.map(i=>rows[i])});
+        if(group.recent.length>3)group.recent.pop();
+      }
+    }
+    return averageChartRows(rows);
+  };
 }

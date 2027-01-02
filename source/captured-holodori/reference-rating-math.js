@@ -2,6 +2,7 @@
 // Numerical closure from the public HolodoriDB optimizer. Symbols and arithmetic retain the captured form.
 // index-BdvGavry.js SHA-256 d56c439648ca04ab740c9b1b6edfd2765950106b59d673ba3967bab793329736
 import {advanceClientSkillCheck,clientActivationProbability,clientActiveCooldown,clientSupportedSkillRatio,mobileBoardSongPercent} from '../hololive/vendor/shared/live-skill-arithmetic.ts';
+import {matchesSongCharacters,matchesSongOwner} from '../hololive/vendor/shared/song-singers.ts';
 const nn = (e, a) => `${e},${a}`;
 const L4 = [
   [0, 1],
@@ -119,31 +120,23 @@ const aD = () => ({
   leaderActiveLevel: 0,
   targeted: [],
 });
-function Db(e, a, o) {
-  var u;
-  if (!o.song.singerType) return !1;
-  const n = o.song.characterIds,
-    r = o.song.singerType,
-    l = r === "ALL" ? (n.length ? "" : "ALL") : r === "GROUP" ? (n.length > 1 ? "GROUP" : "") : r,
-    d = l === "ALL",
-    m = (p) => d || n.includes(p);
-  switch (e.type) {
+function Db(trigger, owner, {song,data}) {
+  if (!song.singerType) return false;
+  switch (trigger.type) {
     case "MUSIC_CHARACTER":
-      return e.characterIds.some((p) => m(p));
+      return matchesSongCharacters(song,trigger.characterIds);
     case "MUSIC_CHARACTER_GROUPING": {
-      if (!e.grouping) return !1;
-      if (d) return !0;
-      const p = (u = o.data.groupings) == null ? void 0 : u[e.grouping];
-      if (p) return n.some((b) => p.includes(b));
-      const g = new Map(o.data.cards.map((b) => [b.characterId, b.groupingIds]));
-      return n.some((b) => (g.get(b) ?? []).includes(e.grouping));
+      if (!trigger.grouping) return false;
+      const members=data?.groupings?.[trigger.grouping]??
+        data?.cards?.filter(c=>c.groupingIds.includes(trigger.grouping)).map(c=>c.characterId)??[];
+      return matchesSongCharacters(song,members);
     }
     case "MUSIC_SKILL_TREE_CHARACTER":
-      return n.includes(a);
+      return matchesSongOwner(song,owner);
     case "MUSIC_SKILL_TREE_CHARACTER_AND_MUSIC_SINGER_TYPE":
-      return !!l && m(a) && e.singerType === l;
+      return matchesSongOwner(song,owner,trigger.singerType??null);
     default:
-      return !1;
+      return false;
   }
 }
 const e3 = new Set([
@@ -656,11 +649,20 @@ export function referenceChartMatcher(data,charts) {
   };
   // Timing and event metadata are properties of the chart. Board trials
   // share them, but always rebuild matching effects and formation stats.
-  const templates=[];
+  const templates=[],groupsByPlatform=[];
+  match.effects=matching;
   match.batch=context=>{
     const platform=Number(!!context.options.pc)+2*Number(!!context.options.eventBonus);
     const views=templates[platform]??=charts.map(({song,chart})=>hm({data,options:context.options},song,chart,[]));
-    return referenceChartBatch(views,context,matching(context));
+    // Adjacent purchases and Connect trials often keep the exact same song
+    // effects array. Share only chart membership, never a Board or bonus.
+    const cache=groupsByPlatform[platform]??=new WeakMap();
+    let grouped=cache.get(context.allSongEffects);
+    if(!grouped){
+      grouped=referenceChartGroups(views,matching(context));
+      cache.set(context.allSongEffects,grouped);
+    }
+    return bindChartBatch(grouped,context);
   };
   return match;
 }
@@ -821,6 +823,11 @@ export function referenceSongBonus(context, effects, leader) {
       Math.fround(value + (effect.mobileSongPercent ?? Math.fround(effect.value / 10)));
   }
   return Math.min(context.options.pc ? value : value * 10, context.data.boardLimits?.songBonus ?? Infinity);
+}
+
+// Capture effective values before the scorer attaches mutable schedules.
+export function referenceFormationKey(context, order, outfit, leader, effects) {
+  return JSON.stringify(referenceFormation(context, order, outfit, leader, true, effects));
 }
 
 function referenceFormation(e, a, o, n, memo, conditionalEffects, lineup) {
@@ -994,8 +1001,11 @@ function referenceFormation(e, a, o, n, memo, conditionalEffects, lineup) {
 // A Board layout can change song bonuses on dozens of charts while only a few
 // distinct sets of conditional stat or skill effects change the formation.
 export function referenceChartBatch(contexts,layout,effects) {
+  return bindChartBatch(referenceChartGroups(contexts,effects),layout);
+}
+function referenceChartGroups(contexts,effects) {
   const effectIds = new Map(), groups = new Map();
-  const charts = contexts.map((view,index) => {
+  return contexts.map((view,index) => {
     const matching=effects?.[index]??view.songEffects;
     let key='';
     const modifiers=[];
@@ -1006,8 +1016,11 @@ export function referenceChartBatch(contexts,layout,effects) {
       key+=effectIds.get(effect)+',';
     }
     if (!groups.has(key)) groups.set(key,{index:groups.size, modifiers});
-    return {view,context:layout??view,matching,group:groups.get(key),leader:null,bonus:undefined};
+    return {view,matching,group:groups.get(key)};
   });
+}
+function bindChartBatch(charts,layout) {
+  const leaders=[],bonuses=[];
   const batch=(indices,order,outfit,leader,capture,memo=true,weights) => {
     const formations = [], rows = [];
     // Range planning consumes one weighted score and a vector of bonuses.
@@ -1016,17 +1029,17 @@ export function referenceChartBatch(contexts,layout,effects) {
       breakdown:{parameters:0,board:0,passive:0,memory:0,powerUp:0,leader:0,active:0,special:0,songBonus:0,eventBonus:0},
       order:order.map(card=>card.id),outfitId:outfit,leaderChar:leader,songBonuses:[]}:null;
     for (const index of indices) {
-      const chart=charts[index],{context,group}=chart;
+      const chart=charts[index],group=chart.group,context=layout??chart.view;
       const formation = formations[group.index] ??=
         referenceFormation(context,order,outfit,leader,memo,group.modifiers);
-      if(chart.leader!==formation.leader){
-        chart.leader=formation.leader;
-        chart.bonus=referenceSongBonus(context,chart.matching,formation.leader);
+      if(bonuses[index]===undefined||leaders[index]!==formation.leader){
+        leaders[index]=formation.leader;
+        bonuses[index]=referenceSongBonus(context,chart.matching,formation.leader);
       }
       if(average){
-        average.songBonuses[index]=chart.bonus;
-        Ci(context,order,outfit,leader,false,null,null,memo,formation,chart.bonus,chart.view,average,weights[index]);
-      }else rows[index] = Ci(context,order,outfit,leader,false,null,capture,memo,formation,chart.bonus,chart.view);
+        average.songBonuses[index]=bonuses[index];
+        Ci(context,order,outfit,leader,false,null,null,memo,formation,bonuses[index],chart.view,average,weights[index]);
+      }else rows[index] = Ci(context,order,outfit,leader,false,null,capture,memo,formation,bonuses[index],chart.view);
     }
     return average??rows;
   };
@@ -1039,7 +1052,7 @@ export function referenceChartBatch(contexts,layout,effects) {
     const last=new Map(),sets=new Map();
     for(const chart of charts)last.set(chart.group,chart);
     for(const chart of charts){
-      const {context,group,matching,view}=chart;
+      const {group,matching,view}=chart,context=layout??view;
       let formations=sets.get(group);
       if(!formations){
         formations=orders.map(order=>referenceFormation(context,order,outfit,leader,true,group.modifiers));
@@ -1260,7 +1273,7 @@ function Ci(e, a, o, n = "", r = !1, l = null, capture, memo, formation, bonus, 
         formation.rangeKey=slots.indexOf(null)===slots.lastIndexOf(null)?null:
           JSON.stringify([X,u,slots,a.map((card,i)=>[card.id,p[i],g[i],b[i],q[i]]).sort((left,right)=>left[0].localeCompare(right[0]))]);
       }
-      const totals=e.noteTotals(formation.rangeKey,X,N,()=>Q($));
+      const totals=view.noteTotals(formation.rangeKey,X,N,()=>timeline?timeline($,false,()=>Q($)):Q($));
       le+=totals.score; me+=totals.maxScore; ce+=totals.activePermil; de+=totals.specialPermil; Le+=totals.uptime;
       continue;
     }

@@ -1,5 +1,5 @@
 import {createTimelineMemo} from './reference-timeline-cache.js';
-import {createGpuSearchKernels,eligibleGpuOutfits,shortlistGpuTeams} from './gpu-search-kernels';
+import {createGpuSearchKernels,eligibleGpuOutfits,shortlistGpuTeams,uint} from './gpu-search-kernels';
 import {createUnitScreenCache,createSongScreenCache} from './gpu-unit-screen';
 import {boardFrontierPaths,boardPointsAtRank,boardReachability,boardResetCuts} from './unit-score-board-search';
 import {completeBoardPlan} from './board-completion';
@@ -26,6 +26,60 @@ const priorityWeights={paramGroup:3,param:3,activeChance:100,activeFreq:90,activ
 const arrangements=(fixed,remaining)=>remaining.length?remaining.flatMap((card,index)=>
   arrangements([...fixed,card],remaining.filter((_,position)=>position!==index))):[fixed];
 const nonScoringKinds=new Set(['workReward','miniGameReward','rewardExp','rewardQty','life','leaderActiveAdd','leaderActiveLevel']);
+
+// The buy kernel sees only Board Points and the price of this move. Its
+// final word is a pass-through priority, so different paths, members and
+// Connect cards can share the same eligibility test without sharing rank.
+export function createGpuPurchaseChecks(kernels,materials){
+  const packed=new WeakMap(),prices=new Map(),width=materials.length+5;
+  function entry(move){
+    let row=packed.get(move);
+    if(row)return row;
+    const values=[move.spent+move.points,move.budget,0,0,...materials.map(id=>move.materials[id]??0),1];
+    // Check before packing. Uint32Array silently wraps out-of-range prices.
+    if(!values.every(uint))throw Error('The Board search inputs exceed the GPU kernel range.');
+    const key=values.join(',');
+    let price=prices.get(key);
+    if(!price){
+      const words=Uint32Array.from(values);
+      const costs=[];
+      for(let i=0;i<materials.length;i++)if(words[i+4])costs.push(i+2);
+      price={words,costs,approved:0};
+      if(prices.size>=4096)prices.delete(prices.keys().next().value);
+      prices.set(key,price);
+    }
+    row={price,priority:scoreBits(move.priority)};
+    packed.set(move,row);
+    return row;
+  }
+  return async (moves,stock,{unlimited=false}={})=>{
+    if(stock.length!==width-3||!stock.every(uint))
+      throw Error('The Board search inputs exceed the GPU kernel range.');
+    const result=new Uint32Array(moves.length),pending=new Map(),indices=[],mode=unlimited?2:1;
+    for(let i=0;i<moves.length;i++){
+      const {price,priority}=entry(moves[i]);
+      // Reuse only GPU-approved prices. Excess stock cannot change the
+      // answer. Recheck the GPU when a limit crosses the price threshold.
+      if((price.approved&mode)&&(unlimited||price.costs.every(k=>stock[k]>=price.words[k+2]))){
+        result[i]=priority;
+        continue;
+      }
+      if(!pending.has(price))pending.set(price,pending.size);
+      indices.push(i);
+    }
+    if(pending.size){
+      const input=new Uint32Array(width*pending.size);
+      for(const [price,index] of pending)input.set(price.words,width*index);
+      const legal=await kernels.checkBoardBatch(input,stock,{unlimited});
+      for(const [price,index] of pending)if(legal[index])price.approved|=mode;
+      for(const i of indices){
+        const {price,priority}=packed.get(moves[i]);
+        if(legal[pending.get(price)])result[i]=priority;
+      }
+    }
+    return result;
+  };
+}
 
 // Cached and worker-returned seeds lose object identity. An untouched Board
 // can lack a rank, and socket order determines which overlapping boost wins.
@@ -61,6 +115,7 @@ export const createCpuBoardPlanner=(data,objective,priority=false)=>createTeamOp
 
 async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false){
   const kernels=cpu?cpuBoardKernels:await createGpuSearchKernels(undefined,dispatcher);
+  const gpuPurchases=cpu?null:createGpuPurchaseChecks(kernels,Object.keys(data.boardItems??{}));
   const scoreTradeTimelines=cpu?null:createGpuTradeScorer(kernels);
   const scoreObjectives=cpu?null:createGpuObjectiveScorer(kernels,scoreTradeTimelines);
   // A shared rating pool can run eight independent workers. Keep each
@@ -186,6 +241,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
     purchases:0,connect:0,paths:0,exchanges:0,order:0};
   const referenceContexts=new WeakMap();
   const chartMatchers=new WeakMap();
+  const chartIndices=new WeakMap();
   const ratingMatchers=new Map();
   const boardRanges=new Map();
   // A funded plan can change card levels or Connects without changing any
@@ -249,7 +305,11 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
     const metric=options.sortBy==='max'?'maxScore':'score';
     const secondary=metric==='score'?'maxScore':'score';
     const targetCharts=payload.targetCharts;
-    const indices=targetCharts??selection?.map((_,index)=>index);
+    let indices=targetCharts;
+    if(!indices&&selection){
+      indices=chartIndices.get(selection);
+      if(!indices)chartIndices.set(selection,indices=selection.map((_,index)=>index));
+    }
     const evaluate=(chart,order,outfit,leader,capture)=>
       evaluateReferenceTeam(chart,order,outfit,leader,false,null,capture,timelineMemo);
     const score=(order,outfit,leader)=>{
@@ -278,7 +338,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
       const result=[];
       // Cached chart windows are immutable. Their identity covers the
       // formation, skill timings, curve and platform, but excludes power.
-      const capture=(windows,base)=>result.push({...windows,base,schedule:windows});
+      const capture=(schedule,base)=>result.push({base,schedule});
       if(batch)batch(indices,order,outfit,leader,capture,timelineMemo);
       else evaluate(context,order,outfit,leader,capture);
       return result;
@@ -287,7 +347,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
       if(unit)return referenceUnitScoreInput(context,order,outfit,leader,true);
       if(batch)return {windows:timeline(order,outfit,leader)};
       const windows=[];
-      const row=evaluate(context,order,outfit,leader,(skill,base)=>windows.push({...skill,base,schedule:skill}));
+      const row=evaluate(context,order,outfit,leader,(schedule,base)=>windows.push({base,schedule}));
       return {windows,eventBonus:options.challengeStage?challengeBonusPermil(options.challengeStage,order):row.breakdown.eventBonus,
         epPermil:row.epPermil};
     };
@@ -438,7 +498,14 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
       });
     }));
     const rankedSwaps=await check(swaps);
-    await check(arrangements([],best.order).map(order=>({...best,order})));
+    // Unit Score has no chart windows. For formations with no order-
+    // dependent recipients, evaluating another 119 copies cannot improve
+    // an already exact result. Keep the full walk for every other case.
+    async function refineOrder(){
+      if(unit&&unitOrderInvariant(best.context.context,best.order,best.row.outfitId,best.row.leaderChar))return;
+      await check(arrangements([],best.order).map(order=>({...best,order})));
+    }
+    await refineOrder();
     if(explorePairs&&rankedSwaps?.length){
       // A pair can meet an outfit or support threshold that neither
       // replacement reaches alone. Score the full pair on the same Board.
@@ -466,7 +533,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
       }
       const incumbent=best;
       await check(pairs);
-      if(best!==incumbent)await check(arrangements([],best.order).map(order=>({...best,order})));
+      if(best!==incumbent)await refineOrder();
     }
     const winner={index:best.index,after:best.after};
     const lineup=best.after.order.slice().sort().join('|');
@@ -479,7 +546,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
 
   const solveNext=(payload,findOwnedTeams,progress,planBatch)=>searchGpuNextUpgrades({
     progress,planBatch,
-    data,payload,scorer,rank:cpu?null:rankObjective,plan,findOwnedTeams,refine:cpu?null:rankFundedTeams,
+    data,payload,scorer,rank:cpu?null:rankBatches,plan,findOwnedTeams,refine:cpu?null:rankFundedTeams,
   });
 
   async function solve(payload,progress){
@@ -535,9 +602,9 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
     }
     const start=performance.now();
     const result=await screenTeams(payload,context,score,{
-      // Unit Score has its own additive stat pass. Keep its current-Board
-      // shortlist intact so a forecast cannot displace a funded runner-up.
-      statProposals:!unit,
+      // Give Unit Score its own stat-gated challengers after the normal
+      // walk. They use the same exact integer score as the main pass.
+      unitChallengers:unit,
       report:fraction=>progress?.('Finding teams',projectedShare+(.95-projectedShare)*fraction),
       limit:Math.max(32,payload.options.topN*3),width:24,boardScores,rounds:boardScores.length?2:3,
     });
@@ -683,11 +750,12 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
         songPriorities=new WeakMap();
         const ceiling=data.boardLimits?.songBonus??Infinity;
         const threshold=deepen&&after.chartScores?[...after.chartScores].sort((a,b)=>b-a)[2]??0:0;
-        songHeadroom=charts.map((_,index)=>{
+        const next=charts.map((_,index)=>{
           if(payload.targetCharts&&!payload.targetCharts.includes(index)||
             !payload.targetCharts&&threshold&&(after.chartScores[index]??0)*(1+ceiling/1000)<threshold)return 0;
           return Math.max(0,ceiling-(after.songBonuses?.[index]??after.breakdown?.songBonus??0));
         });
+        if(!songHeadroom||next.some((value,i)=>value!==songHeadroom[i]))songHeadroom=next;
       }
       return songHeadroom;
     }
@@ -847,22 +915,20 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
       return weights;
     }
     const connectFields=new WeakMap();
-    function connectField(owner,save,state){
-      let record=connectFields.get(save);
-      if(!record||state!==record.state){
-        record={state,owners:new Map()};
-        connectFields.set(save,record);
-      }
-      const fields=record.owners;
-      if(!fields.has(owner)){
-        const frontier=boardReachability(data.boards[owner],save,account.dreamRank);
-        fields.set(owner,frontier?{
-          active:frontier.active,
-          spent:frontier.spent,
-          weights:activeWeights(owner,frontier.active),
-        }:null);
-      }
-      return fields.get(owner);
+    function connectField(owner,save){
+      // Socket swaps preserve the purchased nodes. The only priority that
+      // changes between layouts with identical purchases is singer headroom.
+      // Always recompute exact gains with the live Connect assignments.
+      const headroom=unit?null:remainingSongBonuses();
+      let fields=connectFields.get(save.nodes);
+      if(!fields)connectFields.set(save.nodes,fields=new Map());
+      const previous=fields.get(owner);
+      if(previous&&previous.headroom===headroom)return previous;
+      const frontier=previous??boardReachability(data.boards[owner],save,account.dreamRank);
+      if(!frontier)return null;
+      const field={headroom,active:frontier.active,spent:frontier.spent,weights:activeWeights(owner,frontier.active)};
+      fields.set(owner,field);
+      return field;
     }
     // A route and its useful socket assignment must compete together. Existing
     // cards may move or swap if doing so leaves the source assignment legal.
@@ -871,7 +937,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
       path=path.filter(Boolean);
       const board=layout[owner];
       if(!board||!path.length)return [];
-      const target=connectField(owner,board,after);
+      const target=connectField(owner,board);
       if(!target)return [];
       const changed=new Set(path.map(node=>position(node.x,node.y)));
       const changedSockets=new Set(path.filter(node=>node.socket).map(node=>node.id));
@@ -895,7 +961,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
           const prior=placed.get(cardId);
           if(!prior){proposals.push({socket,cardId,gain,net:gain});continue;}
           if(pinnedSlot(prior.member,prior.socket))continue;
-          const source=budgets.has(prior.member)&&connectField(prior.member,prior.save,after);
+          const source=budgets.has(prior.member)&&connectField(prior.member,prior.save);
           if(!source||!source.active.has(prior.socket))continue;
           const priorNode=nodeMaps.get(prior.member).get(prior.socket);
           const previousGain=value(priorNode,cardId,source.weights);
@@ -925,7 +991,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
           boards[prior.member]={...prior.save,cards:sourceCards};
         }
         if(!preservesCoverage(owner,board,boards[owner],target.active)||prior&&prior.member!==owner&&
-          !preservesCoverage(prior.member,prior.save,boards[prior.member],connectField(prior.member,prior.save,after).active))
+          !preservesCoverage(prior.member,prior.save,boards[prior.member],connectField(prior.member,prior.save).active))
           continue;
         distinct.add(key);
         trials.push({boards,socket:socket.id,cardId});
@@ -945,7 +1011,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
       }
       for(const owner of owners){
         const board=saves[owner]??emptyBoard;
-        const field=connectField(owner,board,after);
+        const field=connectField(owner,board);
         if(!field) {
           for(const id of Object.values(board.cards))reserved.add(id);
           continue;
@@ -1042,7 +1108,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
         }
         for(const owner of changedOwners){
           const previous=base[owner]??emptyBoard;
-          if(!preservesCoverage(owner,previous,boards[owner],connectField(owner,previous,after).active))return false;
+          if(!preservesCoverage(owner,previous,boards[owner],connectField(owner,previous).active))return false;
         }
         const row=bestOutfit(scorer(payload,boards,ranks).score);
         if(compare(row,best.row)<=0){
@@ -1975,7 +2041,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
     const purchaseFields=new Map();
     const relevantCharts=new Map(owners.map(owner=>[owner,[...new Set(songNodes.get(owner)
       .flatMap(node=>matchingCharts(node,owner)))]]));
-    const moveWords=new WeakMap(),purchaseLayouts=new WeakMap();
+    const purchaseLayouts=new WeakMap();
     const unaffordable=new WeakSet();
     let distinctConnects,connectKey;
     async function affordable(moves,stock){
@@ -1983,14 +2049,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
         ...materials.map(id=>move.materials[id]??0),scoreBits(move.priority)];
       const limits={unlimited:boardOpt.infiniteMaterials};
       if(cpu)return kernels.checkBoards(moves.map(pack),stock,limits);
-      const width=stock.length+3;
-      const batch=new Uint32Array(moves.length*width);
-      for(const [index,move] of moves.entries()){
-        let row=moveWords.get(move);
-        if(!row){row=Uint32Array.from(pack(move));moveWords.set(move,row);}
-        batch.set(row,index*width);
-      }
-      return kernels.checkBoardBatch(batch,stock,limits);
+      return gpuPurchases(moves,stock,limits);
     }
     for(let step=0;step<(refineBranches||payload.exchangeOnly?0:boardOpt.litePlan?18:payload.seedBoards?40:140);step++){
       // The next neighborhood differs from this layout by just one owner.
@@ -2302,7 +2361,7 @@ async function createTeamOptimizer(data,objective,cpu,dispatcher,priority=false)
     if(!boardOpt.ignoreExisting){
       let retained;
       saves=restoreUnusedConnects(data,account,saves,(candidate,owner,previous)=>{
-        if(!preservesCoverage(owner,previous[owner],candidate[owner],connectField(owner,previous[owner],after).active))return false;
+        if(!preservesCoverage(owner,previous[owner],candidate[owner],connectField(owner,previous[owner]).active))return false;
         retained??=bestOutfit(scorer(finalPayload,previous,ranks).score);
         const row=bestOutfit(scorer(finalPayload,candidate,ranks).score);
         if(compare(row,retained)<0)return false;

@@ -107,10 +107,12 @@ function formation(team,group,context,index,songs,branches){
   const cards=team.cardIds.map(id=>index.cards[id]).filter(Boolean);
   const groups=new Set(cards.flatMap(c=>c.groupingIds));
   const selected=guideSongs(team,group,context,songs);
+  const data={};
   const matches=new Map(),leader=team.leaderChar,members=new Set(cards.map(c=>c.characterId));
   const matching=(owner,trigger)=>{
+    if(trigger.type==='MUSIC_CHARACTER_GROUPING')data.cards??=Object.values(index.cards);
     const key=owner+JSON.stringify(trigger);
-    if(!matches.has(key))matches.set(key,selected.filter(song=>referenceBoardSongMatches(trigger,owner,{song})));
+    if(!matches.has(key))matches.set(key,selected.filter(song=>referenceBoardSongMatches(trigger,owner,{song,data})));
     return matches.get(key);
   };
   const applies=(owner,{branch,group,trigger})=>{

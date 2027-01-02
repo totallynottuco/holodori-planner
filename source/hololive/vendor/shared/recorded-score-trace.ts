@@ -29,25 +29,43 @@ export function resolveScoreBoardSongBonus(contributions: Pick<ParameterContribu
   return songBonuses.length ? unknown(['server-board-song-bonus-composition']) : ok(0)
 }
 
-const singerBonus = 'LIVE_SCORE_BONUS_ADD_PERMIL_UP_BY_MUSIC_SKILL_TREE_CHARACTER_AND_MUSIC_SINGER_TYPE'
+export const singerBonus = 'LIVE_SCORE_BONUS_ADD_PERMIL_UP_BY_MUSIC_SKILL_TREE_CHARACTER_AND_MUSIC_SINGER_TYPE'
 type SingerSource = Pick<ParameterContribution,'type'|'system'|'status'|'value'|'originalValue'|'connectBonusPermil'>
-/** The optimizer can project the Mobile dialog's known singer effects. The
- * server-supplied integer remains unknown for strict and recorded traces. */
+/** Only the optimizer can project known singer effects. A recorded or strict
+ * trace still requires the actual integer supplied by the formation service. */
 export function expectedBoardSongBonus(contributions: SingerSource[], platform: OptimizerDecodedChart['platform'],
   policy: StaticModifierPolicy): Resolution<number> & { projected?: true } {
-  if (platform !== 'mobile' || policy !== 'additive-assumption') return resolveScoreBoardSongBonus(contributions)
-  let percent = 0
+  if (policy !== 'additive-assumption' || (platform !== 'mobile' && platform !== 'pc'))
+    return resolveScoreBoardSongBonus(contributions)
+  let percent = 0, lowerPermil = 0, upperPermil = 0
   for (const row of contributions) {
     if (!row.type.startsWith('LIVE_SCORE_BONUS_') || row.status === 'inactive' || row.value === 0) continue
     if (row.type !== singerBonus || row.system !== 'board' || row.status !== 'active' ||
         !Number.isSafeInteger(row.originalValue) || row.originalValue <= 0 ||
         !Number.isSafeInteger(row.connectBonusPermil) || row.connectBonusPermil < 0)
       return resolveScoreBoardSongBonus(contributions)
-    percent = Math.fround(percent + mobileBoardSongPercent(row.originalValue, row.connectBonusPermil))
+    if (platform === 'mobile') {
+      percent = Math.fround(percent + mobileBoardSongPercent(row.originalValue, row.connectBonusPermil))
+    } else {
+      // Steam takes an integer permil. The catalog's ADD_PERMIL effects
+      // and cap give the same integer for every rounding order if even
+      // flooring each node and ceiling each node agree after the cap.
+      // Never pass the fractional Android dialog value to a Steam note.
+      const scaled = row.originalValue * (1000 + row.connectBonusPermil)
+      if (!Number.isSafeInteger(scaled) || row.value !== Math.ceil(scaled / 1000))
+        return resolveScoreBoardSongBonus(contributions)
+      lowerPermil += Math.floor(scaled / 1000)
+      upperPermil += row.value
+    }
   }
-  if (!percent) return ok(0)
+  if (!percent && !upperPermil) return ok(0)
   const cap = boardEffectValueLimit('SkillTreeEffectType_SKILL_TREE_EFFECT_TYPE_' + singerBonus)
   if (cap === null) return resolveScoreBoardSongBonus(contributions)
+  if (platform === 'pc') {
+    const value = Math.min(lowerPermil, cap)
+    if (value !== Math.min(upperPermil, cap)) return resolveScoreBoardSongBonus(contributions)
+    return {status:'resolved', value, projected:true}
+  }
   return {status:'resolved', value:Math.min(percent * 10, cap), projected:true}
 }
 

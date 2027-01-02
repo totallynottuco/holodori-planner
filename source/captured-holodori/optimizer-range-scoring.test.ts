@@ -26,6 +26,18 @@ it('scores overlapping and adjacent windows, including a support change and a ne
   expect(scoreMobileWindows(notes,windows,awards)).toEqual(totals);
 });
 
+it('reuses exact spans across slot sweeps without mixing charts, collisions or changed boundaries',()=>{
+  const tables=[3,7,11,5].map(width=>({...notes,count:640,stride:width,
+    classes:Uint8Array.from({length:640},(_,i)=>(i*5+Math.floor(i/3))%width)}));
+  const points=(strength:number)=>Array.from({length:11},(_,i)=>Math.ceil((100+17*i)*(1+strength)));
+  for(const table of tables)for(const end of [259,259,260,258,260]){
+    const windows={...empty,active:[skill(0,3,70,.31),skill(256,end,105,.45),skill(255,601,90,.31)],
+      special:[{s:2,e:4,sup:1},{s:311,e:404,sup:.33}]};
+    const expected=scoreMobileWindows(table,windows,points);
+    expect(scoreMobileWindows(table,windows,points,undefined,true)).toEqual(expected);
+  }
+});
+
 it('discards an interrupted sweep before evaluating the next lineup',()=>{
   const windows={...empty,active:[skill(0,4,100,1),skill(2,8,50,1)]};
   expect(()=>scoreMobileWindows(notes,windows,(strength:number)=>{

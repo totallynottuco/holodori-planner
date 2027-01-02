@@ -36,7 +36,8 @@ export function retainFundedBoardNodes(data,payload,plan,members,leader,acceptSc
       for(const id of ids){
         const node=byId.get(id);
         points+=node.pts;
-        for(const item of node.items)cost[item.id]=(cost[item.id]??0)+item.qty;
+        // Restoring an existing node only gives up the refund it earned.
+        if(!boardOpt.noRefund)for(const item of node.items)cost[item.id]=(cost[item.id]??0)+item.qty;
       }
       if(points>budget||Object.entries(cost).some(([item,qty])=>qty>(refunded[item]??0)||
         !boardOpt.infiniteMaterials&&qty>(boardOpt.materials?.[item]??0)+(refunded[item]??0)-(plan.bought?.[item]??0)))return false;

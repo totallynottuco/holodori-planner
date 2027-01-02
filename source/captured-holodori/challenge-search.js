@@ -7,6 +7,7 @@ import {compareSongResults} from './optimizer-score-order';
 import {eligibleTeamOutfits,isTeamCardEligible} from './team-card-pool';
 import {challengeBonusPermil} from './challenge-score';
 import {refineBoardRows} from './board-finalists';
+import {orderByBoardCost} from './board-spending';
 import {referenceMobileEffectWarnings} from './reference-rating-math';
 import {searchLeaderTeams} from './leader-team-search';
 
@@ -113,18 +114,24 @@ export async function searchChallengeSong(data,payload,songId,difficulties,resou
       const entry={song,chart};
       let rows=initial.map(seed=>scoreStageSetup(data,query,seed,entry,resources,byId));
       if(query.boardOpt){
-        const choices=rows.slice();
-        for(const [index,row] of choices.entries()){
-          const {plan}=await solver.plan({account:query.account,options:{...options,leaderMode:'fixed',outfitId:row.outfitId,
-            leaderChar:row.leaderChar},team:row.order,leaderChar:row.leaderChar,outfitId:row.outfitId,boardOpt:query.boardOpt});
-          if(plan)rows.push(scoreStageSetup(data,query,{...row,plan},entry,resources,byId));
-          report(seedShare+(.93-seedShare)*(index+1)/choices.length);
+        // Overlap one more independent plan while waiting on GPU readback.
+        // Keep proposal order for ties and bound allocation per song.
+        const count=rows.length,width=useGpu?2:1;
+        for(let start=0;start<count;start+=width){
+          const batch=rows.slice(start,Math.min(start+width,count));
+          const plans=await Promise.all(batch.map(row=>solver.plan({account:query.account,
+            options:{...options,leaderMode:'fixed',outfitId:row.outfitId,leaderChar:row.leaderChar},
+            team:row.order,leaderChar:row.leaderChar,outfitId:row.outfitId,boardOpt:query.boardOpt})));
+          for(const [i,{plan}] of plans.entries()){
+            if(plan)rows.push(scoreStageSetup(data,query,{...batch[i],plan},entry,resources,byId));
+          }
+          report(seedShare+(.93-seedShare)*(start+batch.length)/count);
         }
       }
-      rows=mergeReferenceResults([{results:rows}],options).results;
+      rows=mergeReferenceResults([{results:rows}],options,finals=>orderByBoardCost(finals,query,data,true)).results;
       rows=refineBoardRows(data,query,rows,{verify:seed=>scoreStageSetup(data,query,seed,entry,resources,byId)});
       if(!rows.length)throw Error('No eligible five-member team fits the Challenge Live lineup settings.');
-      return {results:rows};
+      return {results:orderByBoardCost(rows,query,data,true)};
     });
     outputs.push({songId,difficulty,rows:results});
     progress(outputs.length,difficulties.length);

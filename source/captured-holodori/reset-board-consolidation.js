@@ -1,7 +1,6 @@
 import {boardPointsAtRank,boardReachability,boardResetCuts} from './unit-score-board-search';
 import {boardProtection} from './board-protection';
 import {protectedBoardBonus} from './gpu-board-bonus-targets';
-import {ratingTotals} from './optimizer-score-order';
 
 const rewards=new Set(['workReward','miniGameReward','rewardExp','rewardQty']);
 const personal=new Set(['param','sense','performance','technique','paramPermil','sensePermil','performancePermil',
@@ -9,29 +8,6 @@ const personal=new Set(['param','sense','performance','technique','paramPermil',
 const resetBoards=plan=>plan.changes.filter(change=>change.resets.length).length;
 const effort=(a,b)=>a.members-b.members||a.resets-b.resets;
 const weight=(amount,need)=>amount.reduce((sum,n,i)=>sum+n/need[i],0);
-
-// Retain the solver's ordering between distinct outcomes. Only consecutive, equally
-// scoring finalists are reordered, after every one has had its own layout consolidated.
-export function orderTiedBoardPlans(rows,objective){
-  const key=row=>{
-    if(objective==='unitScore')return row.displayUnitScore;
-    const scores=[row.reviewedScore?.average??row.score,row.reviewedScore?.maximum??row.maxScore];
-    if(objective==='holomemLb')return row.ratingContributors?.length?JSON.stringify(ratingTotals(row.ratingContributors)):
-      JSON.stringify([row.rating,...scores.map(Math.round)]);
-    return JSON.stringify([...scores,row.eventPointsAvg,row.eventPointsMax,row.value,row.tieScore,row.otherScore]);
-  };
-  for(let start=0;start<rows.length;){
-    let end=start+1;
-    const value=key(rows[start]);
-    while(end<rows.length&&value!=null&&key(rows[end])===value)end++;
-    if(end-start>1){
-      const sorted=rows.slice(start,end).sort((a,b)=>(a.plan?resetBoards(a.plan):0)-(b.plan?resetBoards(b.plan):0)||
-        (a.plan?.resetCount??0)-(b.plan?.resetCount??0));
-      rows.splice(start,sorted.length,...sorted);
-    }
-    start=end;
-  }
-}
 
 function refundOf(ids,nodes){
   const refund={};

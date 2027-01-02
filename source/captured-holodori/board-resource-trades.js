@@ -4,7 +4,7 @@ import {referenceBoardNodeValues,referenceBoardSongMatches} from './reference-ra
 import {protectedBoardBonus} from './gpu-board-bonus-targets';
 import {fund} from './board-refinement-budget';
 import {boardConnectLocations} from './saved-boards';
-import {refineFundedConnects} from './board-connect-retention';
+import {refineFundedConnects,originalConnectGroups} from './board-connect-retention';
 
 const empty={nodes:[],cards:{}};
 const green=new Set(['green']);
@@ -275,7 +275,8 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
         plus(board,graph.paths.map(p=>p.path.at(-1))):null;
       const additions=preview?new Map(referenceBoardNodeValues(owner,data,{[owner]:preview},roster,dreamRank)
         .map(e=>[e.node.id,e.value])):values;
-      const wasReset=!!current.plan.changes.find(c=>c.owner===owner)?.resets.length;
+      const resets=current.plan.changes.find(c=>c.owner===owner)?.resets??[];
+      const wasReset=resets.length>0;
       const proposal=(path,buy)=>{
         const sign=buy?1:-1,group=order.map(()=>0),amounts=buy?additions:values;
         let flat=0;
@@ -295,6 +296,11 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
           !affectsTeam(path.at(-1),owner,order,leader))continue;
         buys.push(proposal(path,true));
       }
+      // Single paths cannot put back a whole fork. Price the original
+      // branch as one alternative to paying for its replacement elsewhere.
+      const restore=resets.map(id=>byId.get(id)).filter(n=>n?.branch==='green');
+      if(restore.length>1&&!buys.some(b=>b.ids.length===restore.length&&b.resets===-restore.length))
+        buys.push(proposal(restore,true));
       for(const cut of boardResetCuts(nodes,board,dreamRank).values()){
         if(!cut.length||!cut.every(id=>byId.get(id).branch==='green'&&info.removable(id)))continue;
         cuts.push(proposal(cut.map(id=>byId.get(id)),false));
@@ -311,26 +317,44 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
       if(options.maxResets>=0&&resetCount+resets>options.maxResets)return;
       if(need)for(const id in need)if(need[id]+(b?.cost[id]??0)>0)return;
       const gain=greenValue(base,limit,a,b);
-      if(gain<0||!gain&&(resets>0||b))return;
+      // A tied swap can save resets. The full scorer still has to accept it.
+      if(gain<0||!gain&&(resets>0||b&&resets===0))return;
       candidates.push({a,b,gain,resets,newOwner:b&&!b.wasReset&&b.resets>0?1:0});
     };
     for(const cut of allCuts)if(!cut.resets)offer(cut);
     const neutral={cuts:allCuts.filter(cut=>greenValue(base,limit,cut)===0),bundles:new Map()};
+    const offerBundle=(buy,donors)=>{
+      if(!donors||donors.length<2)return;
+      // Price the whole trade together. Even individually capped bonuses
+      // may drop below the cap when several Boards change at once.
+      const group=base.map((_,i)=>donors.reduce((s,d)=>s+d.group[i],0));
+      const flat=donors.reduce((s,d)=>s+d.flat,0);
+      const gain=greenValue(base,limit,buy,{group,flat});
+      const resets=buy.resets+donors.reduce((s,d)=>s+d.resets,0);
+      if(gain<0||!gain&&resets>=0)return;
+      const newOwner=new Set(donors.filter(d=>d.resets&&!d.wasReset).map(d=>d.info)).size;
+      candidates.push({a:buy,donors,gain,resets,newOwner});
+    };
+    let purchases;
     for(const buy of allBuys){
       if(greenValue(base,limit,buy)<=0&&buy.resets>=0)continue;
       const need=shortage(buy.cost);
       if(!need&&buy.points<=buy.room){offer(buy);continue;}
       for(const cut of buy.points>buy.room?greenCache.get(buy.info).cuts:allCuts)offer(buy,cut,need);
-      if(!need||buy.points>buy.room||neutral.cuts.length<2)continue;
-      const donors=bundle(neutral,need,resetRoom()-buy.resets);
-      if(!donors||donors.length<2)continue;
-      // Two effects individually above a group cap can jointly fall below
-      // it. Reprice the complete trade before shortlisting it.
-      const group=base.map((_,i)=>donors.reduce((s,d)=>s+d.group[i],0));
-      const gain=greenValue(base,limit,buy,{group,flat:0});
-      if(gain<=0)continue;
-      const newOwner=new Set(donors.filter(d=>d.resets&&!d.wasReset).map(d=>d.info)).size;
-      candidates.push({a:buy,donors,gain,resets:buy.resets+donors.reduce((s,d)=>s+d.resets,0),newOwner});
+      if(!need||buy.points>buy.room)continue;
+      if(neutral.cuts.length>=2)offerBundle(buy,bundle(neutral,need,resetRoom()-buy.resets));
+      // The same green branch can be repurchased in pieces across Boards.
+      // Node IDs suggest a reversal only. Funding and scoring verify it.
+      if(buy.resets<=-2&&buy.resets===-buy.ids.length){
+        purchases??=allCuts.filter(c=>!c.resets).sort((a,b)=>b.ids.length-a.ids.length);
+        const pending=new Set(buy.ids),matches=[];
+        for(const cut of purchases){
+          if(cut.info===buy.info||!cut.ids.every(id=>pending.has(id)))continue;
+          matches.push(cut);
+          for(const id of cut.ids)pending.delete(id);
+          if(!pending.size){offerBundle(buy,matches);break;}
+        }
+      }
     }
     candidates.sort((a,b)=>b.gain-a.gain||(options.preferFewerResetBoards?a.newOwner-b.newOwner:0)||
       a.resets-b.resets||Number(!!a.b)-Number(!!b.b));
@@ -367,38 +391,8 @@ export function refineResources(data,payload,row,order,roster,songs,evaluate,com
     }
   }
 
-  // Unwind whole Connect transfer chains. Restoring a single slot from a
-  // cycle in isolation would duplicate the card and conceal an equivalent plan.
-  const locations=new Map(),changes=new Map();
-  for(const change of current.plan.changes){
-    const info=owners.get(change.owner);
-    if(!info||info.locked)continue;
-    for(const {socket} of change.connects){
-      const before=info.original.cards[socket],after=info.board().cards[socket];
-      const entry={info,socket,before,after};
-      changes.set(entry,[]);
-      if(after)locations.set(after,entry);
-    }
-  }
-  for(const [entry,links] of changes){
-    const next=locations.get(entry.before);
-    if(next){links.push(next);changes.get(next).push(entry);}
-  }
-  const visited=new Set();
-  for(const entry of changes.keys()){
-    if(visited.has(entry))continue;
-    const queue=new Set([entry]),updates=new Map();
-    for(const slot of queue){
-      visited.add(slot);
-      for(const adjacent of changes.get(slot))queue.add(adjacent);
-      const {info,before,socket}=slot;
-      const next=updates.get(info)??{info,board:{...info.board(),cards:{...info.board().cards}}};
-      if(before)next.board.cards[socket]=before;
-      else delete next.board.cards[socket];
-      updates.set(info,next);
-    }
-    current=improve(current,[...updates.values()],current);
-  }
+  for(const group of originalConnectGroups(current.plan,id=>owners.get(id),id=>owners.get(id).board()))
+    current=improve(current,[...group.values()],current);
   // Re-evaluate Connects on the actual funded paths, including any new slots.
   if(complete)current=complete(current);
   return refineFundedConnects(data,options,current,order,roster,songs,active,locationsOf(),improve,beforeConnect);

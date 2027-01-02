@@ -1,9 +1,9 @@
 import { accountCharactersById, accountCostumesById, createScoringAccountScope, resolveBoardNodes, resolveBoardConnectEffect } from '../hololive/vendor/shared/account-data';
 import { resolveChartTimeline, resolveExpectedScoreTimeline, TimelineNoteCache } from '../hololive/vendor/shared/chart-timeline';
-import { boardSongCondition, createFormationBoardCache, resolveRosterBonus, resolveTeamParameters, type TeamParameterReport } from '../hololive/vendor/shared/team-parameters';
-import { expectedBoardSongBonus } from '../hololive/vendor/shared/recorded-score-trace';
+import { boardRoleMatches, boardSongCondition, createFormationBoardCache, formationForSong, mandatoryBoardParameter, resolveRosterBonus, resolveTeamParameters, type TeamParameterReport } from '../hololive/vendor/shared/team-parameters';
+import { expectedBoardSongBonus, singerBonus } from '../hololive/vendor/shared/recorded-score-trace';
 import { resolveExpectedScoreTrace } from '../hololive/vendor/shared/expected-score-trace';
-import { calculateExpectedScoreTotals, createOrderScoreCache } from '../hololive/vendor/shared/expected-score-totals';
+import { calculateExpectedScoreTotals, createMobileRangeScorer, prepareExpectedOrders } from '../hololive/vendor/shared/expected-score-totals';
 import { decodeOptimizerChart, type OptimizerDecodedChart } from '../hololive/vendor/shared/optimizer-chart-pack';
 import { progressionManifest } from '../hololive/vendor/shared/manifest';
 import { minimumTrainingStage } from '../hololive/vendor/shared/planner';
@@ -15,6 +15,7 @@ import { loadOptimizerResources, type MobileScoringSource } from './team-optimiz
 import { formationActivationRates } from './formation-activation-rates';
 import { estimatedModifierTypes, OPTIMIZER_MODIFIERS } from '../hololive/vendor/shared/static-skill-modifiers';
 import { withCatalogConnects, type ConnectLinks, type SearchConnects } from './optimizer-connect-catalog';
+import { matchesSongCharacters } from '../hololive/vendor/shared/song-singers';
 
 type Entry = { level: number; bloom: number; sp?: number };
 type CardRarity = Pick<CardCatalogEntry, 'id' | 'rarity'>;
@@ -51,12 +52,10 @@ type RangeSnapshot = {
   signature: string; nextLayout: number;
   layouts: Map<string, number>; scores: Map<string, Total>; orders: Map<string, Map<string, Total>>;
 };
-type RangeMemo = Omit<RangeSnapshot, 'signature'> & {
-  options: string; links?: ConnectLinks; connects?: SearchConnects; cards: CardRarity[];
-};
-const rangeMemos = new WeakMap<object, RangeMemo>();
+type RangeScores = Pick<RangeSnapshot, 'signature' | 'layouts' | 'scores'>;
+const rangeMemos = new WeakMap<object, RangeSnapshot>();
 function remember<T>(cache: Map<string, T>, key: string, value: T, limit: number) {
-  if (cache.size >= limit) cache.delete(cache.keys().next().value!);
+  if (!cache.delete(key) && cache.size >= limit) cache.delete(cache.keys().next().value!);
   cache.set(key, value);
 }
 
@@ -89,30 +88,29 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     return chart;
   });
   const chartsByKey = new Map(charts.map(chart => [chart.key, chart]));
-  // Per-worker, bounded reuse across single-card trials. The score entry is
-  // specific to the ordered chart range, both catalogs and the full formation.
+  // The coordinator survives repeat searches, but postMessage recreates the
+  // Connect catalog each time. Use the same content signature for warm runs
+  // and helper handoffs. The pack scopes immutable skills and chart data.
   function rangeMemo() {
     if (!reviewedAccount || options.scoringMode !== 'generic' || charts.length < 2) return;
-    const key = JSON.stringify([options.pc, options.memories, memoryPermil, charts.map(chart => chart.key)]);
+    const signature = JSON.stringify([options.pc, options.memories, memoryPermil, charts.map(chart => chart.key),
+      releaseId ?? 'bundled', pack.index.metadata.integrity, cards.map(card => [card.id, card.rarity]), connectCards, connects]);
     let memo = rangeMemos.get(pack);
-    if (!memo || memo.options !== key || memo.cards !== cards || memo.links !== connectCards || memo.connects !== connects)
-      rangeMemos.set(pack, memo = { options: key, links: connectCards, connects, cards,
+    if (memo?.signature !== signature)
+      rangeMemos.set(pack, memo = { signature,
         nextLayout: 0, layouts: new Map(), scores: new Map(), orders: new Map() });
     return memo;
   }
   const memo = rangeMemo();
   // The coordinator can transfer its baseline once. Do not send decoded
   // notes, the roster or the static catalog to every helper with each trial.
-  function signature(state: RangeMemo) {
-    return JSON.stringify([state.options, releaseId ?? 'bundled', pack.index.metadata.integrity,
-      cards.map(card => [card.id,card.rarity]), connectCards, connects]);
-  }
-  function snapshotRange(): RangeSnapshot | undefined {
-    if (memo) return { signature: signature(memo), nextLayout: memo.nextLayout,
-      layouts: new Map(memo.layouts), scores: new Map(memo.scores), orders: new Map(memo.orders) };
+  function snapshotRange(scoresOnly = false): RangeSnapshot | undefined {
+    if (scoresOnly && !memo?.scores.size) return;
+    if (memo) return { signature: memo.signature, nextLayout: memo.nextLayout,
+      layouts: new Map(memo.layouts), scores: new Map(memo.scores), orders: scoresOnly ? new Map() : new Map(memo.orders) };
   }
   function seedRange(seed?: RangeSnapshot) {
-    if (!memo || !seed || memo.nextLayout || seed.signature !== signature(memo)) return false;
+    if (!memo || !seed || memo.nextLayout || memo.scores.size || memo.orders.size || seed.signature !== memo.signature) return false;
     memo.nextLayout = seed.nextLayout;
     memo.layouts = new Map(seed.layouts);
     memo.scores = new Map(seed.scores);
@@ -169,32 +167,48 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     if (!entries) reviewedBoards.add(boards);
   }
 
-  // Test only mandatory effects of the actual starting Boards. If one needs
-  // a server value regardless of the team, avoid running the entire team
-  // search twice. Leave all conditional and planned layouts to the scorer.
+  // Index the connected starting nodes once per engine, including when
+  // several leaders share the same roster. A planned layout is scored again.
+  function startingSources() {
+    const sources = [];
+    for (const [owner, board] of Object.entries(account.boards)) {
+      if (!board.nodes.length) continue;
+      const state = { characterId: owner, characterLevel: account.ranks[owner] ?? 1,
+        unlockedNodeIds: board.nodes, connectAssignments: board.cards };
+      for (const {node, effect, type, value, connectBonusPermil} of scoringOptions.boardEffects(state, scoringOptions.roster.blooms)) {
+        const parameter = !options.pc && mandatoryBoardParameter(node.type, effect, type);
+        if (!parameter && (node.type === 'leader' || node.type === 'card' || !type.startsWith('LIVE_SCORE_BONUS_') ||
+          !effect.characterTriggerType.endsWith('_ALWAYS') || effect.target && effect.target.kind !== 'all')) continue;
+        sources.push({owner, node, effect, type, value, connectBonusPermil, parameter});
+      }
+    }
+    return sources;
+  }
   const startingCoverage = new Map<string, string | null>();
-  function startingBoardIssue(keys?: string[]) {
+  let sources: ReturnType<typeof startingSources> | undefined;
+  function startingBoardIssue(keys?: string[], leader?: string) {
     const selected = keys ? keys.map(requireChart) : charts;
+    sources ??= startingSources();
     for (const { music_id: songId } of selected) {
       const song = data.songs[songId];
       if (!song) continue;
-      if (!startingCoverage.has(songId)) {
+      const key = JSON.stringify([leader, songId]);
+      if (!startingCoverage.has(key)) {
         const effects = [];
-        for (const [owner, board] of Object.entries(account.boards)) {
-          if (!board.nodes.length) continue;
-          const state = { characterId: owner, characterLevel: account.ranks[owner] ?? 1,
-            unlockedNodeIds: board.nodes, connectAssignments: board.cards };
-          for (const {node, effect, type, value, connectBonusPermil} of scoringOptions.boardEffects(state, scoringOptions.roster.blooms)) {
-            if (node.type === 'leader' || node.type === 'card' || !type.startsWith('LIVE_SCORE_BONUS_') ||
-              !effect.characterTriggerType.endsWith('_ALWAYS') || effect.target && effect.target.kind !== 'all') continue;
-            if (boardSongCondition(effect, owner, song, data) === true) effects.push({type,value,status:'active' as const,
-              system:'board' as const, originalValue:effect.value, connectBonusPermil});
+        let issue = null;
+        for (const {owner, node, effect, type, value, connectBonusPermil, parameter} of sources) {
+          if (parameter === 'leader' && owner !== leader) continue;
+          const active = boardSongCondition(effect, owner, song, data);
+          if (parameter) {
+            if (active === null) { issue = `board:${owner}:${node.groupId}`; break; }
+          } else if (active) {
+            effects.push({type,value,status:'active' as const,system:'board' as const,originalValue:effect.value,connectBonusPermil});
           }
         }
         const bonus = expectedBoardSongBonus(effects, options.pc ? 'pc' : 'mobile', OPTIMIZER_MODIFIERS);
-        startingCoverage.set(songId,bonus.status === 'unresolved' ? bonus.reasons.join('; ') : null);
+        startingCoverage.set(key,issue ?? (bonus.status === 'unresolved' ? bonus.reasons.join('; ') : null));
       }
-      if (startingCoverage.get(songId)) return startingCoverage.get(songId);
+      if (startingCoverage.get(key)) return startingCoverage.get(key);
     }
     return null;
   }
@@ -231,26 +245,33 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     return profile;
   }
 
-  // Other cards influence a score only via the roster bonus and Board
-  // Connects. Require an explicit bonus, and include even off-team Connects.
+  function layoutId(table: RangeSnapshot, key: string) {
+    let id = table.layouts.get(key);
+    if (id === undefined) id = table.nextLayout++;
+    else table.layouts.delete(key);
+    remember(table.layouts, key, id, 4096);
+    return id;
+  }
+  // Reuse scoring only after profileFor verifies the current lineup and
+  // Board inputs. Off-team cards matter through Power-Up and Connects.
   function teamKey(team: Team, profile: ReturnType<typeof profileFor>, composition = false) {
-    const bonus = team.powerUpOverride ?? observed.upgradePermyriad;
-    if (!memo || !Number.isFinite(bonus)) return;
-    const layout = JSON.stringify(Object.values(profile.account.boards).map(board => [
-      board.characterId, board.characterLevel, board.unlockedNodeIds,
-      Object.entries(board.connectAssignments).map(([slot, id]) => {
-        // The solver still validates and saves each actual card. A scoring
-        // hit only needs the same footprint and exact post-Bloom boost.
-        const effect = id && resolveBoardConnectEffect(id, profile.cards[id]?.bloomStage ?? 0);
-        return effect ? [slot, effect.extentGroupId, effect.effectPermilUp] : [slot, id];
-      }),
-    ]));
-    let layoutId = memo.layouts.get(layout);
-    if (layoutId === undefined) layoutId = memo.nextLayout++;
-    else memo.layouts.delete(layout);
-    remember(memo.layouts, layout, layoutId, 192);
+    if (!memo) return;
+    const explicit = team.powerUpOverride === undefined ? observed.upgradePermyriad : team.powerUpOverride;
+    const bonus = explicit === undefined ? (profile.cards === base.cards ? scoringOptions.roster.bonus :
+      resolveRosterBonus(profile, data))?.permyriad.value : explicit;
+    if (!Number.isFinite(bonus)) return;
+    // One changed owner should not evict an entire roster's layout. IDs
+    // are never recycled, so eviction can only cause a cache miss.
+    const layout = Object.values(profile.account.boards).map(board => {
+      const key = JSON.stringify([board.characterId, board.characterLevel, board.unlockedNodeIds,
+        Object.entries(board.connectAssignments).map(([slot, id]) => {
+          const effect = id && resolveBoardConnectEffect(id, profile.cards[id]?.bloomStage ?? 0);
+          return effect ? [slot, effect.extentGroupId, effect.effectPermilUp] : [slot, id];
+        })]);
+      return layoutId(memo, key);
+    });
     const lineup = composition ? team.order.slice().sort() : team.order;
-    return JSON.stringify([layoutId, bonus, team.leaderChar, team.outfitId, lineup.map(id => {
+    return JSON.stringify([layout, bonus, team.leaderChar, team.outfitId, lineup.map(id => {
       const state = profile.cards[id];
       return [id, state.level, state.bloomStage, state.trainingStage];
     })]);
@@ -288,13 +309,13 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
   }
 
   function scoreChart(team: Team, profile: ReturnType<typeof profileFor>, chart: OptimizerDecodedChart, averageOnly = false, compareRates = false,
-    formation = formationFor(team, profile, chart), cache?: ReturnType<typeof createOrderScoreCache>) {
+    formation = formationFor(team, profile, chart)) {
     // The decoded chart selects the platform's note arithmetic. Search only
     // needs the totals. Build the full trace on demand in details/preview.
     const timeline = resolveExpectedScoreTimeline(formation, chart, data, noteCache, team.order);
     const activationComparison = compareRates ? formationActivationRates(timeline.team, !options.pc) : null;
     try {
-      const totals = calculateExpectedScoreTotals(timeline, chart, data, denominators, OPTIMIZER_MODIFIERS, noteCache, cache);
+      const totals = calculateExpectedScoreTotals(timeline, chart, data, denominators, OPTIMIZER_MODIFIERS, noteCache);
       return { ...totals, average: (totals.low + totals.high) / 2, maximum: averageOnly ? null : totals.maximum, activationComparison };
     } catch (error) {
       if (error instanceof Error && (activationComparison || options.pc))
@@ -322,7 +343,7 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
         if (!id) continue;
         for (const trigger of data.triggers[id] ?? []) if (trigger.type === 'MUSIC_CHARACTER') {
           conditions.set(JSON.stringify(trigger.characterIds),
-            song => song.characterIds.some(member => trigger.characterIds.includes(member)));
+            song => matchesSongCharacters(song, trigger.characterIds));
         }
       }
     };
@@ -337,8 +358,20 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     }
     const blooms = profile.cards === base.cards ? scoringOptions.roster.blooms :
       new Map(Object.values(profile.cards).map(card => [card.cardId, card.bloomStage]));
-    for (const board of Object.values(profile.account.boards)) {
-      for (const { effect } of scoringOptions.boardEffects(board, blooms)) {
+    // Yellow all-target sources enter the note calculation only through
+    // their ordered base values and Connect boosts. Two different singers
+    // can have identical inputs. Keep the actual formation addition order.
+    const members = new Set(seed.order.map(id => data.cards[id].characterId));
+    const bonuses: Array<(song: Song) => string> = [];
+    for (const board of Object.values(profile.account.boards).sort((a,b) => a.characterId.localeCompare(b.characterId))) {
+      for (const { node, effect, type, connectBonusPermil } of scoringOptions.boardEffects(board, blooms)) {
+        if (!boardRoleMatches(node.type, board.characterId, seed.leaderChar, members)) continue;
+        if (type === singerBonus && !effect.liveActiveSkillId && effect.characterTriggerType.endsWith('_ALWAYS') &&
+            (!effect.target || effect.target.kind === 'all') && effect.passiveCondition?.kind === 'owner-singer-type') {
+          const suffix = '/' + effect.value + ':' + connectBonusPermil;
+          bonuses.push(song => boardSongCondition(effect, board.characterId, song, data) ? suffix : '');
+          continue;
+        }
         if (effect.liveActiveSkillId) skill(data.activeSkills[effect.liveActiveSkillId]);
         if (effect.passiveCondition) conditions.set(JSON.stringify([board.characterId, effect.passiveCondition]),
           song => boardSongCondition(effect, board.characterId, song, data));
@@ -350,19 +383,14 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
       if (hit !== undefined) return hit;
       const song = data.songs[id];
       if (!song) throw Error(`Unknown song ${id}`);
-      let key = song.singerType === 'all' && !song.characterIds.length ? '?' : '';
+      let key = '';
       for (const test of conditions.values()) {
         const result = test(song);
         key += result === null ? '?' : result ? '1' : '0';
       }
+      for (const bonus of bonuses) key += bonus(song);
       groups.set(id, key);
       return key;
-    };
-  }
-
-  function forSong(formation: TeamParameterReport, id: string): TeamParameterReport {
-    return formation.selection.songId === id ? formation : {
-      ...formation, selection: { ...formation.selection, songId: id }, song: data.songs[id],
     };
   }
 
@@ -372,9 +400,12 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
       const key = group(chart);
       let result = formations.get(key);
       if (!result) formations.set(key, result = formationFor(team, profile, chart));
-      return forSong(result, chart.music_id);
+      return result;
     };
   }
+
+  const scoreBoardRange = !options.pc && options.scoringMode === 'generic' && charts.length >= 8
+    ? createMobileRangeScorer(data, denominators, noteCache) : undefined;
 
   // The lifetime of a formation is one finalist's 120 permutations on
   // identical song conditions. Each chart gets its own compiled timeline.
@@ -413,41 +444,78 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
         if (!groups.has(key)) groups.set(key, groups.size + 1);
         return [skill.ownerId, groups.get(key)!] as const;
       }));
-      return { recipients, formations, special };
+      function signature(order: string[], mask: number) {
+        const selected = recipients(order);
+        let slots = 0;
+        for (let i = 0; i < 5; i++) if (mask & (1 << i))
+          slots = slots * 6 + special.get(order[i])!;
+        return selected + String.fromCharCode(slots);
+      }
+      return { signature, formations, sweeps: new Map<number, { selected: string; indices: number[] }[]>() };
     }
     const models = new Map<string, ReturnType<typeof build>>();
-    function scoreOrder(chart: OptimizerDecodedChart) {
+    function schedule(chart: OptimizerDecodedChart) {
       const id = group(chart);
       let model = models.get(id);
       if (!model) models.set(id, model = build(chart));
-      const { recipients, formations, special } = model;
-      const cache = createOrderScoreCache(), byRecipient = new Map<string, TeamParameterReport>();
+      let mask = 0;
+      for (let i = 0; i < 5; i++) if (chart.specialPointsMicroseconds[i] !== null) mask |= 1 << i;
+      const { formations } = model;
+      const byRecipient = new Map<string, ReturnType<typeof prepareExpectedOrders>>();
+      function compute(order: string[], selected: string) {
+        let evaluate = byRecipient.get(selected);
+        if (!evaluate) {
+          let candidate = formations.get(selected);
+          if (!candidate) formations.set(selected, candidate = formationFor({ ...seed, order }, profile, chart));
+          evaluate = prepareExpectedOrders(formationForSong(candidate, chart.music_id, data), chart, data, denominators, noteCache);
+          byRecipient.set(selected, evaluate);
+        }
+        const totals = evaluate(order);
+        return { ...totals, average: (totals.low + totals.high) / 2, activationComparison: null };
+      }
+      return { model, mask, compute };
+    }
+    function scoreOrder(chart: OptimizerDecodedChart) {
+      const { model, mask, compute } = schedule(chart);
       const results = new Map<string, ReturnType<typeof scoreChart>>();
       return (order: string[]) => {
-        const selected = recipients(order);
-        let slots = 0;
-        for (let i = 0; i < 5; i++) if (chart.specialPointsMicroseconds[i] !== null)
-          slots = slots * 6 + special.get(order[i])!;
-        const signature = selected + String.fromCharCode(slots);
-        const cached = results.get(signature);
+        const key = model.signature(order, mask);
+        const cached = results.get(key);
         if (cached) return cached;
-        const team = { ...seed, order };
-        let formation = byRecipient.get(selected);
-        if (!formation) {
-          let candidate = formations.get(selected);
-          if (!candidate) formations.set(selected, candidate = formationFor(team, profile, chart));
-          byRecipient.set(selected, formation = forSong(candidate, chart.music_id));
-        }
-        const score = scoreChart(team, profile, chart, false, false, formation, cache);
-        results.set(signature, score);
+        const score = compute(order, key.slice(0, -1));
+        results.set(key, score);
         return score;
       };
+    }
+    // The same set of submitted permutations is used for the full sweep.
+    // Cache only equivalent slot indices per singer condition and SP mask.
+    // Recompile each chart and add its exact result in catalog order.
+    function sweep(orders: string[][], totals: ReturnType<typeof accumulator>[]) {
+      for (const chart of charts) {
+        const { model, mask, compute } = schedule(chart);
+        let classes = model.sweeps.get(mask);
+        if (!classes) {
+          const grouped = new Map<string, number[]>();
+          for (let i = 0; i < orders.length; i++) {
+            const key = model.signature(orders[i], mask);
+            const indices = grouped.get(key);
+            if (indices) indices.push(i);
+            else grouped.set(key, [i]);
+          }
+          classes = Array.from(grouped, ([key, indices]) => ({ selected: key.slice(0, -1), indices }));
+          model.sweeps.set(mask, classes);
+        }
+        for (const { selected, indices } of classes) {
+          const result = compute(orders[indices[0]], selected);
+          for (const i of indices) totals[i].add(result);
+        }
+      }
     }
     function validate(order: string[]) {
       if (order.length !== 5 || new Set(order).size !== 5 || order.some(id => !bits.has(id)))
         throw Error('Invalid slot permutation for this lineup.');
     }
-    return { scoreOrder, validate };
+    return { scoreOrder, sweep, validate };
   }
 
   function orderScorer(seed: Team, keys: string[]) {
@@ -483,34 +551,107 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
     };
   }
 
+  // Store only the exact per-order totals. Shards disappear when a search
+  // finishes, so the coordinator also uses this table for remote sweeps.
+  function readScore(key?: string) {
+    const hit = key && memo?.scores.get(key);
+    return hit ? structuredClone(hit) : undefined;
+  }
+  let newScores: Map<string, Total> | undefined;
+  function writeScore(result: Total, key?: string) {
+    if (!memo || !key || result.chartCount !== charts.length) return;
+    const copy = structuredClone(result);
+    remember(memo.scores, key, copy, 3072);
+    if (newScores) remember(newScores, key, copy, 3072);
+  }
+  // Collect only newly priced trials during one synchronous Board refinement.
+  // Never transfer candidate plans, spending decisions or chart timelines.
+  function withRangeScores<T>(work: () => T): {row: T; updates?: RangeScores} {
+    if (!memo) return {row: work()};
+    const scores = newScores = new Map<string, Total>();
+    try {
+      const row = work();
+      if (!scores.size) return {row};
+      const used = new Set<number>();
+      for (const key of scores.keys()) for (const id of JSON.parse(key)[0]) used.add(id);
+      const layouts = new Map<string, number>();
+      for (const [key, id] of memo.layouts) if (used.has(id)) layouts.set(key, id);
+      return {row, updates: {signature: memo.signature, layouts, scores}};
+    } finally { newScores = undefined; }
+  }
+  function mergeRangeScores(updates?: RangeScores & Partial<Pick<RangeSnapshot,'orders'>>) {
+    if (!memo || !updates || updates.signature !== memo.signature) return;
+    // Workers number layouts independently. Bind them by full Board state
+    // before storing any totals. An evicted layout can only cause a miss.
+    const ids = new Map<number, number>();
+    for (const [key, id] of updates.layouts) ids.set(id, layoutId(memo, key));
+    function remap(key: string) {
+      const parts = JSON.parse(key);
+      if (!(parts[0] as number[]).every(id => ids.has(id))) return;
+      parts[0] = (parts[0] as number[]).map(id => ids.get(id));
+      return JSON.stringify(parts);
+    }
+    for (const [key, total] of updates.scores) {
+      const local = remap(key);
+      if (local && !memo.scores.has(local)) writeScore(total, local);
+    }
+    // A helper that assisted the initial sweep already has some scores.
+    // It must still receive the other helpers' completed permutations.
+    for (const [key, orders] of updates.orders ?? []) {
+      const local = remap(key);
+      if (local && !memo.orders.has(local)) remember(memo.orders, local, structuredClone(orders), 64);
+    }
+  }
+  const seededKey = (key: string, seed: Team) => key.slice(0,-1) + ',' + JSON.stringify(seed.order) + ']';
+  function readOrders(seed: Team, orders: string[][], key?: string) {
+    if (!memo || !key) return;
+    const hit = memo.orders.get(key) ?? memo.orders.get(seededKey(key, seed));
+    if (!hit) return;
+    const result = new Map<string[], Total>();
+    for (const order of orders) {
+      const score = hit.get(JSON.stringify(order));
+      if (!score) return;
+      result.set(order, structuredClone(score));
+    }
+    return result;
+  }
+  function writeOrders(seed: Team, orders: string[][], scores: Map<string[], Total>, key?: string) {
+    if (!memo || !key || !orders.length || orders.length > 120) return;
+    // Multiple modifier labels can depend on the seed's discovery order.
+    const exact = [...scores.values()].some(row => (row.estimatedModifiers?.length ?? 0) > 1);
+    const entries = new Map<string, Total>();
+    for (const order of orders) {
+      const score = scores.get(order);
+      if (score?.chartCount !== charts.length) return;
+      entries.set(JSON.stringify(order), structuredClone(score));
+    }
+    remember(memo.orders, exact ? seededKey(key, seed) : key, entries, 64);
+  }
+
   return {
-    snapshotRange, seedRange,
+    snapshotRange, seedRange, withRangeScores, mergeRangeScores,
+    getCachedScore: withAccount((team: Team) => readScore(teamKey(team, profileFor(team)))),
+    rememberScore: withAccount((team: Team, result: Total) => writeScore(result, teamKey(team, profileFor(team)))),
+    getCachedOrders: withAccount((seed: Team, orders: string[][]) =>
+      readOrders(seed, orders, teamKey(seed, profileFor(seed), true))),
+    rememberOrders: withAccount((seed: Team, orders: string[][], scores: Map<string[], Total>) =>
+      writeOrders(seed, orders, scores, teamKey(seed, profileFor(seed), true))),
     orderScorer: withAccount(orderScorer),
     // Run Any Song chart-first so only one chart's compiled formations
     // need to stay resident, even across a full catalog of difficulties.
     scoreOrders: withAccount((seed: Team, orders: string[][]) => {
       const profile = profileFor(seed);
-      const { scoreOrder, validate } = prepareOrders(seed, profile);
-      orders.forEach(validate);
       // Any seed order can reach the same 120 permutations. Keep the
       // resulting totals indexed by exact slot order within that composition.
       const key = teamKey(seed, profile, true);
-      const exactKey = key && key + JSON.stringify(seed.order);
-      const hit = key && (memo?.orders.get(key) ?? memo?.orders.get(exactKey!));
-      if (hit && orders.every(order => hit.has(JSON.stringify(order)))) {
-        return new Map(orders.map(order => [order, structuredClone(hit.get(JSON.stringify(order))!)]));
-      }
+      const hit = readOrders(seed, orders, key);
+      if (hit) return hit;
+      const { sweep, validate } = prepareOrders(seed, profile);
+      orders.forEach(validate);
       const totals = orders.map(accumulator);
-      for (const chart of charts) {
-        const score = scoreOrder(chart);
-        for (let i = 0; i < orders.length; i++) totals[i].add(score(orders[i]));
-      }
+      sweep(orders, totals);
       const result = new Map(orders.map((order, i) => [order, totals[i].result()]));
-      // Multiple modifier labels can depend on the seed's discovery order.
-      if (memo && key && orders.length <= 120) {
-        const cacheKey = [...result.values()].some(row => (row.estimatedModifiers?.length ?? 0) > 1) ? exactKey! : key;
-        remember(memo.orders, cacheKey, new Map(orders.map(order => [JSON.stringify(order), structuredClone(result.get(order)!)])), 64);
-      }
+      writeOrders(seed, orders, result, key);
       return result;
     }),
     startingBoardIssue: withAccount(startingBoardIssue),
@@ -558,21 +699,26 @@ export async function prepareReviewedOptimizer(scenario: Scenario, memoryPermil:
       const formation = keys.length > 1 ? formationReader(team, profile) : undefined;
       return keys.map(key => {
         const chart = requireChart(key);
-        return scoreChart(team, profile, chart, averageOnly, compareRates, formation?.(chart));
+        return scoreChart(team, profile, chart, averageOnly, compareRates, formation && formationForSong(formation(chart), chart.music_id, data));
       });
     }),
     score: withAccount((team: Team, compareRates: boolean = false) => {
       const profile = profileFor(team);
       const key = teamKey(team, profile);
-      const hit = key && memo?.scores.get(key);
-      if (hit) return structuredClone(hit);
+      const hit = readScore(key);
+      if (hit) return hit;
       const total = accumulator();
       const formation = charts.length > 1 ? formationReader(team, profile) : undefined;
       for (const chart of charts) {
-        total.add(scoreChart(team, profile, chart, false, compareRates && charts.length === 1, formation?.(chart)));
+        const group = formation?.(chart);
+        if (team.plan && scoreBoardRange && group) {
+          const score = scoreBoardRange(chart, group);
+          total.add({ ...score, average: (score.low + score.high) / 2, activationComparison: null });
+        } else total.add(scoreChart(team, profile, chart, false, compareRates && charts.length === 1,
+          group && formationForSong(group, chart.music_id, data)));
       }
       const result = total.result();
-      if (memo && key) remember(memo.scores, key, structuredClone(result), 3072);
+      writeScore(result, key);
       return result;
     }),
     details: withAccount((team: Team, key?: string) => {

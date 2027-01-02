@@ -1,6 +1,7 @@
 import {boardPlanningBaseline} from './board-protection';
 import {nextAcquisitionFilter} from './acquisition-exchanges.js';
 import {isTeamCardEligible} from './team-card-pool';
+import {unitOrderInvariant} from './reference-rating-math';
 
 import {compareObjectives as byScore} from './optimizer-score-order';
 const pullKey=pulls=>pulls.map(({id,bloom})=>id+':'+bloom).sort().join('|');
@@ -8,6 +9,24 @@ const lineupKey=order=>order.map(card=>card.id).sort().join('|');
 const teamKey=row=>row.outfitId+'|'+row.order.slice().sort().join('|');
 const distinct=(items,key)=>[...new Map(items.map(item=>[key(item),item])).values()];
 const totalStats=({performance,technique,sense})=>performance+technique+sense;
+
+// A single acquisition can fill the lineup cut by replacing different
+// members in several seed teams. Keep that full cut for exact reordering
+// and Board rivals, then admit the strongest missing pulls in score order.
+// Apply at both cuts so the outcome is independent of the batch boundary.
+function upgradeShortlist(proposals,retain,requested){
+  const ranked=Array.from(proposals).sort(byScore);
+  if(ranked.length<=retain)return ranked;
+  const keep=ranked.slice(0,retain);
+  const pulls=new Set(keep.map(row=>row.candidate.pullId));
+  for(let i=retain;i<ranked.length&&pulls.size<requested;i++){
+    const row=ranked[i],id=row.candidate.pullId;
+    if(pulls.has(id))continue;
+    pulls.add(id);
+    keep.push(row);
+  }
+  return keep;
+}
 
 function outfitPotential(outfit,order,stats){
   for(const {type,attr,grouping,count=1} of outfit.triggers){
@@ -111,11 +130,22 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
     const order=row.order.map(id=>byId.get(id));
     initial.push({order,pulls:[],outfits:ownedOutfits});
   }
-  const exact=(candidate,score)=>{
-    const rows=[];
-    for(const order of candidate.orders)for(const [outfitId,{characterId}] of eligibleOutfits(order,candidate.outfits))
-      rows.push(score(order,outfitId,characterId));
-    return rows.sort(byScore)[0];
+  const exact=(order,outfits,scoring)=>{
+    const eligible=eligibleOutfits(order,outfits);
+    const repeat=currentUnitTeams?eligible.filter(([id,{characterId}])=>
+      !unitOrderInvariant(scoring.context,order,id,characterId)):eligible;
+    // Preserve the first winner on a tie, without holding every permutation
+    // and its full score breakdown until the end of the search.
+    let best;
+    const inspect=(lineup,choices)=>{
+      for(const [id,{characterId}] of choices){
+        const row=scoring.score(lineup,id,characterId);
+        if(!best||byScore(row,best)<0)best=row;
+      }
+    };
+    inspect(order,eligible);
+    if(repeat.length)for(const lineup of arrangements(order).slice(1))inspect(lineup,repeat);
+    return best;
   };
   let base=currentUnitTeams?.[0];
   const discoveredOutfits=new Map(current.map(row=>[lineupKey(row.order.map(id=>byId.get(id))),row.outfitId]));
@@ -127,7 +157,7 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
         .sort((a,b)=>byScore(a.row,b.row)).slice(0,6).map(({outfit})=>outfit):valid;
       const discovered=discoveredOutfits.get(lineupKey(candidate.order));
       const selected=distinct([...strongest,...valid.filter(([id])=>id===discovered)],outfit=>outfit[0]);
-      const row=exact({orders:arrangements(candidate.order),outfits:selected},baseScoring.score);
+      const row=exact(candidate.order,selected,baseScoring);
       if(row&&(!base||byScore(row,base)<0))base=row;
     }
   }
@@ -170,10 +200,11 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
     report(0);
     const candidates=new Map();
     function add(order,pulls){
-      const key=lineupKey(order)+'/'+pullKey(pulls);
+      const pullId=pullKey(pulls);
+      const key=lineupKey(order)+'/'+pullId;
       if(candidates.has(key))return;
       const acquired=pulls.filter(({new:added})=>added).flatMap(({id})=>unlockOutfits.get(id)??[]);
-      candidates.set(key,{key,order,pulls,outfits:[...ownedOutfits,...acquired]});
+      candidates.set(key,{key,pullId,order,pulls,outfits:[...ownedOutfits,...acquired]});
     }
     for(const {order,pulls} of pool){
       const upgrades=new Map(pulls.map(pull=>[pull.id,pull]));
@@ -216,8 +247,13 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
     const exactCandidates=new Map();
     const prepared=new Map();
     const scoringFor=candidate=>{
-      const key=pullKey(candidate.pulls);
-      if(!prepared.has(key))prepared.set(key,scorer(rosterPayload(candidate.pulls),funded?.saves??boardSaves,funded?.ranks));
+      const key=candidate.pullId;
+      if(!prepared.has(key)){
+        // Multi-pull searches can have thousands of temporary rosters.
+        // Eviction only rebuilds a context, it never drops a candidate.
+        if(prepared.size>=256)prepared.delete(prepared.keys().next().value);
+        prepared.set(key,scorer(rosterPayload(candidate.pulls),funded?.saves??boardSaves,funded?.ranks));
+      }
       return prepared.get(key);
     };
     // Rank the bounded expansion on the device. Each trial uses the
@@ -230,11 +266,17 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
         const scoring=scoringFor(candidate);
         const choices=candidate.outfits=priorityOutfits(candidate,scoring);
         for(const order of rotate(candidate.order))for(const [outfitId,{characterId}] of choices)
-          proposals.push({candidate,order,outfitId,characterId,
-            trial:rank?scoring.gpuTrial(order,outfitId,characterId):scoring.score(order,outfitId,characterId)});
+          proposals.push({candidate,order,outfitId,characterId,scoring});
       }
-      const scores=rank?await rank(payload,proposals.map(({trial})=>trial)):
-        proposals.map(({trial})=>({value:trial.value,tie:trial.tieScore??trial.score,otherScore:trial.otherScore}));
+      // Materialize only the chart schedules in the current device batch.
+      // The same candidate count can represent vastly different chart counts.
+      const scores=rank?await rank(payload,proposals.length,i=>{
+        const {order,outfitId,characterId,scoring}=proposals[i];
+        return scoring.gpuTrial(order,outfitId,characterId);
+      }):proposals.map(({order,outfitId,characterId,scoring})=>{
+        const trial=scoring.score(order,outfitId,characterId);
+        return {value:trial.value,tie:trial.tieScore??trial.score,otherScore:trial.otherScore};
+      });
       evaluated+=proposals.length;
       if(scores===null)throw Error('The GPU could not score these upgrade candidates.');
       const ranked=new Map();
@@ -243,18 +285,18 @@ export async function searchGpuNextUpgrades({data,payload,scorer,rank,plan,findO
         const previous=ranked.get(candidate.key);
         if(!previous||byScore(proposal,previous)<0)ranked.set(candidate.key,proposal);
       }
-      const shortlist=[...ranked.values()].sort(byScore).slice(0,retain);
+      const shortlist=upgradeShortlist(ranked.values(),retain,options.topN);
       for(const proposal of shortlist)
         exactCandidates.set(proposal.candidate.key,proposal);
     }
-    const finalists=[...exactCandidates.values()].sort(byScore).slice(0,retain);
+    const finalists=upgradeShortlist(exactCandidates.values(),retain,options.topN);
     const extended=[];
     for(const {candidate,order,outfitId,characterId} of finalists){
       const scoring=scoringFor(candidate);
-      const row=exact({orders:arrangements(order),outfits:candidate.outfits},scoring.score)??scoring.score(order,outfitId,characterId);
+      const row=exact(order,candidate.outfits,scoring)??scoring.score(order,outfitId,characterId);
       const firstNew=candidate.pulls.find(pull=>pull.new);
       const result={...row,pulls:candidate.pulls,...(firstNew?{candidateId:firstNew.id}:{})};
-      const key=pullKey(candidate.pulls);
+      const key=candidate.pullId;
       const choices=[...(resultRows.get(key)??[]),result].sort(byScore);
       const main=choices[0];
       const rival=boardOpt&&refine&&choices.find(choice=>teamKey(choice)!==teamKey(main));

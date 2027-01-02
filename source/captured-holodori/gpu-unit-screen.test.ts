@@ -1,6 +1,6 @@
 import {expect,it,vi} from 'vitest';
 import {searchTeams} from './cpu-board-kernels';
-import {shortlistGpuTeams} from './gpu-search-kernels';
+import {createGpuSearchKernels,shortlistGpuTeams} from './gpu-search-kernels';
 import {createSongScreenCache,createUnitScreenCache} from './gpu-unit-screen';
 
 const cards=Array.from({length:16},(_,i)=>({
@@ -19,6 +19,70 @@ const swappable={
 };
 const owned=Object.fromEntries(cards.map(card=>[card.id,{owned:true,bloom:0}]));
 const payload={account:{owned},options:{scoringMode:'generic',focusCardIds:[]}};
+
+it.each([24,32,53,54])('retains first and last GPU winners with %i distinct pool cards',async width=>{
+  const all=Array.from({length:width},(_,i)=>1023-i);
+  const slots=[all,[1022,1023],[1021],[1020],all.slice(4,12)];
+  const raw=new Uint32Array(Math.ceil(width*16/64)*2).fill(0xffffffff);
+  raw.set([0,500,width-1,400,width+1,500,width*2-1,300]);
+  const kernels=await createGpuSearchKernels(null,{pipeline:()=>({}),dispatch:()=>raw,close:()=>{}});
+  const features=Array.from({length:1024},(_,i)=>[i,100,1,0]);
+  const result=await kernels.searchTeams(features,slots,{deduplicate:true});
+  expect(result.teams).toEqual([
+    {order:[1023,1022,1021,1020,1019],lastOrder:[1022,1023,1021,1020,1019],power:500,firstCode:0,lastCode:width+1},
+    {order:[all.at(-1),1022,1021,1020,1019],power:400,firstCode:width-1,lastCode:width-1},
+    {order:[all.at(-1),1023,1021,1020,1019],power:300,firstCode:width*2-1,lastCode:width*2-1},
+  ]);
+});
+
+it('finds a pair of lower-power cards under the outfit gate without replacing the normal Unit walk',async()=>{
+  const roster={
+    cards:cards.map(card=>({...card,attribute:1})),
+    costumes:{sense:{characterId:'other',isDefault:true,effects:[{type:'SENSE_UP_PERMIL_UP',permil:1200}],
+      triggers:[{type:'DECK_CARD_ATTRIBUTE',attr:1,count:2}]}},
+  };
+  const request={...payload,options:{...payload.options,leaderChar:'other',focusCardIds:['c0']}};
+  const context={stats:new Map(stats)};
+  for(const id of ['c10','c11'])context.stats.set(id,{performance:1,technique:1,sense:161});
+  const unitValue=(lineup:typeof cards)=>[200,100,500][lineup.filter(c=>c.id==='c10'||c.id==='c11').length];
+  const score=(lineup:typeof cards,outfitId:string,leaderChar:string)=>({
+    order:lineup.map(c=>c.id),outfitId,leaderChar,score:0,value:unitValue(lineup),
+  });
+  const settings={width:7,limit:8,rounds:1,unitValue};
+  const regular=await shortlistGpuTeams(swappable,roster,request,context,score,{...settings,statProposals:false});
+  expect(regular.teams[0].value).toBe(200);
+  const searchSwaps=vi.fn(swappable.searchSwaps);
+  const boosted=await shortlistGpuTeams({...swappable,searchSwaps},roster,request,context,score,{...settings,unitChallengers:true});
+  const sent=searchSwaps.mock.calls.flatMap(([,orders])=>orders.map(order=>order.join(',')));
+  expect(new Set(sent).size).toBe(sent.length);
+  expect(boosted.teams[0].value).toBe(500);
+  expect(boosted.teams[0].order).toEqual(expect.arrayContaining(['c10','c11']));
+  expect(boosted.teams.every((team:{order:string[]})=>team.order.includes('c0')&&new Set(team.order).size===5)).toBe(true);
+});
+
+it('reuses the power sweeps while rescoring different outfit stats and gates',async()=>{
+  const dispatch=vi.fn(searchTeams);
+  const kernels={...swappable,teamSweeps:{maxRows:0},searchTeams:dispatch};
+  const settings={width:7,limit:8,rounds:1,unitChallengers:true};
+  const trial=async(field:'sense'|'technique')=>{
+    const roster={cards,costumes:{buff:{characterId:'other',isDefault:true,
+      effects:[{type:field.toUpperCase()+'_UP_PERMIL_UP',permil:1100}],
+      triggers:[{type:'DECK_CARD_ATTRIBUTE',attr:1,count:2}]}}};
+    const score=(lineup:typeof cards,outfitId:string,leaderChar:string)=>({
+      order:lineup.map(c=>c.id),outfitId,leaderChar,score:0,
+      value:lineup.reduce((n,c)=>n+stats.get(c.id)![field],0),
+    });
+    const expected=await shortlistGpuTeams(swappable,roster,payload,{stats},score,settings);
+    dispatch.mockClear();
+    const actual=await shortlistGpuTeams(kernels,roster,payload,{stats},score,settings);
+    expect(actual.teams).toEqual(expected.teams);
+    expect(actual.examined).toBe(expected.examined);
+    return dispatch.mock.calls.length;
+  };
+  expect(await trial('sense')).toBeGreaterThan(1);
+  expect(await trial('technique')).toBe(1);
+  expect(await trial('sense')).toBe(0);
+});
 
 it.each([16,1024,1025])('replays unchanged GPU pools across roster changes with %i catalog cards',async count=>{
   const search=vi.fn(searchTeams);

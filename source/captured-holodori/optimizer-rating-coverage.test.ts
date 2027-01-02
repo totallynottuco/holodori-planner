@@ -4,6 +4,7 @@ import {prepareReferenceSearch} from './reference-team-solver';
 import {referenceRatingCandidates,searchReferenceRating} from './reference-holomem-rating';
 import {createReferenceScoreContext,evaluateReferenceTeam,withReferenceChart} from './reference-rating-math';
 import {finalistOrders} from './finalist-orders';
+import {createCpuBoardPlanner} from './gpu-team-optimizer';
 
 // Shallow Shadow. The scout prefers Hard, but Expert on the final order
 // crosses a rating threshold by less than the extra-search margin.
@@ -19,6 +20,30 @@ const input={objective:'holomemLb',chartKey:'m0365_hard',resultLimit:1,dreamRank
   members:[leader,...team.map(card=>card.characterId)].map(characterId=>({characterId,level:30})),
   options:{leaderMode:'fixed',outfitId,leaderChar:leader,pc:false,sortBy:'max'},
   ratingSongIds:['m0365'],ratingNow:1800000000000,ratingSongCount:1,ratingTeamsPerSong:1};
+
+it('screens CPU rating upgrades with the selected cards, training, exchange budget and Bloom rule',async()=>{
+  const planner=await createCpuBoardPlanner(data,'holomemLb');
+  const point='gacha_point-common-001',id=ids[4];
+  const run=async(owned:boolean,allowBloom:boolean,balance:number)=>{
+    const payload=prepareReferenceSearch(data,{...input,
+      cards:input.cards.slice(0,owned?5:4),nextDeck:ids.slice(0,4),
+      options:{...input.options,goal:'next'},nextEntry:{level:51,bloom:2},
+      nextCount:1,nextBlooms:allowBloom,nextAcquisition:{mode:'affordable',at:input.ratingNow,
+        balances:{[point]:balance},catalog:{pools:[{point,banner:'Test',offers:[
+          {id:'test',card:id,price:200,limit:1,startTime:null,endTime:null},
+        ]}]}},
+    });
+    const {results}=await planner.solve({...payload,ratingScout:true});
+    return results;
+  };
+  const [acquire]=await run(false,false,200);
+  expect(acquire.order.slice().sort()).toEqual(ids.slice().sort());
+  expect(acquire.pulls).toEqual([{id,new:true,level:51,bloom:2,copies:1}]);
+  expect(await run(false,false,199)).toEqual([]);
+  const [bloom]=await run(true,true,200);
+  expect(bloom.pulls).toEqual([{id,new:false,level:52,bloom:1,copies:1}]);
+  expect(await run(true,false,200)).toEqual([]);
+});
 
 it.each(['avg','max'])('screens every Mobile Rating rotation with the winning song bonus for %s',async sortBy=>{
   const request={...input,options:{...input.options,sortBy},ratingSongCount:5,ratingAllSongs:true};

@@ -4,14 +4,16 @@ import {createFinalistContext} from './finalist-context';
 import {evaluateUnitScore} from './unit-score-search';
 import {evaluateReferenceTeam} from './reference-rating-math';
 import {searchStage} from './optimizer-progress';
+import {orderByBoardCost} from './board-spending';
 
 // Keep the search's total limit. A different outfit or skill order is still
 // the same team for that member. The same five cards can fit another leader.
-export function rankLeaderTeams(rows,payload,baseline){
+export function rankLeaderTeams(rows,payload,baseline,data={}){
   const {options,teamsPerLeader,objective}=payload;
   const comparison=payload.boardOpt?payload:{...payload,boardOpt:{objective}};
   const points=row=>Number.isFinite(row.eventPointsAvg)&&Number.isFinite(row.eventPointsMax)?row:null;
   const sorted=rows.slice().sort((a,b)=>compareFinalBoards(a,b,comparison,false,points));
+  orderByBoardCost(sorted,payload,data);
   const teams=[],byLeader=new Map();
   for(const row of sorted){
     if(options.goal==='next'&&objective==='unitScore'&&Number.isFinite(baseline)&&row.displayUnitScore<=baseline)continue;
@@ -65,7 +67,7 @@ export async function searchLeaderTeams(data,payload,progress,run){
   if(!base)return base;
   const candidates=base.results.slice();
   let {baseline,evaluated=0,reviewedCount=0}=base;
-  let results=rankLeaderTeams(candidates,payload,baseline);
+  let results=rankLeaderTeams(candidates,payload,baseline,data);
   if(!candidates.length||available<2||options.topN<=limit&&results.length===options.topN)return {...base,results};
   progress(0,count,step,'Checking leader outfits');
   const leaders=screenLeaders(data,payload,candidates,outfits);
@@ -90,7 +92,7 @@ export async function searchLeaderTeams(data,payload,progress,run){
     if(Number.isFinite(result.baseline)&&(!Number.isFinite(baseline)||result.baseline>baseline))baseline=result.baseline;
     evaluated+=result.evaluated??0;
     reviewedCount+=result.reviewedCount??0;
-    results=rankLeaderTeams(candidates,payload,baseline);
+    results=rankLeaderTeams(candidates,payload,baseline,data);
   }
   progress(results.length,options.topN,1,'Ranking teams');
   return {...base,results,baseline,evaluated,reviewedCount};

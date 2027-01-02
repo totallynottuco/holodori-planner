@@ -3,6 +3,7 @@ import {applyPriorityCard,priorityCandidates,priorityGpuHelpers,priorityLanes,up
 import {prepareReferenceSearch} from './reference-team-solver.js';
 import {priorityWindow} from './card-priority-results.js';
 import {runClock} from './optimizer-progress.js';
+import {MobileCoverageError} from './reviewed-mobile-search.js';
 
 const ids=['owned','new','full','small',...Array.from({length:12},(_,i)=>'extra'+i)];
 const data={
@@ -22,6 +23,54 @@ type Case=typeof input&{priorityCard?:{id:string},boardOpt?:{branches:string[]}}
 const makeTeam=(id:string,value:number)=>({cardIds:[id],displayUnitScore:value,leaderChar:'leader',outfitId:'standard'});
 const quiet=()=>{};
 describe('one-copy priority searches',()=>{
+  it('restarts all trials when only the original Connect tier lacks coverage, without swallowing other errors',async()=>{
+    const query={...input,reviewedMobile:true,objective:'score',priority:{...input.priority,ids:['owned']}};
+    let verified=true;
+    const simulate=async(trial:Case&{reviewedMobile:boolean})=>{
+      verified=trial.reviewedMobile;
+      return {scoringModel:verified?'steam':'game-pc-estimate',results:[{...makeTeam('owned',1),score:trial.priorityCard?125:100}]};
+    };
+    const rank=(error:Error)=>searchCardPriority(data,query,simulate,quiet,undefined,1,()=>{
+      if(verified)throw error;
+      return {score:104};
+    });
+    expect(await rank(new MobileCoverageError('server-board-song-bonus-composition'))).toMatchObject({
+      scoringModel:'game-pc-estimate',priority:{baseline:104,rows:[{gain:21}]}});
+    await expect(rank(Error('inventory'))).rejects.toThrow('inventory');
+  });
+  it('does not credit unchanged Connect strength for a lineup Bloom',async()=>{
+    const run=async(trial:Case)=>({results:[makeTeam('owned',trial.priorityCard?110:100)]});
+    const query={...input,priority:{...input.priority,ids:['owned']}};
+    const owned={level2Bloom:5,levels:[{permil:55},{permil:75}]};
+    const result=await searchCardPriority({...data,connects:{owned}},query,run,quiet);
+    expect(result.priority.rows[0].roles).toEqual(['Lineup']);
+  });
+  it.each(['unitScore','score','event','eventPoints','holomemLb'])('settles every %s gain against stronger no-purchase controls',async objective=>{
+    const query={...input,objective,boardOpt:{branches:['blue']}};
+    const row=(value:number)=>({displayUnitScore:value,score:value,maxScore:value,eventPointsAvg:value,eventPointsMax:value,
+      ratingTotal:value,value,secondary:value,tieScore:0,otherScore:0});
+    const simulate=async(trial:Case)=>{
+      const id=trial.priorityCard?.id??'base';
+      const value=id==='base'?100:id==='owned'?125:110;
+      return {results:[{...makeTeam(id,value),...row(value)}],ratingTotal:objective==='holomemLb'?value:undefined};
+    };
+    for(const lanes of [1,3]){
+      const {priority}=await searchCardPriority(data,query,simulate,quiet,undefined,lanes,
+        (trial:any)=>row(trial.team.cardIds[0]==='owned'?101:110));
+      expect(priority.baseline).toBe(110);
+      expect(priority.rows.map((r:any)=>r.gain)).toEqual([15,0,0]);
+      expect(priority.rows[1].roles).toEqual([]);
+    }
+  });
+  it('uses the cheaper Board bill for equal gains without changing a real one-point gain',async()=>{
+    const result=await searchCardPriority(data,input,async(trial:Case)=>{
+      const id=trial.priorityCard?.id??'base';
+      const value=id==='base'?100:id==='small'?121:120;
+      const plan={resetCount:0,bought:{cube:id==='owned'?1:50}};
+      return {results:[{...makeTeam(id,value),plan}]};
+    },quiet);
+    expect(result.priority.rows.map((r:any)=>[r.id,r.gain])).toEqual([['small',21],['owned',20],['new',20]]);
+  });
   it('applies the pull to the effective account, once, independently and without spending anything',async()=>{
     const query={...input,nextDeck:['full'],boardOpt:{branches:['yellow'],materials:{yellow:125},maxResets:1,protection:{other:'locked'}}};
     const snapshot=structuredClone(query);
@@ -215,6 +264,8 @@ describe('one-copy priority searches',()=>{
   it('shares worker capacity without nesting the leader pool',()=>{
     const input={objective:'score',boardOpt:{},useGpu:false};
     expect(priorityLanes(input,16)).toBe(4);
+    expect(priorityLanes(input,6)).toBe(1);
+    expect(priorityLanes({...input,objective:'score',options:{scoringMode:'generic'}},6)).toBe(1);
     expect(priorityLanes({...input,objective:'unitScore'},16)).toBe(1);
     expect(priorityLanes({...input,objective:'holomemLb',useGpu:true},6)).toBe(7);
     expect(priorityLanes({...input,ratingLeaderIds:['a','b'],useGpu:true},6)).toBe(1);

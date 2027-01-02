@@ -1,10 +1,25 @@
 import {finalistOrders,finalistSetups} from './finalist-orders.js';
-import {compareSongResults} from './optimizer-score-order.js';
+import {compareSongResults,compareEffort} from './optimizer-score-order.js';
 
 const orderKey=row=>JSON.stringify([row.order,row.leaderChar,row.outfitId]);
 const lineupKey=row=>row.order.slice().sort().join('|');
 
 export class MobileCoverageError extends Error {}
+
+// Only missing scoring coverage can select the existing PC estimate.
+// Inventory, invalid inputs, kernel failures and unexpected errors stay fatal.
+export function missingSteamCoverage(error){
+  return (error.message??'').split('; ').every(reason=>
+    reason==='server-board-song-bonus-composition'||reason.startsWith('stacking:')||
+    reason.startsWith('support-recipient:')||
+    /^live_(?:passive|leader)_skill-[\w-]+:\d+:(?:primary|additional):\d+$/.test(reason)||
+    reason.startsWith('static-modifier-composition:')||reason.startsWith('Missing scoring metadata for lineup card ')||
+    reason==='Leader or outfit is outside the reviewed scoring catalog.'||
+    reason==='This chart is outside the reviewed Mobile chart pack.'||
+    reason==='The full range is outside the reviewed Mobile chart coverage.'||
+    reason==='The saved charts are outside reviewed Mobile coverage.'||
+    reason==='This chart is outside reviewed Mobile coverage.');
+}
 
 // Always rebuild the displayed breakdown and the starting Board score for
 // the winning order. An alternate difficulty needs the same treatment.
@@ -92,12 +107,12 @@ function boundedSetups(roster,memberOf,options,outfits,limit){
   return setups;
 }
 
-export async function searchReviewedMobile(responses,{options,roster,memberOf,score,scoreOrders,buildRow,planRows,resetFreePlans,deepen,replanNeighbors,keepBoardBonuses=false,progress,rankScore,compareScores,scenarioKey,outfits,chartCount=1}) {
+export async function searchReviewedMobile(responses,{options,roster,memberOf,score,scoreTeams,scoreOrders,scoreFinalists,buildRow,planRows,resetFreePlans,deepen,replanNeighbors,keepBoardBonuses=false,progress,rankScore,compareScores,scenarioKey,outfits,chartCount=1,boardOpt,rankFinal}) {
   const metric=options.sortBy==='max'?'maximum':'average';
   const value=row=>rankScore?rankScore(row.reviewedScore):row.reviewedScore[metric];
   const compare=(a,b)=>compareScores?compareScores(a.reviewedScore,b.reviewedScore)||
-    (a.plan?.resetCount??0)-(b.plan?.resetCount??0):
-    (rankScore?value(b)-value(a):0)||compareSongResults(a,b,options);
+    compareEffort(a.plan,b.plan,boardOpt):
+    (rankScore?value(b)-value(a):0)||compareSongResults(a,b,options,0,0)||compareEffort(a.plan,b.plan,boardOpt);
   const distinct=rows=>distinctLineups(rows,scenarioKey);
   const evaluated=new Map(),layoutIds=new WeakMap();
   let nextLayoutId=1;
@@ -126,6 +141,17 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     scored++;
     return {...row,reviewedScore};
   }
+  async function inspectBatch(trials,start,end,label){
+    const totals=scoreTeams&&trials.length?await scoreTeams(trials,
+      (done,count)=>progress(done,count,start+(end-start)*done/count,label)):null;
+    return trials.map((trial,i)=>inspect(trial,totals?()=>totals[i]:score));
+  }
+  async function inspectGroups(groups,start,end,label){
+    const scores=await inspectBatch(groups.flat(),start,end,label);
+    let index=0;
+    return groups.map(group=>group.map(()=>scores[index++]));
+  }
+  const pending=[];
   function consider(row,generated=false) {
     const key=trialKey(row);
     const previous=evaluated.get(key);
@@ -133,8 +159,20 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
       if((row.plan?.resetCount??0)<(previous.plan?.resetCount??0))evaluated.set(key,{...previous,plan:row.plan});
       return false;
     }
-    evaluated.set(key,inspect(generated?{...row,...buildRow(row)}:row));
+    const candidate=generated?{...row,...buildRow(row)}:row;
+    if(scoreTeams)pending.push(key);
+    evaluated.set(key,scoreTeams?candidate:inspect(candidate));
     return true;
+  }
+  // Every candidate in a round depends only on the previous round. Reserve
+  // trial keys immediately so duplicates and the round budget stay identical,
+  // then resolve all totals before picking any new leaders.
+  async function scoreRound(start,end,label){
+    if(!pending.length)return;
+    const trials=pending.map(key=>evaluated.get(key));
+    const results=await inspectBatch(trials,start,end,label);
+    pending.forEach((key,i)=>evaluated.set(key,results[i]));
+    pending.length=0;
   }
   const ranked=()=>[...evaluated.values()].sort(compare);
 
@@ -160,7 +198,7 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
   }
   if(!evaluated.size&&!setups.length)return null;
   const lineupEnd=planRows ? .14 : .53;
-  progress(evaluated.size,seedLimit,lineupEnd*.2,'Scoring teams');
+  if(!scoreTeams)progress(evaluated.size,seedLimit,lineupEnd*.2,'Scoring teams');
   const locked=new Set(options.focusCardIds);
   const roundBudget=32;
   // Beyond the all-orders budget, screen each legal combination in several
@@ -178,6 +216,7 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     }).sort(byProjection);
     for(const trial of projected.slice(0,seedLimit))consider(trial);
   }
+  if(scoreTeams)await scoreRound(0,lineupEnd*.2,'Scoring teams');
   const screened=new Set(),expanded=new Set();
   function* replacements(team){
     // Raw power ordering alone can spend the entire round trying a single
@@ -212,7 +251,8 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
         else if(consider(next.value,queues[index].generated))remaining--;
       }
     }
-    progress(round+1,2,lineupEnd*(round+1)/2,options.pc?'Refining PC teams':'Refining Mobile teams');
+    if(scoreTeams)await scoreRound(lineupEnd*(.2+round*.33),lineupEnd*(.2+(round+1)*.33),'Refining Mobile teams');
+    else progress(round+1,2,lineupEnd*(round+1)/2,options.pc?'Refining PC teams':'Refining Mobile teams');
     if(remaining===roundBudget)break;
   }
   // A bad starting slot can put the right five cards just below the cutoff.
@@ -228,6 +268,7 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
       if(best)consider(best);
     }
   }
+  if(scoreTeams)await scoreRound(lineupEnd*.86,lineupEnd,'Checking alternatives');
   let rows=ranked();
   if(exhaustive){
     const exact=[];
@@ -242,10 +283,9 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
   }
 
   if(planRows){
-    function applyPlan(row,plan) {
-      if(!plan?.saves)return row;
-      const proposal=inspect({...row,...plan.after,plan});
-      const keepOrder=orderKey(proposal)!==orderKey(row)?inspect({...row,plan}):null;
+    function applyPlan(row,proposal,keepOrder) {
+      if(!proposal)return row;
+      const {plan}=proposal;
       const best=keepOrder&&compare(keepOrder,proposal)<0?keepOrder:proposal;
       if(!keepBoardBonuses&&compare(best,row)>=0)return row;
       const adjusted=best===keepOrder?buildRow(best,plan):null;
@@ -254,26 +294,35 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
         after:{...plan.after,...adjusted,reviewedScore:best.reviewedScore},
       }};
     }
+    async function planBatch(seeds,lite){
+      const plans=await planRows(seeds,lite);
+      const trials=seeds.map((row,i)=>{
+        const plan=plans[i]?.plan;
+        if(!plan?.saves)return [];
+        const proposal={...row,...plan.after,plan};
+        return orderKey(proposal)===orderKey(row)?[proposal]:[proposal,{...row,plan}];
+      });
+      const checked=await inspectGroups(trials,lite ? .31 : .59,lite ? .36 : .65,'Checking Board scores');
+      return checked.map(([proposal,keepOrder],i)=>applyPlan(seeds[i],proposal,keepOrder));
+    }
     const seeds=distinct(rows).slice(0,Math.max(10,options.topN));
     if(keepBoardBonuses){
-      const full=await planRows(seeds,false);
-      rows=distinct(seeds.map((seed,index)=>applyPlan(seed,full[index]?.plan)).sort(compare));
+      rows=distinct((await planBatch(seeds,false)).sort(compare));
     }else{
-      const lite=await planRows(seeds,true);
-      const planned=seeds.map((seed,index)=>({seed,best:applyPlan(seed,lite[index]?.plan)}));
+      const lite=await planBatch(seeds,true);
+      const planned=seeds.map((seed,index)=>({seed,best:lite[index]}));
       const finalists=planned.slice().sort((a,b)=>compare(a.best,b.best)).slice(0,Math.max(6,options.topN));
-      const full=await planRows(finalists.map(({seed})=>seed),false);
-      const refined=finalists.map(({seed},index)=>applyPlan(seed,full[index]?.plan));
+      const refined=await planBatch(finalists.map(({seed})=>seed),false);
       rows=[...refined,...planned.map(({best})=>best),...rows].sort(compare);
     }
   }
   if(deepen&&!keepBoardBonuses){
     progress(0,1,.66,'Refining final teams');
     const candidates=await deepen(distinct(rows).slice(0,3));
-    const refined=candidates.map(candidate=>{
-      const row=inspect(candidate);
+    const checked=await inspectGroups(candidates.map(c=>c.plan?[c,{...c,plan:undefined,boards:undefined}]:[c]),
+      .68,.75,'Refining final teams');
+    const refined=checked.map(([row,original])=>{
       if(row.plan){
-        const original=inspect({...row,plan:undefined,boards:undefined});
         row.plan={...row.plan,before:{...row.plan.before,reviewedScore:original.reviewedScore},
           after:{...row.plan.after,reviewedScore:row.reviewedScore}};
       }
@@ -286,12 +335,12 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     for(const row of alternatives)rows.push(inspect({...row,...buildRow(row,row.plan)}));
     rows.sort(compare);
   }
-  function bestOrder(seed,report,screenOrders=false){
+  function bestOrder(seed,report,screenOrders=false,prepared){
     const done=solved.get(setupKey(seed));
     if(done)return done;
     let best;
     let checked=0;
-    let orders=finalistOrders(seed.order);
+    let orders=prepared?.orders??finalistOrders(seed.order);
     if(screenOrders){
       // Steam previously stopped at the proposed order. Always keep it and
       // confirm its strongest timing challengers with the Steam note model.
@@ -299,8 +348,9 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
       orders=[seed.order,...projected.filter(row=>orderKey(row)!==orderKey(seed)).slice(0,4).map(row=>row.order)];
     }
     let ordered;
-    if(!screenOrders&&scoreOrders)orders=Array.from(orders);
-    const scoreOrder=!screenOrders&&scoreOrders?trial=>(ordered??=scoreOrders(seed,orders))(trial):score;
+    if(!prepared&&!screenOrders&&scoreOrders)orders=Array.from(orders);
+    const scoreOrder=prepared?trial=>prepared.scores.get(trial.order):
+      !screenOrders&&scoreOrders?trial=>(ordered??=scoreOrders(seed,orders))(trial):score;
     for(const order of orders){
       const trial={...seed,order};
       const cached=evaluated.get(trialKey(trial));
@@ -311,9 +361,14 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     return finishReviewedOrder(seed,best,buildRow,inspect,!screenOrders);
   }
   const finalists=finalistSetups(rows,Math.max(6,options.topN),scenarioKey);
+  const report=done=>progress(done,finalists.length,.76+.12*done/finalists.length,'Checking slot orders');
+  // Only the exact totals run on helpers. Keep cached proposals, tie breaks,
+  // per-order sanity checks and the winner's starting layout on this path.
+  const prepared=!options.pc&&!exhaustive&&scoreFinalists&&finalists.length>1?
+    await scoreFinalists(finalists,report):null;
   rows=finalists.map((seed,index)=>{
-    const winner=bestOrder(seed,null,options.pc);
-    progress(index+1,finalists.length,.76+.12*(index+1)/finalists.length,'Checking slot orders');
+    const winner=bestOrder(seed,null,options.pc,prepared?.[index]);
+    if(!prepared)report(index+1);
     return winner;
   }).sort(compare);
   // A reference or kernel score is only a proposal. Compare against the
@@ -326,5 +381,5 @@ export async function searchReviewedMobile(responses,{options,roster,memberOf,sc
     }
     rows.sort(compare);
   }
-  return {rows:distinct(rows).slice(0,options.topN),scored};
+  return {rows:distinct(rankFinal?rankFinal(rows):rows).slice(0,options.topN),scored};
 }

@@ -54,12 +54,13 @@ export function overlayGameOptimizerSongs(reference, resources, now = Date.now()
   let changed = songs.size !== reference.songs.length;
   for (const row of resources.songs) {
     const song = resources.data.songs[row.id];
-    const startTime = resources.previewSongStarts?.[row.id];
+    const existing = songs.get(row.id);
+    // Existing songs can keep their catalog date. Game-only rows need a verified release date.
+    const startTime = existing ? releaseTime(resources,existing) : resources.previewSongStarts?.[row.id];
     if (!song || !Number.isSafeInteger(startTime) || startTime > now) continue;
     const group = resources.data.comboGroups[song.comboGroupId];
     if (group?.length !== comboCurve.length || !group.every(({comboCountFrom,scoreUpPermil},index)=>
       comboCountFrom===comboCurve[index][0]&&scoreUpPermil===comboCurve[index][1])) continue;
-    const existing = songs.get(row.id);
     const current = new Map(existing?.difficulties.filter(chart=>chart.seconds>0).map(chart=>[chart.type,chart]));
     const additions = [];
     const chartCoefficients=new Map();
